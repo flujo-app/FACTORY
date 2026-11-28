@@ -17,7 +17,7 @@ import { startCloudLiteCoordinator } from '../src/cloud-lite/server.mjs';
 import { nativeStopTurn } from '../src/cloud-lite/runtime.mjs';
 import { FactoryArtifactStore } from '../src/workflows/artifacts.mjs';
 import { captureWorkspace, readWorkspaceManifest } from '../src/workflows/workspace.mjs';
-import { flujoProviderModel, liteWorkerCommand, programApi, startLiteWorker } from '../src/public-sdk.mjs';
+import { Factory, flujoProviderModel, liteWorkerCommand, programApi, startLiteWorker } from '../src/public-sdk.mjs';
 import { FakeFlujo } from './fixtures/fake-flujo.mjs';
 import { tempDir } from './support/temp-dir.mjs';
 
@@ -674,13 +674,15 @@ test('a local FLUJO worker attaches, installs the template and the board, and ke
   const root = fresh();
   const options = { provider: 'flujo', database: join(root, 'board.sqlite'), cwd: root, origin: fake.origin, modelProvider: provider({ apis: ['chat'] }), providerKey: key, stateDirectory: join(root, 'state'), teamConcurrency: 2, agentId: 'builder' };
   try {
+    new Factory(options.database).createSwarm({ mission: 'Work', agents: [{ id: 'builder' }] });
     const spec = liteWorkerCommand({ ...options, port: 4321, dataDirectory: join(root, 'data'), env: { PATH: '/bin' } });
     assert.equal(spec.command, 'flujo');
     assert.deepEqual(spec.args, ['--no-open', '--port', '4321']);
     assert.deepEqual(spec.env, { PATH: '/bin', FLUJO_DATA_DIR: join(root, 'data'), FLUJO_PORT: '4321' });
     assert.ok(spec.server.args.includes('--actor'));
     assert.throws(() => liteWorkerCommand({ provider: 'other', database: 'x' }), /codex, claude or flujo/);
-    await assert.rejects(startLiteWorker({ provider: 'flujo', database: join(root, 'board.sqlite'), origin: fake.origin, stateDirectory: join(root, 'other') }), /modelProvider or a flujoModel/);
+    await assert.rejects(startLiteWorker({ provider: 'flujo', database: join(root, 'board.sqlite'), agentId: 'builder', origin: fake.origin, stateDirectory: join(root, 'other') }), /modelProvider or a flujoModel/);
+    await assert.rejects(startLiteWorker({ ...options, agentId: 'stranger' }), /no agent "stranger"/);
     await assert.rejects(startLiteWorker({ ...options, providerKey: 'short' }), /API key/);
 
     const worker = await startLiteWorker({ ...options, prompt: 'Work on the board' });

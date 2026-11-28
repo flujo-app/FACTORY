@@ -64,8 +64,14 @@ export class Factory {
       specification: { problem, acceptance, baseline } }));
   }
 
+  /** A plain task. A task assigned through a workflow is claimed by its own worker, under its own name. */
   claimTask({ taskId, agentId, ttlMs = 60000 } = {}) {
-    return this.#withControl(control => control.claimTask(taskId, agentId, ttlMs));
+    return this.#withControl(control => {
+      if (control.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_tasks'").get()
+        && control.db.prepare('SELECT 1 FROM workflow_tasks WHERE id=?').get(taskId))
+        throw Object.assign(new Error('This task was assigned through a workflow: only its assigned worker claims it, with factory_workflow.'), { code: 'WORKFLOW_TASK' });
+      return control.claimTask(taskId, agentId, ttlMs);
+    });
   }
 
   listTemplates() { return this.#withControl(control => new FactoryTemplateCatalog(control).list()); }

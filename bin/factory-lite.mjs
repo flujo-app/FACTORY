@@ -2,7 +2,9 @@
 import { readFileSync } from 'node:fs';
 import { Factory } from '../src/public-sdk.mjs';
 
-const usage = 'Usage: factory-lite <codex|claude|flujo> <database-path> [--model-provider <endpoint.json>] [--origin <url>] [prompt]\n'
+const usage = 'Usage: factory-lite <codex|claude|flujo> <database-path> --agent <agent-id> [--model-provider <endpoint.json>] [--origin <url>] [prompt]\n'
+  + '  --agent           the agent of the swarm this worker is (not root). The board lets it claim, hand in\n'
+  + '                    and review only under this name.\n'
   + '  --model-provider  use a self-hosted model (e.g. from `factory-selfhost endpoint`); its key is read from the\n'
   + '                    environment variable the file names in envKey. FLUJO needs this.\n'
   + '  --origin          FLUJO only: attach to this running FLUJO instead of starting one.\n';
@@ -13,6 +15,10 @@ if (provider === '--help' || provider === 'help' || !provider) {
 } else {
   try {
     const words = args.slice(2);
+    const agentFlag = words.indexOf('--agent');
+    const agentId = agentFlag === -1 ? undefined : words[agentFlag + 1];
+    if (!agentId) throw new Error('Name the agent this worker is: --agent <agent-id>.');
+    words.splice(agentFlag, 2);
     let modelProvider, providerKey;
     const flag = words.indexOf('--model-provider');
     if (flag !== -1) {
@@ -30,7 +36,7 @@ if (provider === '--help' || provider === 'help' || !provider) {
       if (provider !== 'flujo' || !origin) throw new Error('--origin needs a URL and is for FLUJO workers.');
       words.splice(originFlag, 2);
     }
-    const started = new Factory(database).startLiteWorker({ provider, prompt: words.length ? words.join(' ') : undefined, modelProvider, providerKey, ...(origin ? { origin } : {}) });
+    const started = new Factory(database).startLiteWorker({ provider, agentId, prompt: words.length ? words.join(' ') : undefined, modelProvider, providerKey, ...(origin ? { origin } : {}) });
     if (provider === 'flujo') {
       const worker = await started;
       process.stdout.write(`FLUJO worker ready at ${worker.origin} in workspace ${worker.workspace}.\n`);

@@ -31,22 +31,33 @@ test('public durable dispatch retains its original effect instead of replaying a
 
 test('lite workers launch native CLIs with only the Factory MCP configuration', () => {
   for (const provider of ['codex', 'claude']) {
-    const spec = liteWorkerCommand({ provider, database: 'board.sqlite', prompt: 'Work on the board' });
+    const spec = liteWorkerCommand({ provider, database: 'board.sqlite', agentId: 'builder', prompt: 'Work on the board' });
     assert.equal(spec.command, provider);
     assert.equal(spec.args.at(-1), 'Work on the board');
     assert.ok(spec.args.join(' ').includes('factory-mcp.mjs'));
     assert.ok(spec.args.join(' ').includes('board.sqlite'));
+    assert.ok(spec.args.join(' ').includes('--actor'), 'the board knows which agent this worker is');
   }
-  const codex = liteWorkerCommand({ provider: 'codex', database: 'board.sqlite' });
+  const codex = liteWorkerCommand({ provider: 'codex', database: 'board.sqlite', agentId: 'builder' });
   assert.ok(codex.args.includes('danger-full-access'));
   assert.ok(codex.args.includes('never'));
   assert.equal(codex.args.filter(value => value === '--config').length, 1);
   assert.ok(codex.env.CODEX_HOME.endsWith(join('.factory', 'lite-codex')));
-  const claude = liteWorkerCommand({ provider: 'claude', database: 'board.sqlite' });
+  const claude = liteWorkerCommand({ provider: 'claude', database: 'board.sqlite', agentId: 'builder' });
   assert.ok(claude.args.includes('--dangerously-skip-permissions'));
   assert.ok(claude.args.includes('--strict-mcp-config'));
-  assert.deepEqual(Object.keys(JSON.parse(claude.args[claude.args.indexOf('--mcp-config') + 1]).mcpServers), ['factory']);
-  assert.throws(() => liteWorkerCommand({ provider: 'other', database: 'board.sqlite' }), /provider/);
+  const board = JSON.parse(claude.args[claude.args.indexOf('--mcp-config') + 1]).mcpServers;
+  assert.deepEqual(Object.keys(board), ['factory']);
+  assert.deepEqual(board.factory.args.slice(-2), ['--actor', 'builder']);
+  assert.throws(() => liteWorkerCommand({ provider: 'other', database: 'board.sqlite', agentId: 'builder' }), /provider/);
+});
+
+test('a worker is always one named agent of the swarm, never the supervisor', () => {
+  for (const provider of ['codex', 'claude', 'flujo']) {
+    assert.throws(() => liteWorkerCommand({ provider, database: 'board.sqlite' }), /agentId/, provider);
+    assert.throws(() => liteWorkerCommand({ provider, database: 'board.sqlite', agentId: 'root' }), /cannot be root/, provider);
+    assert.throws(() => liteWorkerCommand({ provider, database: 'board.sqlite', agentId: '../escape' }), /agentId/, provider);
+  }
 });
 
 test('public SDK starts a lite worker through the same launcher as the CLI', async t => {
@@ -56,14 +67,59 @@ test('public SDK starts a lite worker through the same launcher as the CLI', asy
   const factory = new Factory(database);
   const child = { pid: 1234 };
   let launched;
-  const result = factory.startLiteWorker({ provider: 'claude', prompt: 'Work on the board', cwd: dir,
-    stdio: 'pipe', spawnImpl(command, args, options) { launched = { command, args, options }; return child; } });
+  const spawnImpl = (command, args, options) => { launched = { command, args, options }; return child; };
+  assert.throws(() => factory.startLiteWorker({ provider: 'claude', agentId: 'builder', spawnImpl }), /no swarm/);
+  factory.createSwarm({ mission: 'Build', agents: [{ id: 'builder' }, { id: 'reviewer', role: 'verifier' }] });
+  assert.throws(() => factory.startLiteWorker({ provider: 'claude', agentId: 'stranger', spawnImpl }), /no agent "stranger"/);
+  assert.throws(() => factory.startLiteWorker({ provider: 'claude', spawnImpl }), /agentId/);
+  assert.equal(launched, undefined, 'nothing starts for a worker without its own agent');
+  const result = factory.startLiteWorker({ provider: 'claude', agentId: 'builder', prompt: 'Work on the board', cwd: dir,
+    stdio: 'pipe', spawnImpl });
   assert.equal(result, child);
   assert.equal(launched.command, 'claude');
   assert.equal(launched.options.cwd, dir);
   assert.equal(launched.options.stdio, 'pipe');
   assert.equal(JSON.parse(launched.args[launched.args.indexOf('--mcp-config') + 1]).mcpServers.factory.args[1], database);
   assert.equal(typeof startLiteWorker, 'function');
+});
+
+test('a task assigned through a workflow is claimed only by its worker, under its own name', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'factory-public-assigned-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const database = join(dir, 'swarm.sqlite');
+  const factory = new Factory(database);
+  factory.createSwarm({ mission: 'Build', agents: [{ id: 'builder' }, { id: 'other' }, { id: 'reviewer', role: 'verifier' }] });
+  const supervisor = await import('../src/workflows/local.mjs');
+  const assigned = await supervisor.callLocalWorkflowTool(database, 'factory_assign', { taskId: 'page', assignee: 'builder',
+    problem: 'Write the page', acceptance: 'It reads well', verificationPolicy: { mode: 'review-only', reason: 'Judgment.' } });
+  assert.equal(assigned.reviewerId, 'reviewer');
+  // Neither the supervisor's plain claim nor another agent can take it.
+  assert.throws(() => factory.claimTask({ taskId: 'page', agentId: 'builder' }), /only its assigned worker/);
+  await assert.rejects(supervisor.callLocalWorkflowTool(database, 'factory_workflow', { action: 'claim', taskId: 'page' }, { actor: 'other' }), /assigned implementer/);
+  await assert.rejects(supervisor.callLocalWorkflowTool(database, 'factory_workflow', { action: 'claim', taskId: 'page', actor: 'builder' }, { actor: 'other' }), /bound by the trusted launcher/);
+  const claimed = await supervisor.callLocalWorkflowTool(database, 'factory_workflow', { action: 'claim', taskId: 'page' }, { actor: 'builder' });
+  assert.equal(claimed.lease.owner, 'builder');
+  // A plain task stays claimable as before.
+  factory.addTask({ id: 'plain', projectId: 'app', branch: 'codex/plain', problem: 'Build', acceptance: 'Checks pass', baseline: 'main' });
+  assert.equal(factory.claimTask({ taskId: 'plain', agentId: 'other' }).scopeId, 'plain');
+});
+
+test('a worker\'s MCP connection cannot use the supervisor\'s claim tool', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'factory-public-mcp-worker-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const database = join(dir, 'swarm.sqlite');
+  const factory = new Factory(database);
+  factory.createSwarm({ mission: 'Build', agents: [{ id: 'builder' }] });
+  factory.addTask({ id: 'plain', projectId: 'app', branch: 'codex/plain', problem: 'Build', acceptance: 'Checks pass', baseline: 'main' });
+  const client = new Client({ name: 'factory-worker-test', version: '1.0.0' });
+  t.after(async () => { await client.close(); });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [mcp, database, '--actor', 'builder'] }));
+  const names = (await client.listTools()).tools.map(tool => tool.name);
+  assert.equal(names.includes('factory_claim_task'), false);
+  assert.ok(names.includes('factory_workflow') && names.includes('factory_review'));
+  const refused = await client.callTool({ name: 'factory_claim_task', arguments: { taskId: 'plain', agentId: 'builder' } });
+  assert.equal(refused.isError, true);
+  assert.equal(factory.status().tasks[0].owner, null);
 });
 
 test('public SDK and CLI coordinate a local swarm without a provider', async t => {

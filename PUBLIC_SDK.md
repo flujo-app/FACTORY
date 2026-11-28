@@ -145,9 +145,14 @@ and command access. The only MCP server supplied for that session is FACTORY's
 local board/swarm server, connected to the specified durable database.
 
 ```sh
-factory-lite codex /absolute/path/board.sqlite "Work on the Factory board"
-factory-lite claude /absolute/path/board.sqlite "Work on the Factory board"
+factory-lite codex /absolute/path/board.sqlite --agent builder "Work on the Factory board"
+factory-lite claude /absolute/path/board.sqlite --agent reviewer "Work on the Factory board"
 ```
+
+Each worker is one agent of the swarm. `--agent` (`agentId` in code) names it, and its
+board connection lets it claim, hand in and review only under that name: the model cannot
+pick another. A worker cannot be `root`, which is the supervisor (you, or the agent that runs
+the swarm). The agent must already exist and be ready.
 
 Create the swarm first with `factory create` or the SDK. Lite Codex uses a
 dedicated persistent CLI home at `~/.factory/lite-codex`, so its first launch
@@ -184,7 +189,7 @@ const factory = new Factory('/tmp/my-factory.sqlite');
 factory.createSwarm({ mission: 'Build an app', budgetCents: 0,
   agents: [{ id: 'builder', role: 'developer' }, { id: 'reviewer', role: 'verifier' }] });
 console.log(factory.status());
-const worker = factory.startLiteWorker({ provider: 'codex', prompt: 'Work on the Factory board' });
+const worker = factory.startLiteWorker({ provider: 'codex', agentId: 'builder', prompt: 'Work on the Factory board' });
 worker.on('exit', code => console.log('lite worker exited:', code));
 ```
 
@@ -192,15 +197,16 @@ The lower-level `FactoryControl` is also exported for the full local controller
 API. Each ledger SDK call closes its database connection before returning.
 `startLiteWorker` returns a Node `ChildProcess`; it runs in the caller's current
 directory by default and inherits the terminal. Pass `cwd` or `stdio` to change
-those process options. The standalone `startLiteWorker({provider,database,...})`
-and `liteWorkerCommand({provider,database,...})` are also exported; the latter
-only builds the process specification.
+those process options. The standalone `startLiteWorker({provider,database,agentId,...})`
+and `liteWorkerCommand({provider,database,agentId,...})` are also exported; the latter
+only builds the process specification. Both refuse a missing `agentId` or `root`;
+`startLiteWorker` also refuses an agent the swarm does not have.
 
 Local lite workers can also run on a self-hosted model. Pass the same provider
 description the cloud plan uses (see
 [Self-hosted models](#self-hosted-models-and-operator-driven-jobs)) and its key:
-`startLiteWorker({ provider: 'claude', modelProvider, providerKey })`. From the
-command line, `factory-lite claude board.sqlite --model-provider endpoint.json`
+`startLiteWorker({ provider: 'claude', agentId, modelProvider, providerKey })`. From the
+command line, `factory-lite claude board.sqlite --agent builder --model-provider endpoint.json`
 reads the key from the variable the file names in `envKey`.
 
 A local FLUJO worker has no terminal session. It attaches to a running FLUJO, or starts
@@ -208,14 +214,14 @@ its own with a separate data folder, installs the generic team template with the
 as a tool server, and keeps its conversation across runs:
 
 ```js
-const worker = await factory.startLiteWorker({ provider: 'flujo', modelProvider, providerKey,
+const worker = await factory.startLiteWorker({ provider: 'flujo', agentId: 'builder', modelProvider, providerKey,
   origin: 'http://127.0.0.1:4200', prompt: 'Work on the Factory board' });
 const turn = await worker.settled();
 await worker.send('Next job');
 await worker.stop();
 ```
 
-From the command line: `factory-lite flujo board.sqlite --model-provider endpoint.json
+From the command line: `factory-lite flujo board.sqlite --agent builder --model-provider endpoint.json
 [--origin http://127.0.0.1:4200] "Work on the Factory board"`. Without `--origin`, the
 `flujo` command from `npm install -g flujo-ai` must be on the path. A record from
 `POST /api/model` can stand in for a provider as `flujoModel`.
@@ -1294,6 +1300,14 @@ Configure a local stdio MCP server with command pointing to your project's
 `node_modules/.bin/factory-mcp` (or `factory-mcp.cmd` on Windows) and argument
 `/absolute/path/my-factory.sqlite`. It exposes `factory_create`,
 `factory_add_agent`, `factory_add_task`, `factory_claim_task`, `factory_status`,
-`factory_pause`, and `factory_resume`. The MCP client running this process can
-mutate that database and receive task leases, so run it only in an environment
-you trust. It does not expose cloud provider operations.
+`factory_pause`, and `factory_resume`, plus the workflow tools (`factory_assign`,
+`factory_workflow`, `factory_submit_workspace`, `factory_review` and others; see
+[WORKFLOWS.md](WORKFLOWS.md)). Started this way it is the supervisor (`root`): the MCP
+client running this process can mutate that database and receive task leases, so run it
+only in an environment you trust. It does not expose cloud provider operations.
+
+`factory-mcp /absolute/path/my-factory.sqlite --actor builder` is one worker's connection.
+It shows the read-only tools and the workflow tools, and every claim, hand-in and review
+goes under `builder`; a tool argument cannot choose another agent. Lite workers are
+started this way. `factory_claim_task` is for plain tasks only: a task assigned through a
+workflow is claimed by its own worker with `factory_workflow`.
