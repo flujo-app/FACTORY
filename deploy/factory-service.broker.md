@@ -166,7 +166,7 @@ effect stayed `not_applied`; real broker restart replayed that exact key and
 refusal with the same paid row/event history. This broker request was sent by
 the fixture peer, separate from the earlier native Flow/MCP request proof.
 All nine owned containers and four volumes were removed; stopped worker/broker
-processes exited 0 without OOM. See [the qualification record](../QUALIFICATION.md)
+processes exited 0 without OOM. See [the qualification record](../docs/history/QUALIFICATION.md)
 for the full 433-test scope and later fixture-only Docker correction.
 
 This snapshot restore does not prove successful `ManagedCloud.up` or Fly

@@ -1,5 +1,7 @@
 # Software factory — design notebook
 
+> **This is a historical record:** the original design notebook of 2 October 2026, written before most of FACTORY existed. It is no longer kept up to date. For what FACTORY does today, see the [README](../../README.md) and the [SDK guide](../../PUBLIC_SDK.md).
+
 Version 0.2 · October 2, 2026 · Discussion draft
 
 The notebook below records the original design assessment. Subsequent implemented
@@ -16,7 +18,7 @@ constraints. Track accepted-delivery throughput as a complementary measure.
 The owner also wants a network of FLUJO instances that can provision further
 cloud instances, pursue different problems and competing approaches, communicate,
 and monitor each other. The proposed architecture is a federation with delegated
-budget and explicit authority; see [the federation design](FEDERATION.md).
+budget and explicit authority; see [the federation design](../../FEDERATION.md).
 
 The factory should eventually govern its own routine work and improve its
 methods. The operating model below is a proposal, not an implemented system or
@@ -297,7 +299,7 @@ Missing or malformed ceilings never imply that mode. Parent allocations, grant
 monetary ceilings, paid admission, leases and provenance remain enforced.
 Models and advisory peers cannot change the policy. The original live controller
 now uses budget-only policy at paused epoch 5/revision 92, preserving its mission,
-budget and historical records; see [BUDGET_GROWTH.md](BUDGET_GROWTH.md).
+budget and historical records; see [BUDGET_GROWTH.md](../../BUDGET_GROWTH.md).
 
 The local recovery pilot is executable in this repository. Its saved evidence at
 the October 2 recovery report
@@ -305,7 +307,7 @@ records real Git mutation followed by process termination before receipt,
 positive destination reconciliation, rejected stale authority and one delivered
 candidate. Both candidate implementations are fixed fixtures. This qualifies a
 local control/recovery mechanism, not model-driven FLUJO development or network
-failover. See [the pilot notes](PILOT_NOTES.md) for reproducible commands and boundaries.
+failover. See [the pilot notes](../../PILOT_NOTES.md) for reproducible commands and boundaries.
 
 ## Decisions still open
 

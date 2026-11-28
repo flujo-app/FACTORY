@@ -53,7 +53,7 @@ worker/provider quiescence. New cells require new identities.
 This source was independently reviewed and qualified in the combined isolated
 **188/188** suite. Adoption matched the qualified bytes after line-ending
 normalization; no shared-suite rerun occurred. Qualification and exact adoption
-evidence are recorded in [QUALIFICATION.md](QUALIFICATION.md). No DTO enums were
+evidence are recorded in [QUALIFICATION.md](docs/history/QUALIFICATION.md). No DTO enums were
 added, the running API was not restarted, and browser commands remain disabled.
 
 The real documentation task's `docs-builder` and `docs-reviewer` leaves were then
@@ -124,7 +124,7 @@ unallocated capacity changed from 4,000 to 10,000 cents: the nested child's 1,50
 was inside the parent's 6,000, so only 6,000 returned to root. All US$100 remains
 held under paid revision 17. The existing presentation process correctly projected
 the new state under its actual loaded build `8f5a940`. Exact evidence is in
-[QUALIFICATION.md](QUALIFICATION.md).
+[QUALIFICATION.md](docs/history/QUALIFICATION.md).
 
 ## Implemented explicit task outcomes
 
@@ -172,7 +172,7 @@ The presentation source accepts exactly `completed` and `cancelled` as additive
 task enums under schema 1. Brain reader source is qualified; active O reader
 rollout and replacement-API qualification remain prerequisites for live terminal-task writes.
 Commands remain disabled. Worker quiescence and paid finality remain separate
-facts. Exact source and execution evidence is in [QUALIFICATION.md](QUALIFICATION.md).
+facts. Exact source and execution evidence is in [QUALIFICATION.md](docs/history/QUALIFICATION.md).
 
 ## Historical baseline analysis and broader proposal
 

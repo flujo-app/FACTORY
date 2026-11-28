@@ -1,6 +1,6 @@
 # Factory open-weight inference
 
-These inference definitions are used by the transient factory pilot; current live results and retirement status are recorded in [QUALIFICATION.md](../QUALIFICATION.md). The coordinator journals its exact App, Volume and newly created proxy-token identities before each external operation. Importing `inference.py` defines resources without deploying them. The definition-only import and policy tests require the locally installed Modal SDK but make no cloud calls.
+These inference definitions are used by the transient factory pilot; current live results and retirement status are recorded in [QUALIFICATION.md](../docs/history/QUALIFICATION.md). The coordinator journals its exact App, Volume and newly created proxy-token identities before each external operation. Importing `inference.py` defines resources without deploying them. The definition-only import and policy tests require the locally installed Modal SDK but make no cloud calls.
 
 The initial backend definition uses the official Apache-2.0 [Qwen2.5-Coder-7B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct), pinned to `c03e6d358207e414f1eca0bb1891e29f1db0e242`, with served name `factory-coder`, vLLM 0.21.0 and one L4. Actual loading, inference and code quality still require a live qualification. The CUDA image tag and transitive Python packages are not a complete immutable dependency lock.
 

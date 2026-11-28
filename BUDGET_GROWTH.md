@@ -89,7 +89,7 @@ does not initialize authority or perform this policy transition.
 The full suite passed 456/456 and the focused suite 60/60. Actual local Docker
 capture/restore, schema-2 admission refusal and broker restart passed. No paid
 provider operation was performed. Exact identities and evidence are in
-[QUALIFICATION.md](QUALIFICATION.md).
+[QUALIFICATION.md](docs/history/QUALIFICATION.md).
 
 On October 3 the original controller changed from legacy paused epoch 4/revision
 91 to budget-only paused epoch 5/revision 92. Transition
@@ -98,7 +98,7 @@ the original mission, 10,000-cent budget and every historical row. The original
 `8f5a940` API process served the resulting state without replacement. Admission
 was not resumed, existing tasks were not closed, and no live schema-2 standing
 grant was issued. Exact execution and separate read-only reconciliation are
-recorded in [QUALIFICATION.md](QUALIFICATION.md).
+recorded in [QUALIFICATION.md](docs/history/QUALIFICATION.md).
 
 All US$100 is held, with zero available paid admission and final billing unknown.
 Budget-only policy does not establish deployed recursive peers or independent-host authority.

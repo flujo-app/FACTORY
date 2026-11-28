@@ -1,5 +1,7 @@
 # Factory qualification record
 
+> **This is a historical record:** the qualification diary of early October 2026 (commit `d9d87c6` and the runs around it). It is no longer kept up to date and does not describe the current release. For what FACTORY does today, see the [README](../../README.md) and the [SDK guide](../../PUBLIC_SDK.md).
+
 Updated October 3, 2026. Current qualified runtime source is
 `d9d87c6ebbd05b6c82bdbf0f7c537e76eb4b9a66`. Its complete Node 24.19.0 suite passed **461/461** across
 all 39 frozen test files. Actual child **48632** ran from **15:41:52.766 to
@@ -137,7 +139,7 @@ allocation across credential rotations, legacy finite limits, fully held shared
 paid-budget refusal, retained uncertain holds, actual process races, and paused
 CAS migration with exact replay, history preservation and stale-authority fencing.
 Parent allocations, lifetime grant monetary ceilings and paid admission remain
-enforced. Malformed or missing limits fail closed. See [BUDGET_GROWTH.md](BUDGET_GROWTH.md).
+enforced. Malformed or missing limits fail closed. See [BUDGET_GROWTH.md](../../BUDGET_GROWTH.md).
 
 The local factory image is
 `sha256:04b28196a596ad58ca2f0a78bf011a05082fbe4900d6f6eb5f58c1e77b11ba69`.
@@ -297,7 +299,7 @@ separate identities. The local clone is not a successful `ManagedCloud.up` or
 Fly deployment; it does not establish recursive cell enrollment, remote shared
 authority, independent-host recovery, paid Modal inference, browser/other tool
 execution or accepted software delivery. The original API was not restarted
-or freshly health-checked. See [the broker guide](deploy/factory-service.broker.md).
+or freshly health-checked. See [the broker guide](../../deploy/factory-service.broker.md).
 
 Earlier native-cell-only service source
 `ea364d60f9d93dd1d001b7fa71fbf70e22a7612c` passed **416/416**,
@@ -330,7 +332,7 @@ Execution witness SHA-256:
 No real Fly/Modal workload or original ledger mutation occurred. The selected
 Flow does not qualify browser tools, other MCP tools, software acceptance,
 independent-host recovery or deployed federation. The existing API was not
-restarted or freshly health-checked. See [service deployment](deploy/factory-service.md).
+restarted or freshly health-checked. See [service deployment](../../deploy/factory-service.md).
 
 Earlier native cell source
 `8ef36348f04d0a4a452acd75c493fb1cffa3c97c`. Its complete isolated Node 24.19.0 combination
@@ -381,7 +383,7 @@ after explicit interruption and a reviewed resume. Its complete artifact check
 and a separate one-call full scan both passed: **13 files / 15.24 GB**. The
 independent scan measured **61.60 seconds** and **30.8 MiB** peak process memory,
 with source, accounting/history and owner witnesses unchanged. See
-[LOCAL_MODEL_PREPARATION.md](LOCAL_MODEL_PREPARATION.md). This local operation
+[LOCAL_MODEL_PREPARATION.md](../../LOCAL_MODEL_PREPARATION.md). This local operation
 does not establish mounted Modal weights, GPU boot, inference or native Flow.
 
 ## Proven so far
@@ -429,7 +431,7 @@ The daemon has no independent planner or deployed shared-authority contract.
 Cloud packaging requires Node 24 and explicit supervisor wiring because the
 current FLUJO image runs Node 22 and ManagedCloud overrides its command. Actual
 Modal inference, independent-host recovery and development-speed comparison
-remain open. See [NATIVE_CELLS.md](NATIVE_CELLS.md).
+remain open. See [NATIVE_CELLS.md](../../NATIVE_CELLS.md).
 
 ### Assigned native child mission and recovery
 
@@ -482,7 +484,7 @@ API does not attest an executed graph hash. Its GET may repair recovery metadata
 but never resumes the Flow. The model and provisioning record are fixtures;
 deployed autonomous enrollment/backlog, paid Modal inference, independent-host
 recovery and a development-speed comparison remain open. See
-[NATIVE_MISSIONS.md](NATIVE_MISSIONS.md).
+[NATIVE_MISSIONS.md](../../NATIVE_MISSIONS.md).
 
 The fresh authenticated Modal billing read at **11:20 UTC**, through completed
 hour **11:00 UTC**, left owned cumulative rounded observations at 4/13/13 cents.
@@ -536,7 +538,7 @@ that extended past its peer credential; another failed startup because the test
 overlay omitted `tsconfig.build.json`. Both were repaired before the frozen
 successful execution. An evidence-copy permission refusal stopped adoption
 before source changes; the protected copy then matched the original bytes.
-See [NATIVE_CAPACITY.md](NATIVE_CAPACITY.md) for the runnable private commands and
+See [NATIVE_CAPACITY.md](../../NATIVE_CAPACITY.md) for the runnable private commands and
 scope. Deployed child enrollment, remote transport/bootstrap, Modal GPU/native
 Flow inference, independent-host recovery and development-speed comparison remain
 open; existing paid holds are retained pending final billing.
@@ -781,7 +783,7 @@ Scope is local authenticated advisory messaging and application-process recovery
 HMAC authenticates possession of a shared pair key; it does not independently
 certify remote work. No service was deployed or activated by source adoption. Native
 remote enrollment, independently hosted recovery, inference and measured factory
-self-improvement remain open. [PEER_MESSAGING.md](PEER_MESSAGING.md) documents
+self-improvement remain open. [PEER_MESSAGING.md](../../PEER_MESSAGING.md) documents
 the usable CLI, limits and protocol.
 
 An additional actual integration pilot ran at **07:37:23.719–07:37:32.990 UTC**.
@@ -831,7 +833,7 @@ unchanged. Independent actual-destination/controller/preservation audit passed
 with SHA-256 `14f7be38f06a34c0bfd909da68cfded6a491aebe64e1c37e3ec5d14d5398a776`.
 This qualifies a local runtime change; rented inference, deployment
 and development-speed measurement remain open. See
-[NATIVE_OUTCOME.md](NATIVE_OUTCOME.md).
+[NATIVE_OUTCOME.md](../../NATIVE_OUTCOME.md).
 
 The offline recovery pilot uses real Git, SQLite and separate Node processes. It
 records an integration intent, kills the process after the Git mutation and
@@ -872,7 +874,7 @@ logical allocation and paid admission projections. The brain-online staff BFF
 also read this actual endpoint successfully; anonymous access was rejected and
 customer access excluded. Its frontend work is
 [brain-online PR 34](https://github.com/flujo-app/brain-online/pull/34).
-See [the interface contract](BRAIN_ONLINE_INTEGRATION.md).
+See [the interface contract](../../BRAIN_ONLINE_INTEGRATION.md).
 
 This snapshot's task/effect/pause scope is the Fly pilot's controller. Modal uses
 a separate operation journal and shared paid-admission ledger, without consulting
@@ -1371,7 +1373,7 @@ not establish actual model completeness. Full model scan duration, mounted
 VolumeFS behavior, peak memory, full engine/GPU startup and inference remain
 unmeasured. Concurrent writers and later independent vLLM opens remain outside the
 guard's atomicity claim; the Windows restored-mtime limit is documented in the
-[model definition](modal/README.md).
+[model definition](../../modal/README.md).
 
 Independent adoption at **04:03:31.375 UTC** verified the exact 14-file commit,
 all 52 current raw and committed normalized source pins, saved execution/TAP,
@@ -1485,7 +1487,7 @@ Protected HTTP witness SHA-256:
   protected evaluations, explicit activation and rollback. More workers or a
   successful model request do not establish improved development speed.
 
-The [lifecycle document](LIFECYCLE.md) distinguishes the implemented initial
+The [lifecycle document](../../LIFECYCLE.md) distinguishes the implemented initial
 subset—task release, never-provision-bound leaf retirement, qualified successful
 Fly teardown, ready-cell authority, causal guards and allocation conservation—from
 broader proposals. Completed/cancelled task values are qualified in source;
