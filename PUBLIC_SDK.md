@@ -93,6 +93,72 @@ initialized ledger passed under Node 24 with zero provider calls; see the
 same evidence record.
 `flujo-factory` is not yet published to the npm registry.
 
+## Let your agent run the team
+
+Connect FACTORY's MCP server to the agent you already use (Claude Code, Codex, or any MCP
+client). That agent becomes the supervisor of a team on this computer: it creates the team,
+assigns the work, starts each worker and watches them, through the board's own tools.
+
+```sh
+npm install -g https://github.com/flujo-app/FACTORY/releases/download/v0.13.0/flujo-factory-0.13.0.tgz
+claude mcp add factory -- factory-mcp team.sqlite      # Claude Code
+codex mcp add factory -- factory-mcp team.sqlite       # Codex
+```
+
+On Windows, Claude Code starts an npm command through `cmd`:
+`claude mcp add factory -- cmd /c factory-mcp team.sqlite`. A relative board path is read
+from the folder the agent runs in.
+
+The server tells the agent how to run a team (the MCP `instructions` field), so a plain
+request is enough: "Use FACTORY: a builder writes the landing page, a reviewer checks it."
+The agent then calls:
+
+1. `factory_create`: the mission and the agents, each with a role. `developer` builds,
+   `verifier` reviews; a team has exactly one verifier.
+2. `factory_assign`: a task for one builder, with the problem, what counts as done and a
+   verification policy (`review-only` with a reason, or `objective` with gates, commands that
+   must pass). The team's verifier becomes its reviewer.
+3. `factory_start_worker` for each agent: `agentId`, `provider` (`claude` by default, or
+   `codex`), optional `instructions`, `cwd`, `model` and `endpointFile`.
+4. `factory_workers`, `factory_workflow {action:'list'}` and `factory_candidate_files` to
+   watch the work. A task is done when its status is `accepted`: the reviewer accepted it, and
+   every gate passed.
+5. `factory_stop_worker` to stop a worker early.
+
+Each worker is one agent of the team, started in the background as `claude -p` or
+`codex exec`, with no terminal. Its board connection is bound to its agent
+(`factory-mcp <board> --actor <agentId>`), so it claims, hands in and reviews only under that
+name. Its built-in instructions teach the board for its role; the supervisor's
+`instructions` follow them. One program run is one turn. Between turns the worker waits for
+the board, which costs no model turns, and wakes when it has something new to do: work to
+review, findings to fix. It ends when nothing assigned to it is left open, after 30 turns, or
+when its program ends with an error, and keeps running if the supervisor's own session ends.
+So start a team only after its tasks are assigned. Its record and output are kept beside the board,
+in `team.sqlite.workers/`; `factory_workers` shows the last steps of each.
+
+Workers have full access to this computer and no permission prompts, like lite workers.
+
+**Signing in.** A Claude Code worker uses your Claude Code login. Started from inside a Claude
+session (the supervisor is Claude Code), it leaves out that session's own settings, which Claude
+Code would refuse, but keeps `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` and
+`CLAUDE_CONFIG_DIR`. If workers report that they cannot sign in, make a long-lived login with
+`claude setup-token` and give it to the server:
+`claude mcp add factory -e CLAUDE_CODE_OAUTH_TOKEN=<token> -- factory-mcp team.sqlite`.
+A Codex worker uses your normal Codex login but none of your Codex settings
+(`--ignore-user-config`). On Windows the programs must start directly (`claude.exe`,
+`codex.exe`), not through an npm `.cmd` wrapper.
+
+**A self-hosted model.** `endpointFile` is the description `factory-selfhost endpoint`
+writes. Its key is read from the environment variable the file names, which the server must
+have (`claude mcp add factory -e SELF_HOSTED_MODEL_KEY=... -- factory-mcp team.sqlite`).
+
+**From code.** `factory.workers` is the same thing: `await factory.workers.start({ agentId:
+'builder', provider: 'codex' })`, `factory.workers.list()` and
+`await factory.workers.stop('builder')`. `LocalWorkers` and `localWorkerPrompt` are exported.
+
+`npm run smoke:local-team -- --directory <empty folder> --evidence <file>` runs a real team
+of a builder and a reviewer this way, with the MCP server as the supervisor's only interface.
+
 ## Default generic native team and template CRUD
 
 FACTORY owns the reusable setup; applications supply their goal, environment descriptions,
@@ -1300,7 +1366,9 @@ Configure a local stdio MCP server with command pointing to your project's
 `node_modules/.bin/factory-mcp` (or `factory-mcp.cmd` on Windows) and argument
 `/absolute/path/my-factory.sqlite`. It exposes `factory_create`,
 `factory_add_agent`, `factory_add_task`, `factory_claim_task`, `factory_status`,
-`factory_pause`, and `factory_resume`, plus the workflow tools (`factory_assign`,
+`factory_pause`, `factory_resume`, the worker tools `factory_start_worker`,
+`factory_workers` and `factory_stop_worker` (see
+[Let your agent run the team](#let-your-agent-run-the-team)), plus the workflow tools (`factory_assign`,
 `factory_workflow`, `factory_submit_workspace`, `factory_review` and others; see
 [WORKFLOWS.md](WORKFLOWS.md)). Started this way it is the supervisor (`root`): the MCP
 client running this process can mutate that database and receive task leases, so run it
@@ -1308,6 +1376,6 @@ only in an environment you trust. It does not expose cloud provider operations.
 
 `factory-mcp /absolute/path/my-factory.sqlite --actor builder` is one worker's connection.
 It shows the read-only tools and the workflow tools, and every claim, hand-in and review
-goes under `builder`; a tool argument cannot choose another agent. Lite workers are
-started this way. `factory_claim_task` is for plain tasks only: a task assigned through a
+goes under `builder`; a tool argument cannot choose another agent. Lite workers and the
+workers `factory_start_worker` starts are connected this way. `factory_claim_task` is for plain tasks only: a task assigned through a
 workflow is claimed by its own worker with `factory_workflow`.

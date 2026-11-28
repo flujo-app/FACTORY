@@ -138,6 +138,20 @@ export function codexProviderOverrides(provider, options = {}) {
 // endpoint (HTTP 401) instead of the endpoint key. By name pattern, not by a list: such sessions
 // add variables with every version.
 const CLAUDE_SESSION_VARIABLE = /^(CLAUDE|ANTHROPIC_)|OAUTH/i;
+/** The person's own Claude login, which a worker started from inside a Claude session keeps. */
+const CLAUDE_LOGIN_VARIABLES = new Set(['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR']);
+
+/**
+ * Claude Code refuses to start inside another Claude Code session, and a session's own settings
+ * (its address, its host login) are not meant for a worker. Started from inside a session
+ * (`CLAUDECODE` is set), a worker gets the environment without them but keeps the person's own
+ * login: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) and
+ * `CLAUDE_CONFIG_DIR`. Outside a session there is nothing to remove: undefined, inherit as is.
+ */
+export function claudeLoginEnvironment(env = process.env) {
+  if (!env?.CLAUDECODE) return undefined;
+  return Object.fromEntries(Object.entries(env).filter(([name]) => CLAUDE_LOGIN_VARIABLES.has(name) || !CLAUDE_SESSION_VARIABLE.test(name)));
+}
 
 /**
  * Claude Code environment for a self-hosted provider (Anthropic Messages API at the server

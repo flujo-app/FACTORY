@@ -19,6 +19,8 @@ for (const name of [
   'createObservatoryClient',
   'liteWorkerCommand',
   'startLiteWorker',
+  'LocalWorkers',
+  'localWorkerPrompt',
   'FactoryCloudLiteFleet',
   'FactoryDockerLiteFleet',
   'createDockerInfrastructure',

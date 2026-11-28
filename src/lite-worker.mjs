@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { applyProviderEnvironment, claudeProviderEnvironment, codexProviderOverrides, flujoProviderModel, validateModelProvider } from './model-provider.mjs';
+import { applyProviderEnvironment, claudeLoginEnvironment, claudeProviderEnvironment, codexProviderOverrides, flujoProviderModel, validateModelProvider } from './model-provider.mjs';
 import { FlujoProgram, FlujoSessionDriver, FLUJO_WORKER_PORT } from './cloud-lite/flujo-driver.mjs';
 import { FactoryControl } from './control.mjs';
 
@@ -42,11 +42,16 @@ export function requireReadyAgent(database, agentId) {
  * instead of its vendor login: Codex through the Responses API, Claude Code through the
  * Anthropic Messages API, FLUJO through a stored model record. `providerIndex` picks one of
  * several endpoints. For FLUJO this is the command that starts its server. `agentId` is required.
+ * `headless` builds a run with no terminal for Codex or Claude Code (`codex exec`, `claude -p`):
+ * it needs a prompt and prints its progress as JSON lines. `model` picks the program's model.
  */
-export function liteWorkerCommand({ provider, database, prompt, agentId, cwd = process.cwd(), modelProvider, providerKey, providerIndex = 0, env = process.env, port = FLUJO_WORKER_PORT, dataDirectory } = {}) {
+export function liteWorkerCommand({ provider, database, prompt, agentId, cwd = process.cwd(), modelProvider, providerKey, providerIndex = 0, env = process.env, port = FLUJO_WORKER_PORT, dataDirectory, headless = false, model } = {}) {
   if (!['codex', 'claude', 'flujo'].includes(provider)) throw new TypeError('provider must be codex, claude or flujo');
   if (typeof database !== 'string' || !database.trim()) throw new TypeError('database path is required');
   if (prompt !== undefined && (typeof prompt !== 'string' || !prompt.trim())) throw new TypeError('prompt must be nonempty');
+  if (headless && provider === 'flujo') throw new TypeError('A FLUJO worker has no terminal anyway: use startFlujoLiteWorker.');
+  if (headless && prompt === undefined) throw new TypeError('A worker with no terminal needs its prompt.');
+  if (model !== undefined && (typeof model !== 'string' || !/^[\w.:/@[\]-]{1,128}$/.test(model))) throw new TypeError('model must be a model name.');
   const db = resolve(database);
   workerIdentity(agentId);
   if (modelProvider !== undefined) {
@@ -60,20 +65,27 @@ export function liteWorkerCommand({ provider, database, prompt, agentId, cwd = p
     // Its own data folder, so a worker never touches the settings of a FLUJO someone uses by hand.
     env: { ...env, FLUJO_DATA_DIR: dataDirectory ?? resolve(homedir(), '.factory', 'lite-flujo', 'data'), FLUJO_PORT: String(port) },
   };
-  if (provider === 'claude') return {
-    command: 'claude', cwd,
-    ...(modelProvider ? { env: applyProviderEnvironment(env, claudeProviderEnvironment(modelProvider, { index: providerIndex, key: providerKey, inherited: env })) } : {}),
-    args: ['--dangerously-skip-permissions', '--strict-mcp-config',
-      '--mcp-config', JSON.stringify({ mcpServers: { factory: server } }), ...(prompt === undefined ? [] : [prompt])],
-  };
+  if (provider === 'claude') {
+    const environment = modelProvider ? applyProviderEnvironment(env, claudeProviderEnvironment(modelProvider, { index: providerIndex, key: providerKey, inherited: env })) : claudeLoginEnvironment(env);
+    // The prompt goes first: --mcp-config takes several values and would read a prompt after it as a file.
+    return {
+      command: 'claude', cwd, ...(environment ? { env: environment } : {}),
+      args: [...(headless ? ['-p'] : []), ...(prompt === undefined ? [] : [prompt]), '--dangerously-skip-permissions', '--strict-mcp-config',
+        ...(headless ? ['--output-format', 'stream-json', '--verbose'] : []), ...(model ? ['--model', model] : []),
+        '--mcp-config', JSON.stringify({ mcpServers: { factory: server } })],
+    };
+  }
   const toml = value => JSON.stringify(value);
   const config = `mcp_servers={factory={command=${toml(server.command)},args=[${server.args.map(toml).join(',')}]}}`;
-  // A provider gets its own Codex home, so no vendor login or earlier settings apply.
-  const home = resolve(homedir(), '.factory', modelProvider ? `lite-codex-${modelProvider.id}` : 'lite-codex');
-  return { command: 'codex', cwd, env: { ...env, CODEX_HOME: home, ...(modelProvider ? { [modelProvider.envKey]: providerKey } : {}) },
-    args: ['--sandbox', 'danger-full-access', '--ask-for-approval', 'never',
+  // A provider gets its own Codex home, so no vendor login or earlier settings apply. A run with no terminal
+  // cannot ask for a login: it uses the normal Codex login but none of the person's Codex settings.
+  const home = modelProvider ? resolve(homedir(), '.factory', `lite-codex-${modelProvider.id}`) : headless ? undefined : resolve(homedir(), '.factory', 'lite-codex');
+  return { command: 'codex', cwd, env: { ...env, ...(home ? { CODEX_HOME: home } : {}), ...(modelProvider ? { [modelProvider.envKey]: providerKey } : {}) },
+    args: [...(headless ? ['exec', '--sandbox', 'danger-full-access', '--config', 'approval_policy="never"', '--skip-git-repo-check', '--json', ...(modelProvider ? [] : ['--ignore-user-config'])]
+      : ['--sandbox', 'danger-full-access', '--ask-for-approval', 'never']),
     '--config', config,
     ...(modelProvider ? codexProviderOverrides(modelProvider, { index: providerIndex }).flatMap(entry => ['--config', entry]) : []),
+    ...(model ? ['--model', model] : []),
     ...(prompt === undefined ? [] : [prompt])] };
 }
 
@@ -132,7 +144,7 @@ export async function startFlujoLiteWorker({ origin, token, prompt, modelProvide
  */
 export function startLiteWorker({ stdio = 'inherit', spawnImpl = spawn, ...options } = {}) {
   if (options.provider === 'flujo') return startFlujoLiteWorker(options);
-  const spec = liteWorkerCommand(options);
+  const spec = liteWorkerCommand({ ...options, headless: false });
   requireReadyAgent(options.database, options.agentId);
   if (spec.env?.CODEX_HOME) mkdirSync(spec.env.CODEX_HOME, { recursive: true, mode: 0o700 });
   return spawnImpl(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, stdio });

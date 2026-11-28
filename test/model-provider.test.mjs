@@ -81,7 +81,7 @@ test('local lite workers launch Codex and Claude Code against a self-hosted mode
   assert.equal('ANTHROPIC_API_KEY' in claude.env, false); assert.equal('CLAUDE_CODE_OAUTH_TOKEN' in claude.env, false);
   assert.equal(claude.env.PATH, '/bin');
   assert.equal(JSON.stringify(claude.args).includes(key), false);
-  assert.equal(liteWorkerCommand({ provider: 'claude', database: 'board.sqlite', agentId: 'builder' }).env, undefined, 'without a provider Claude keeps its own login');
+  assert.equal(liteWorkerCommand({ provider: 'claude', database: 'board.sqlite', agentId: 'builder', env: { PATH: '/bin' } }).env, undefined, 'without a provider Claude keeps its own login');
   assert.throws(() => liteWorkerCommand({ provider: 'codex', database: 'board.sqlite', agentId: 'builder', modelProvider: endpoint() }), /API key/);
   assert.throws(() => liteWorkerCommand({ provider: 'claude', database: 'board.sqlite', agentId: 'builder', modelProvider: endpoint({ apis: ['responses'] }), providerKey: key }), /anthropic API/);
 });

@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { FactoryControl } from './control.mjs';
 import { startLiteWorker } from './lite-worker.mjs';
+import { LocalWorkers } from './local-workers.mjs';
 import { FactoryTemplateCatalog } from './template-catalog.mjs';
 
 /** A local, durable coordinator. No provider calls or worker processes are started. */
@@ -87,6 +88,8 @@ export class Factory {
   pause() { return this.#withControl(control => control.pause()); }
   resume() { return this.#withControl(control => control.resume()); }
   startLiteWorker(options = {}) { return startLiteWorker({ ...options, database: this.database }); }
+  /** Workers started in the background on this computer, one per agent: `await factory.workers.start({ agentId })`. */
+  get workers() { return new LocalWorkers(this.database); }
 }
 
 export { FactoryControl } from './control.mjs';
@@ -102,10 +105,11 @@ export { buildSaviaCasePlan } from './flujo-swarm/template/savia-case-plan.mjs';
 export { observeSaviaCaseTopology } from './flujo-swarm/template/savia-topology.mjs';
 export { createPresentationServer, startPresentationServer } from './presentation.mjs';
 export { createObservatoryClient } from './observatory-client.mjs';
-export { liteWorkerCommand, startLiteWorker, startFlujoLiteWorker } from './lite-worker.mjs';
+export { liteWorkerCommand, startLiteWorker, startFlujoLiteWorker, workerIdentity, requireReadyAgent } from './lite-worker.mjs';
+export { LocalWorkers, localWorkerPrompt, workerActivity, LOCAL_WORKER_PROVIDERS } from './local-workers.mjs';
 export { ModalSelfHostedModel, selfHostedProfiles, probeSelfHostedModel, modalResult, readBoundedJson, modalEndpointOrigin, runCommand, SELFHOST_MODAL_DIR, SELFHOSTED_KEY_ENV } from './selfhost/modal.mjs';
 export { RunPodSelfHostedModel, runpodGpus, runpodEndpointOrigin, runpodPodRequest, SELFHOST_RUNPOD_DIR, RUNPOD_API, RUNPOD_KEY_ENV } from './selfhost/runpod.mjs';
-export { MODEL_PROVIDER_APIS, WORKER_PROGRAM_APIS, LOCAL_MODEL_HOSTS, validateModelProvider, providerPrograms, codexProviderConfig, codexProviderOverrides, claudeProviderEnvironment, flujoProviderModel, programApi } from './model-provider.mjs';
+export { MODEL_PROVIDER_APIS, WORKER_PROGRAM_APIS, LOCAL_MODEL_HOSTS, validateModelProvider, providerPrograms, codexProviderConfig, codexProviderOverrides, claudeProviderEnvironment, claudeLoginEnvironment, flujoProviderModel, programApi } from './model-provider.mjs';
 export { FlujoProgram, FlujoSessionDriver, flujoEnvironment } from './cloud-lite/flujo-driver.mjs';
 export { FactoryCloudLiteFleet, CodexSubscriptionBroker, ClaudeSubscriptionBroker } from './cloud-lite/fleet.mjs';
 export { FactoryDockerLiteFleet, createDockerInfrastructure, DOCKER_WORKER_IMAGE } from './cloud-lite/docker.mjs';
