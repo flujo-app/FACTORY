@@ -272,6 +272,9 @@ export class ClaudeSessionDriver extends EventEmitter {
     const last = { inputTokens: (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0), cachedInputTokens: usage.cache_read_input_tokens ?? 0, outputTokens: usage.output_tokens ?? 0 };
     for (const name of Object.keys(last)) thread.totals[name] += last[name];
     this.notify('thread/tokenUsage/updated', { threadId: thread.id, turnId: turn.id, tokenUsage: { last, total: { ...thread.totals } } });
+    // A turn already being ended (a required MCP server did not connect, another session opened) keeps
+    // that outcome: a result read in the same chunk, before the process is gone, does not undo it.
+    if (turn.killing) return;
     if (turn.interrupting) {
       // Stop wins over a queued message, which would otherwise start running now.
       clearTimeout(turn.interruptTimer);

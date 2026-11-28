@@ -14,7 +14,10 @@ const resumed = flag('--resume');
 const session = resumed ?? flag('--session-id');
 const transcript = join(process.env.CLAUDE_CONFIG_DIR, 'projects', '-fake', `${session}.jsonl`);
 if (process.env.FAKE_CLAUDE_LOG) appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ args, cwd: process.cwd(), env: process.env }) + '\n');
-const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+// --fake-init-with-reply holds everything back until the first message, then writes it with that
+// message's reply in one chunk: the driver reads the session's start and the turn's result together.
+let held = args.includes('--fake-init-with-reply') ? [] : null;
+const send = value => { if (held) held.push(JSON.stringify(value) + '\n'); else process.stdout.write(JSON.stringify(value) + '\n'); };
 const emit = (type, extra = {}) => send({ type, session_id: session, uuid: randomUUID(), ...extra });
 
 if (resumed && !existsSync(transcript)) {
@@ -78,6 +81,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     finish({ subtype: 'success', is_error: false, result: `steered by: ${text}` });
     return;
   }
-  if (value.type === 'user') { queue.push(value); next(); }
+  if (value.type === 'user') {
+    queue.push(value); next();
+    if (held) { const chunk = held.join(''); held = null; process.stdout.write(chunk); }
+  }
 }).on('close', () => { inputEnded = true; if (!running && !queue.length) process.exit(0); });
 setInterval(() => {}, 1000);
