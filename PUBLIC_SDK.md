@@ -1,11 +1,17 @@
 # Public local Factory SDK, CLI, and MCP
 
-Version 0.12.0 is distributed as a versioned package in
-[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.12.0):
+Version 0.13.0 is on npm as `flujo-factory`, and in
+[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.13.0) with checksums:
 
 ```sh
-npm install https://github.com/flujo-app/FACTORY/releases/download/v0.12.0/flujo-factory-0.12.0.tgz
+npm install flujo-factory
+npm install https://github.com/flujo-app/FACTORY/releases/download/v0.13.0/flujo-factory-0.13.0.tgz
 ```
+
+New in 0.13.0: the agent you already use can run the team through the MCP server, starting,
+watching and stopping each worker on this computer; see
+[Let your agent run the team](#let-your-agent-run-the-team). Every local worker is now one named
+agent (`agentId`, `factory-lite --agent`), never `root`.
 
 FACTORY can serve an open-weight model on your own Modal GPUs and run workers on it.
 `ModalSelfHostedModel` and `factory-selfhost` deploy, verify, stop and retire a vLLM endpoint
@@ -22,7 +28,7 @@ streaming deltas are no longer traced unless `traceDeltas` is set.
 `FactoryControl` and `executeEffect` are public exports for integrations that
 retain FACTORY's durable admission while using an existing fleet executor.
 Repeating an effect key observes its original outcome without dispatching again.
-The release does not require npm registry publication or private package access.
+Installing it needs no private package access.
 
 The optional [verified workflow SDK](WORKFLOWS.md) adds frozen candidates,
 independent review, executable verification, portable artifacts, typed events,
@@ -91,7 +97,8 @@ At `bf8d350`, the fresh public Git install exported `SpendingLedger` and
 refused `FactoryManagedFleet` construction without it. Construction with an
 initialized ledger passed under Node 24 with zero provider calls; see the
 same evidence record.
-`flujo-factory` is not yet published to the npm registry.
+Since 0.13.0 `flujo-factory` is published to the npm registry. A release's tarball on GitHub
+is the one npm gets: `.github/workflows/publish-npm.yml` publishes it after checking its checksum.
 
 ## Let your agent run the team
 
@@ -100,13 +107,13 @@ client). That agent becomes the supervisor of a team on this computer: it create
 assigns the work, starts each worker and watches them, through the board's own tools.
 
 ```sh
-npm install -g https://github.com/flujo-app/FACTORY/releases/download/v0.13.0/flujo-factory-0.13.0.tgz
+npm install -g flujo-factory
 claude mcp add factory -- factory-mcp team.sqlite      # Claude Code
 codex mcp add factory -- factory-mcp team.sqlite       # Codex
 ```
 
-On Windows, Claude Code starts an npm command through `cmd`:
-`claude mcp add factory -- cmd /c factory-mcp team.sqlite`. A relative board path is read
+The same line works on Windows (checked with Claude Code 2.1.289); if a Claude Code there
+cannot start the server, put `cmd /c` in front of `factory-mcp`. A relative board path is read
 from the folder the agent runs in.
 
 The server tells the agent how to run a team (the MCP `instructions` field), so a plain

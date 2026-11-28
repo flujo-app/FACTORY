@@ -180,7 +180,7 @@ test('a program that cannot start is reported, not left as running', async () =>
   assert.match(failed.error, /Could not start/);
 });
 
-test('only the supervisor\'s MCP connection can start workers; each connection explains its own job', async t => {
+test('public MCP stdio: only the supervisor\'s connection can start workers; each connection explains its own job', async t => {
   const { database } = team('factory-local-worker-mcp-');
   const supervisor = new Client({ name: 'supervisor-test', version: '1.0.0' });
   const worker = new Client({ name: 'worker-test', version: '1.0.0' });
