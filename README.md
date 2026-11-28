@@ -38,7 +38,7 @@ npm install -g https://github.com/flujo-app/FACTORY/releases/download/v0.13.0/fl
 claude mcp add factory -- factory-mcp team.sqlite
 ```
 
-Using Codex? `codex mcp add factory -- factory-mcp team.sqlite`. On Windows, Claude Code needs `cmd /c` in front: `claude mcp add factory -- cmd /c factory-mcp team.sqlite`.
+Using Codex? `codex mcp add factory -- factory-mcp team.sqlite`.
 
 Workers sign in the way `claude` and `codex` do in your terminal. If Claude Code workers can't sign in, run `claude setup-token` and add `-e CLAUDE_CODE_OAUTH_TOKEN=<the token>` to the `claude mcp add` line. [More on signing in.](PUBLIC_SDK.md#let-your-agent-run-the-team)
 

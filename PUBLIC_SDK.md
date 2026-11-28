@@ -110,8 +110,8 @@ claude mcp add factory -- factory-mcp team.sqlite      # Claude Code
 codex mcp add factory -- factory-mcp team.sqlite       # Codex
 ```
 
-On Windows, Claude Code starts an npm command through `cmd`:
-`claude mcp add factory -- cmd /c factory-mcp team.sqlite`. A relative board path is read
+The same line works on Windows (checked with Claude Code 2.1.289); if a Claude Code there
+cannot start the server, put `cmd /c` in front of `factory-mcp`. A relative board path is read
 from the folder the agent runs in.
 
 The server tells the agent how to run a team (the MCP `instructions` field), so a plain
