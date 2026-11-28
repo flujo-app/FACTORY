@@ -77,7 +77,7 @@ actual existing-state API witness still reports loaded build `8f5a940`, revision
 replacement FACTORY API remain rollout gates. Qualify every active reader before
 live writes; source compatibility alone does not qualify deployed assets. Exact
 owner evidence and the separate FACTORY 324-test result are recorded in
-[QUALIFICATION.md](QUALIFICATION.md).
+[QUALIFICATION.md](docs/history/QUALIFICATION.md).
 
 `GET /v1/snapshot` is an alias for this configured single factory, with the same
 authentication and response identity. The browser adapter must still validate

@@ -3,13 +3,13 @@
 > The engineering record from FACTORY's early pilot, kept as it was written. To use FACTORY today, start with the [README](README.md).
 
 For the installable local SDK, CLI, and MCP server, see [Public Factory interfaces](PUBLIC_SDK.md).
-For current cross-product adoption and release gates, see [Integration status](INTEGRATION_STATUS.md).
+For current cross-product adoption and release gates, see [Integration status](docs/history/INTEGRATION_STATUS.md).
 Factory is available under the [MIT License](LICENSE).
 
 The factory's first mission is to improve FLUJO, optimizing the time from an
 accepted requirement to independently accepted delivery within quality and cost
 constraints. This directory contains the first runnable **local coordination and
-recovery pilot**. The larger design is in [FACTORY_DESIGN.md](FACTORY_DESIGN.md) and
+recovery pilot**. The larger design is in [FACTORY_DESIGN.md](docs/history/FACTORY_DESIGN.md) and
 [FEDERATION.md](FEDERATION.md).
 
 ## October 4 priority
@@ -232,7 +232,7 @@ All four paid reservations are `retired-meter-pending`, retaining the full $100
 with $0 unallocated. Recorded observations conservatively round to 30 cents;
 they are neither exact total spend nor a strict monetary lower bound. Final spend
 remains unknown and no new paid run is admitted. See
-[QUALIFICATION.md](QUALIFICATION.md) for evidence and remaining work.
+[QUALIFICATION.md](docs/history/QUALIFICATION.md) for evidence and remaining work.
 
 Source `d9d87c6ebbd05b6c82bdbf0f7c537e76eb4b9a66` repeats shared paid-admission checks after awaited
 stage notifications and FLUJO source discovery, immediately before paid SDK,
@@ -325,7 +325,7 @@ about one second and reciprocal recovery about 1.29 seconds in this trial.
 It creates no control or spending authority. Independent-host deployment, native
 enrollment, Modal GPU/native Flow and a development-speed comparison remain open.
 See [PEER_MESSAGING.md](PEER_MESSAGING.md) and
-[QUALIFICATION.md](QUALIFICATION.md).
+[QUALIFICATION.md](docs/history/QUALIFICATION.md).
 
 Source `5293cfb22adde92d64ac27e3441b9b43f1d881c4` adds explicit operation completion
 and task cancellation. Completion requires an immutable operation contract and
@@ -348,7 +348,7 @@ without another launch or cleanup. Controller epoch 5/revision 92, paid revision
 19, all original SQL histories and source bytes stayed unchanged. Commands remain
 disabled. Brain's reader source is qualified; active O readers still need
 qualification before any later live terminal transition. See [LIFECYCLE.md](LIFECYCLE.md) and
-[QUALIFICATION.md](QUALIFICATION.md).
+[QUALIFICATION.md](docs/history/QUALIFICATION.md).
 
 Source `ac8b51fbf2833d347a0d96ed7f422a0bd82412bc` rejects invalid HTTP
 continuations before the pinned Hub SDK appends bytes, including across redirects
@@ -377,7 +377,7 @@ actual journals and their 15 operations without changing their database/WAL byte
 or paid accounting. All three prefetch outcomes remain unknown. This view reports
 persisted history rather than fresh provider status and does not establish model
 inference or native Flow success. See [MODAL_OBSERVATION.md](MODAL_OBSERVATION.md)
-for its separate contract and [QUALIFICATION.md](QUALIFICATION.md) for the exact
+for its separate contract and [QUALIFICATION.md](docs/history/QUALIFICATION.md) for the exact
 test and live-witness records.
 
 Source `8f5a94048e9c8be007cf3b5229607783b49cd47f` fixes the pinned vLLM startup
@@ -388,7 +388,7 @@ and after the final run. Earlier unstable/interrupted qualification attempts are
 preserved separately. GPU boot, inference and native Flow remain unproven;
 local artifact bytes were subsequently validated as described below. See the
 [model definition](modal/README.md) and
-[qualification record](QUALIFICATION.md).
+[qualification record](docs/history/QUALIFICATION.md).
 
 Actual local pinned-weight preparation passed after a reviewed resume. A separate
 process independently validated all **13 files / 15.24 GB** in **61.60 seconds**,
@@ -411,7 +411,7 @@ at controller events 90/91, preserving reviewed work and the unfinished root lau
 task. Root logical capacity returned by $60 once; paid revision 17 still holds all
 $100. Actual API checks project the new state under its existing loaded build
 `8f5a940`. Physical quiescence and final billing remain unverified. See
-[LIFECYCLE.md](LIFECYCLE.md) and [QUALIFICATION.md](QUALIFICATION.md).
+[LIFECYCLE.md](LIFECYCLE.md) and [QUALIFICATION.md](docs/history/QUALIFICATION.md).
 
 ## Run locally
 
@@ -575,7 +575,7 @@ the Modal/open-weight model path. `src/spending.mjs` conserves one durable USD
 allowance across providers, using integer cents and serialized admission. The
 first experiment reserved $10 for Fly and $30 for Modal. Two further, distinct
 Modal experiments each hold $30; all $100 is reserved and $0 remains unallocated. Current
-results and billing status are recorded in [QUALIFICATION.md](QUALIFICATION.md).
+results and billing status are recorded in [QUALIFICATION.md](docs/history/QUALIFICATION.md).
 All four reservations are now retired pending final billing, with the full holds
 unchanged. The latest paid revision is 19; its 30 recorded cents are conservatively
 rounded partial observations, not exact total spend. No fresh paid experiment is

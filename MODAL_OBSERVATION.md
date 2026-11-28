@@ -79,7 +79,7 @@ revision 17 still holds all US$100, with no free admission capacity, 24 cents in
 conservatively rounded partial observations, and unknown final billing. No
 provider call, paid dispatch, inference, or native FLUJO Flow occurred in this
 verification. Exact evidence and remaining proofs are in
-[QUALIFICATION.md](QUALIFICATION.md).
+[QUALIFICATION.md](docs/history/QUALIFICATION.md).
 
 The service was restored at build `8f5a94048e9c8be007cf3b5229607783b49cd47f` on
 port4344 after both previous endpoints were observed unreachable. Its frozen full

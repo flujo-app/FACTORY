@@ -12,7 +12,7 @@ throughput measure. Compare task classes and include review, integration and rew
 The owner's larger vision is a network of FLUJO instances that can deploy further
 cloud instances, work on separate problems or competing approaches, communicate,
 and monitor one another. This document extends the
-[factory notebook](FACTORY_DESIGN.md).
+[factory notebook](docs/history/FACTORY_DESIGN.md).
 
 ## A cell is a complete local work system
 
@@ -134,7 +134,7 @@ Modal-journal observations in both directions, then confirmed both gateways had
 closed with source/accounting witnesses unchanged. This establishes local
 protocol recovery and advisory integration; deployed peers and independently
 hosted failover still need acceptance. Exact evidence is in
-[QUALIFICATION.md](QUALIFICATION.md).
+[QUALIFICATION.md](docs/history/QUALIFICATION.md).
 
 Automatic mutual watching is now implemented and locally qualified in source
 `26c8cc4637a8f89c2f4a83092cb5d35f735794fc` (**335/335** complete checks). Two native
@@ -146,7 +146,7 @@ and both-process restart after an inbox commit with a lost ACK. Revision floors
 survive interruption and regressed current state becomes unavailable. This is
 same-host advisory recovery; deployment across independent hosts and automatic
 native enrollment still need acceptance. Exact evidence is in
-[QUALIFICATION.md](QUALIFICATION.md).
+[QUALIFICATION.md](docs/history/QUALIFICATION.md).
 
 ## Watching is separate from taking over
 
@@ -297,7 +297,7 @@ The first partial live delegation proof has now passed: real parent/child FLUJO
 workers, coordinator-mediated child admission, independent review, owned teardown
 and a separate same-host provider witness. It does not yet qualify the full
 experiment below. Exact evidence and remaining scope are in
-[the qualification record](QUALIFICATION.md).
+[the qualification record](docs/history/QUALIFICATION.md).
 
 1. Select one bounded FLUJO improvement and a common acceptance contract.
 2. Provision one cloud development cell and an independently hosted watcher,
