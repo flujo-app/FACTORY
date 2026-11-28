@@ -28,6 +28,7 @@
     "scripts/savia-local-live-smoke.mjs",
     "scripts/docker-fleet-smoke.mjs",
     "scripts/sprite-fleet-smoke.mjs",
+    "scripts/local-team-smoke.mjs",
     "selfhost/README.md",
     "selfhost/modal/*.py",
     "selfhost/modal/prices.json",
@@ -69,6 +70,7 @@
     "smoke:savia-local-flujo": "node scripts/savia-local-live-smoke.mjs",
     "smoke:docker-fleet": "node scripts/docker-fleet-smoke.mjs",
     "smoke:sprite-fleet": "node scripts/sprite-fleet-smoke.mjs",
+    "smoke:local-team": "node scripts/local-team-smoke.mjs",
     "pilot": "node scripts/pilot.mjs",
     "factory": "node bin/factory.mjs"
   },

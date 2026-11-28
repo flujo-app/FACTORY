@@ -33,7 +33,8 @@ test('lite workers launch native CLIs with only the Factory MCP configuration', 
   for (const provider of ['codex', 'claude']) {
     const spec = liteWorkerCommand({ provider, database: 'board.sqlite', agentId: 'builder', prompt: 'Work on the board' });
     assert.equal(spec.command, provider);
-    assert.equal(spec.args.at(-1), 'Work on the board');
+    // Claude Code's --mcp-config takes several values, so its prompt comes first.
+    assert.equal(provider === 'claude' ? spec.args[0] : spec.args.at(-1), 'Work on the board');
     assert.ok(spec.args.join(' ').includes('factory-mcp.mjs'));
     assert.ok(spec.args.join(' ').includes('board.sqlite'));
     assert.ok(spec.args.join(' ').includes('--actor'), 'the board knows which agent this worker is');
