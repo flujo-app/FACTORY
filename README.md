@@ -5,11 +5,12 @@
   <img src="assets/banner-light.webp" alt="FACTORY, the swarm engine for your app. Your subscription, your own GPUs or any server flow into FACTORY and power your team of agents." width="100%">
 </picture>
 
-<h3 align="center">Run a whole team of AI agents from a few lines of code.</h3>
+<h3 align="center">Your AI agent runs a whole team of AI agents.</h3>
 
 <p align="center">
-  FACTORY is a reusable swarm engine you drop into your own app.<br>
-  Bring the AI subscription you already pay for, or host open models on your own GPUs.
+  Connect FACTORY to Claude Code or Codex, then say what you want done.<br>
+  Your agent puts the team together, hands out the work and keeps watch.<br>
+  Work only counts once a second agent has checked it.
 </p>
 
 <p align="center">
@@ -20,76 +21,92 @@
 
 <p align="center">
   <a href="#try-it-in-a-minute"><b>Try it</b></a> &nbsp;·&nbsp;
+  <a href="#how-it-works"><b>How it works</b></a> &nbsp;·&nbsp;
   <a href="#bring-your-own-ai"><b>Bring your own AI</b></a> &nbsp;·&nbsp;
   <a href="#go-big"><b>Go big</b></a> &nbsp;·&nbsp;
-  <a href="PUBLIC_SDK.md"><b>Full guide</b></a>
+  <a href="PUBLIC_SDK.md#let-your-agent-run-the-team"><b>Full guide</b></a>
 </p>
 
 <br>
 
 ## Try it in a minute
 
+**1. Install FACTORY and connect it to your agent.**
+
 ```sh
-npm install https://github.com/flujo-app/FACTORY/releases/download/v0.12.0/flujo-factory-0.12.0.tgz
+npm install -g https://github.com/flujo-app/FACTORY/releases/download/v0.13.0/flujo-factory-0.13.0.tgz
+claude mcp add factory -- factory-mcp team.sqlite
 ```
 
-```js
-import { Factory } from 'flujo-factory';
+Using Codex? `codex mcp add factory -- factory-mcp team.sqlite`. On Windows, Claude Code needs `cmd /c` in front: `claude mcp add factory -- cmd /c factory-mcp team.sqlite`.
 
-const factory = new Factory('team.sqlite');
+Workers sign in the way `claude` and `codex` do in your terminal. If Claude Code workers can't sign in, run `claude setup-token` and add `-e CLAUDE_CODE_OAUTH_TOKEN=<the token>` to the `claude mcp add` line. [More on signing in.](PUBLIC_SDK.md#let-your-agent-run-the-team)
 
-factory.createSwarm({
-  mission: 'Build a landing page',
-  agents: [
-    { id: 'builder', role: 'developer' },
-    { id: 'reviewer', role: 'verifier' },
-  ],
-});
+**2. Ask your agent.**
 
-factory.startLiteWorker({ provider: 'claude', agentId: 'builder', prompt: 'Work on the Factory board' });
-```
+> Use FACTORY to build a landing page for my bakery. One builder makes it, one reviewer checks it.
 
-That's a team. Claude Code opens in your terminal on your normal login, sees the shared job board and gets to work. Change `'claude'` to `'codex'` to use Codex instead.
+That's all. Your agent uses the tools FACTORY gives it to:
+
+1. **set up the team**: a builder and a reviewer;
+2. **write the task**: what to make, and what counts as done;
+3. **start each team member** as its own Claude Code or Codex on your computer, each locked to its own name;
+4. **keep watch**: the builder hands the page in, the reviewer checks it, and the task only counts as done when the reviewer accepts it.
+
+Ask for "Codex" and the workers run on Codex instead. Ask your agent how it's going at any time.
 
 > [!WARNING]
 > Workers can read, change and run anything on the computer they're on, with no permission prompts. Start them in a folder or machine you're happy to hand over.
 
 <br>
 
+## How it works
+
+<table>
+  <tr>
+    <td width="50%" valign="top"><b>🗂️ One shared job board</b><br>A small file in your folder. Agents take work from it, so two never do the same job. Everything is saved as it happens, so you can stop and pick up again later.</td>
+    <td width="50%" valign="top"><b>🪪 One name per worker</b><br>Each worker can only take, hand in and review work as itself. The reviewer can't be the builder, and no worker can act as the boss.</td>
+  </tr>
+  <tr>
+    <td valign="top"><b>✅ Work counts after review</b><br>A task is done only when its reviewer accepts it, and any checks you asked for (commands that must pass) have passed. <a href="WORKFLOWS.md">How review works.</a></td>
+    <td valign="top"><b>😴 Waiting is free</b><br>A worker with nothing to do waits without using your AI plan, wakes up when there is new work for it, and stops by itself when its part is done.</td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><h1>1 sentence</h1>was enough for Claude Code to set up a builder and a reviewer, get a file made and checked, and report back<br><sub><a href="evidence/local-team-20261128.json">in a real run</a>, about one minute from start to finish</sub></td>
+    <td align="center" width="50%"><h1>100</h1>agent sessions on 10 cloud machines<br><sub><a href="evidence/cloud-lite-run-20261014.json">in one real run</a>; it was a scale test, and no finished change is credited to the team</sub></td>
+  </tr>
+</table>
+
+<br>
+
 ## Bring your own AI
 
-Your agents, your choice of brain. Switching is one setting.
+Your agents, your choice of brain. Your agent picks it when it starts a worker.
 
 | | 💳 Your subscription | 🖥️ Your own GPUs | 🔌 Any server |
 |---|---|---|---|
 | **Runs on** | Claude Code or Codex | Qwen or Nemotron on your Modal account, Nemotron on RunPod GPUs | Anything that speaks the OpenAI or Anthropic API |
-| **You pay** | The plan you already have | From about $4.84 an hour while running, nothing when idle | Whatever that server costs |
-| **Your code goes to** | That AI company | Nowhere. It stays in your account | That server |
-| **Setup** | Sign in once | One function call | One setting |
+| **You pay** | The plan you already have | From about $4.84 an hour while it runs ([Modal list price](selfhost/README.md), GPU only), nothing when idle | Whatever that server costs |
+| **Your code goes to** | That AI company | Only your own Modal or RunPod account | That server |
+| **Setup** | Sign in once | Two commands | One small file |
 
-<details open>
+<details>
 <summary><b>🖥️ Host your own model</b></summary>
 <br>
 
-Needs Python with `pip install modal`, and a signed-in Modal account. FACTORY sets up the GPU server, checks it works, and gives your agents the address and key.
+Needs Python with `pip install modal`, and a signed-in Modal account. FACTORY sets up the GPU server, checks it works, and writes down its address. Your agent can run these for you:
 
-```js
-import { ModalSelfHostedModel } from 'flujo-factory';
-
-const model = new ModalSelfHostedModel({ directory: '/private/model' });
-await model.deploy({ profile: 'qwen' });
-
-factory.startLiteWorker({
-  provider: 'claude',
-  agentId: 'builder',
-  modelProvider: model.endpoint(),
-  providerKey: await model.key(),
-});
+```sh
+factory-selfhost deploy --dir ./private/model --profile qwen
+factory-selfhost endpoint --dir ./private/model --out endpoint.json
 ```
 
-When you're done, `await model.retire()` deletes it all. [More on self-hosting →](selfhost/README.md)
+Then tell your agent to start the workers with `endpoint.json`. The key stays in an environment variable that the file names. `factory-selfhost retire --dir ./private/model` deletes it all. [More on self-hosting →](selfhost/README.md)
 
-**On RunPod instead,** for example on RunPod credits: `new RunPodSelfHostedModel({ directory })` with your key in `RUNPOD_API_KEY`, then the same calls. It starts Nemotron on a B300 (or a B200 or H200 when none is free), and the pod switches itself off after 8 idle minutes. A stopped pod only costs its weights disk, about $22 a month, until you retire it. [How to start and stop it →](selfhost/runpod/README.md)
+**On RunPod instead,** for example on RunPod credits: add `--cloud runpod` and your key in `RUNPOD_API_KEY`. It starts Nemotron on a B300 (or a B200 or H200 when none is free), and the pod switches itself off after 8 idle minutes. A stopped pod only costs its disk, about $22 a month, until you retire it. [How to start and stop it →](selfhost/runpod/README.md)
 
 </details>
 
@@ -97,19 +114,16 @@ When you're done, `await model.retire()` deletes it all. [More on self-hosting �
 <summary><b>🔌 Use any server</b></summary>
 <br>
 
-```js
-factory.startLiteWorker({
-  provider: 'claude',
-  agentId: 'builder',
-  modelProvider: {
-    id: 'my-server',
-    envKey: 'MY_MODEL_KEY',
-    baseUrls: ['https://models.example.com/v1'],
-    apis: ['anthropic'],
-    model: 'my-model',
-  },
-  providerKey: process.env.MY_MODEL_KEY,
-});
+Describe the server in a small file, put its key in the environment variable the file names, and tell your agent to start the workers with it:
+
+```json
+{
+  "id": "my-server",
+  "envKey": "MY_MODEL_KEY",
+  "baseUrls": ["https://models.example.com/v1"],
+  "apis": ["anthropic"],
+  "model": "my-model"
+}
 ```
 
 </details>
@@ -118,7 +132,14 @@ factory.startLiteWorker({
 
 ## Go big
 
-The same idea, on as many cloud machines as you want. Needs a [Fly.io](https://fly.io) account and [flujo-cloud](https://github.com/flujo-app/flujo-cloud).
+The same idea on many machines at once: whole fleets of teams in the cloud on [Fly.io](https://fly.io), on Fly.io Sprites, or in Docker on your own computer. Today a fleet starts from a short script, which your agent can write and run for you. Fleet tools for your agent, like the ones above, are planned ([#46](https://github.com/flujo-app/FACTORY/issues/46)).
+
+<details>
+<summary><b>☁️ On Fly.io</b></summary>
+
+<br>
+
+Needs a [Fly.io](https://fly.io) account and [flujo-cloud](https://github.com/flujo-app/flujo-cloud).
 
 ```js
 import { FactoryCloudLiteFleet, ClaudeSubscriptionBroker } from 'flujo-factory';
@@ -139,12 +160,14 @@ await fleet.deploy({
 }, { image, bundlePath });
 ```
 
+</details>
+
 <details>
-<summary><b>🐳 Or on your own computer, with Docker</b></summary>
+<summary><b>🐳 In Docker on your own computer</b></summary>
 
 <br>
 
-The same fleet in local containers: no cloud account, no extra setup beyond Docker. `prebuild: true` sets the workers up once, so every container starts in seconds. A model server on your own computer (Ollama, LM Studio) works too. [How it works.](PUBLIC_SDK.md#lite-fleets-on-local-docker)
+No cloud account, nothing to set up beyond Docker. `prebuild: true` sets the workers up once, so every container starts in seconds. A model server on your own computer (Ollama, LM Studio) works too. [How it works.](PUBLIC_SDK.md#lite-fleets-on-local-docker)
 
 ```js
 import { FactoryDockerLiteFleet, ClaudeSubscriptionBroker } from 'flujo-factory';
@@ -167,7 +190,7 @@ await fleet.deploy({
 </details>
 
 <details>
-<summary><b>🧚 Or on Fly.io Sprites, with no image to build</b></summary>
+<summary><b>🧚 On Fly.io Sprites, with no image to build</b></summary>
 
 <br>
 
@@ -194,48 +217,51 @@ await fleet.deploy({
 
 </details>
 
-<table>
-  <tr>
-    <td align="center" width="33%"><h1>100</h1>agents on 10 cloud machines<br><sub><a href="evidence/cloud-lite-run-20261014.json">in one real run</a></sub></td>
-    <td align="center" width="33%"><h1>190</h1>agents sharing one GPU<br><sub><a href="selfhost/README.md#measured-long-agent-conversations-300-token-answers-histories-11k100k-tokens">in one real coding run</a></sub></td>
-    <td align="center" width="33%"><h1>~$20</h1>of GPU time for that run<br><sub>2 hours 18 minutes</sub></td>
-  </tr>
-</table>
-
 <br>
 
-## What you get
+## Prefer to write the code yourself?
 
-<table>
-  <tr>
-    <td width="50%" valign="top"><b>🗂️ A shared job board</b><br>Agents claim work, so two never pick up the same job.</td>
-    <td width="50%" valign="top"><b>✅ Independent review</b><br>One agent builds, another checks. <a href="WORKFLOWS.md">Work only counts once it passes.</a></td>
-  </tr>
-  <tr>
-    <td valign="top"><b>♻️ Survives crashes</b><br>Restart any time. A job that was already sent is never sent twice.</td>
-    <td valign="top"><b>💰 Budgets</b><br>Give each agent a share. It can't hand out more than it has.</td>
-  </tr>
-  <tr>
-    <td valign="top"><b>🤖 Your choice of worker</b><br>Claude Code, Codex or <a href="https://github.com/mario-andreschak/FLUJO">FLUJO</a>, on your PC or in the cloud.</td>
-    <td valign="top"><b>🧩 Use it your way</b><br>From your code, from the command line, or as an MCP tool for other agents.</td>
-  </tr>
-</table>
+Everything your agent does is also a few lines of JavaScript:
+
+```js
+import { Factory, FactoryWorkflow } from 'flujo-factory';
+
+const factory = new Factory('team.sqlite');
+factory.createSwarm({
+  mission: 'Build a landing page',
+  agents: [{ id: 'builder', role: 'developer' }, { id: 'reviewer', role: 'verifier' }],
+});
+
+const board = new FactoryWorkflow(factory.database);
+board.createTask({
+  taskId: 'page', assignee: 'builder', reviewerId: 'reviewer',
+  problem: 'Build a landing page for a bakery in index.html.',
+  acceptance: 'One page that reads well on a phone.',
+  verificationPolicy: { mode: 'review-only', reason: 'Design is a judgment call.' },
+});
+board.close();
+
+await factory.workers.start({ agentId: 'builder' });
+await factory.workers.start({ agentId: 'reviewer' });
+```
+
+There is a command line too (`factory`, `factory-lite`). [Full guide →](PUBLIC_SDK.md)
 
 <br>
 
 ## Good to know
 
-- **Budgets are bookkeeping.** They limit what FACTORY hands out. They don't stop your provider from charging you, so set limits there too.
+- **After a crash, nothing is quietly done twice.** FACTORY writes down every outside action before it starts it. If a crash leaves one unclear, it is flagged for you to check instead of being repeated. It cannot undo what an outside service already did.
+- **Budgets are bookkeeping.** You can give each agent a share of a budget, and FACTORY won't hand out more than the total. It doesn't stop your provider from charging you, so set limits there too.
 - **Check your AI plan's terms** before running lots of agents on one subscription.
 - **Not on npm yet.** Install from [GitHub Releases](https://github.com/flujo-app/FACTORY/releases), as shown above.
 - **In the cloud you can lock agents down** with `sandbox: 'workspace-write'`. [See the guide.](PUBLIC_SDK.md#claude-code-as-the-worker-program)
-- **Give every agent more tools** with `mcpServers` in a fleet plan: MCP servers in each container or on the network, with their keys kept out of logs. [See the guide.](PUBLIC_SDK.md#extra-mcp-servers-for-every-agent)
-- **Your own instructions replace the built-in ones,** including how to use the shared job board. [See the guide.](PUBLIC_SDK.md#agent-instructions-and-the-job-board)
+- **Give every fleet agent more tools** with `mcpServers` in a fleet plan. [See the guide.](PUBLIC_SDK.md#extra-mcp-servers-for-every-agent)
 
 <br>
 
 ## Learn more
 
-[Full SDK guide](PUBLIC_SDK.md) &nbsp;·&nbsp; [Self-hosted models](selfhost/README.md) &nbsp;·&nbsp; [Reviewed workflows](WORKFLOWS.md) &nbsp;·&nbsp; [Early pilot notes](https://github.com/flujo-app/FACTORY/blob/main/PILOT_NOTES.md)
+[Your agent runs the team](PUBLIC_SDK.md#let-your-agent-run-the-team) &nbsp;·&nbsp; [Full SDK guide](PUBLIC_SDK.md) &nbsp;·&nbsp; [Self-hosted models](selfhost/README.md) &nbsp;·&nbsp; [How review works](WORKFLOWS.md)
 
 <sub>Part of the <a href="https://github.com/flujo-app">FLUJO</a> family. MIT licensed, including commercial use.</sub>
