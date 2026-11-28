@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { liteWorkerCommand, requireReadyAgent } from './lite-worker.mjs';
+import { liteWorkerCommand, requireReadyAgent, workerIdentity } from './lite-worker.mjs';
 
 const RUNNER = fileURLToPath(new URL('./local-worker-runner.mjs', import.meta.url));
 export const LOCAL_WORKER_PROVIDERS = ['claude', 'codex'];
@@ -81,7 +81,7 @@ export class LocalWorkers {
     Object.assign(this, { spawnImpl, program, clock, env, platform });
   }
 
-  #files(agentId) { return { record: join(this.directory, agentId + '.json'), state: join(this.directory, agentId + '.state.json'), log: join(this.directory, agentId + '.log') }; }
+  #files(agentId) { workerIdentity(agentId); return { record: join(this.directory, agentId + '.json'), state: join(this.directory, agentId + '.state.json'), log: join(this.directory, agentId + '.log') }; }
 
   /** Starts one agent of the swarm. Resolves once the program is running, or with why it could not start. */
   async start({ agentId, provider = 'claude', instructions, prompt, cwd = process.cwd(), model, modelProvider, providerKey, providerIndex, maxTurns = 30, pollMs = 3000, waitMs = 10000 } = {}) {

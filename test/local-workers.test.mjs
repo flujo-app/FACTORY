@@ -168,6 +168,8 @@ test('stopping a worker ends it and everything it started; a running agent is no
   assert.equal(await until(() => !alive(running.pid) && !alive(running.runnerPid)), true, 'the program and its runner are gone');
   assert.equal((await workers.stop('reviewer')).state, 'stopped', 'stopping again changes nothing');
   await assert.rejects(workers.stop('builder'), /No worker was started for builder/);
+  assert.throws(() => workers.get('../../outside'), /agentId/, 'an agent name never leaves the workers folder');
+  assert.throws(() => workers.list({ agentId: '..' }), /agentId/);
 });
 
 test('a program that cannot start is reported, not left as running', async () => {
