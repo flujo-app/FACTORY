@@ -34,11 +34,11 @@
 **1. Install FACTORY and connect it to your agent.**
 
 ```sh
-npm install -g https://github.com/flujo-app/FACTORY/releases/download/v0.13.0/flujo-factory-0.13.0.tgz
+npm install -g flujo-factory
 claude mcp add factory -- factory-mcp team.sqlite
 ```
 
-Using Codex? `codex mcp add factory -- factory-mcp team.sqlite`.
+Using Codex? `codex mcp add factory -- factory-mcp team.sqlite`. Each release is also on [GitHub Releases](https://github.com/flujo-app/FACTORY/releases), with checksums.
 
 Workers sign in the way `claude` and `codex` do in your terminal. If Claude Code workers can't sign in, run `claude setup-token` and add `-e CLAUDE_CODE_OAUTH_TOKEN=<the token>` to the `claude mcp add` line. [More on signing in.](PUBLIC_SDK.md#let-your-agent-run-the-team)
 
@@ -254,7 +254,6 @@ There is a command line too (`factory`, `factory-lite`). [Full guide →](PUBLIC
 - **After a crash, nothing is quietly done twice.** FACTORY writes down every outside action before it starts it. If a crash leaves one unclear, it is flagged for you to check instead of being repeated. It cannot undo what an outside service already did.
 - **Budgets are bookkeeping.** You can give each agent a share of a budget, and FACTORY won't hand out more than the total. It doesn't stop your provider from charging you, so set limits there too.
 - **Check your AI plan's terms** before running lots of agents on one subscription.
-- **Not on npm yet.** Install from [GitHub Releases](https://github.com/flujo-app/FACTORY/releases), as shown above.
 - **In the cloud you can lock agents down** with `sandbox: 'workspace-write'`. [See the guide.](PUBLIC_SDK.md#claude-code-as-the-worker-program)
 - **Give every fleet agent more tools** with `mcpServers` in a fleet plan. [See the guide.](PUBLIC_SDK.md#extra-mcp-servers-for-every-agent)
 

@@ -1,9 +1,10 @@
 # Public local Factory SDK, CLI, and MCP
 
-Version 0.13.0 is distributed as a versioned package in
-[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.13.0):
+Version 0.13.0 is on npm as `flujo-factory`, and in
+[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.13.0) with checksums:
 
 ```sh
+npm install flujo-factory
 npm install https://github.com/flujo-app/FACTORY/releases/download/v0.13.0/flujo-factory-0.13.0.tgz
 ```
 
@@ -27,7 +28,7 @@ streaming deltas are no longer traced unless `traceDeltas` is set.
 `FactoryControl` and `executeEffect` are public exports for integrations that
 retain FACTORY's durable admission while using an existing fleet executor.
 Repeating an effect key observes its original outcome without dispatching again.
-The release does not require npm registry publication or private package access.
+Installing it needs no private package access.
 
 The optional [verified workflow SDK](WORKFLOWS.md) adds frozen candidates,
 independent review, executable verification, portable artifacts, typed events,
@@ -96,7 +97,8 @@ At `bf8d350`, the fresh public Git install exported `SpendingLedger` and
 refused `FactoryManagedFleet` construction without it. Construction with an
 initialized ledger passed under Node 24 with zero provider calls; see the
 same evidence record.
-`flujo-factory` is not yet published to the npm registry.
+Since 0.13.0 `flujo-factory` is published to the npm registry. A release's tarball on GitHub
+is the one npm gets: `.github/workflows/publish-npm.yml` publishes it after checking its checksum.
 
 ## Let your agent run the team
 
@@ -105,7 +107,7 @@ client). That agent becomes the supervisor of a team on this computer: it create
 assigns the work, starts each worker and watches them, through the board's own tools.
 
 ```sh
-npm install -g https://github.com/flujo-app/FACTORY/releases/download/v0.13.0/flujo-factory-0.13.0.tgz
+npm install -g flujo-factory
 claude mcp add factory -- factory-mcp team.sqlite      # Claude Code
 codex mcp add factory -- factory-mcp team.sqlite       # Codex
 ```
