@@ -136,6 +136,10 @@ test('a required MCP server that did not connect ends the turn; an optional one 
   assert.equal((await optional.turn((await start(optional)).id)).status, 'completed');
   assert.deepEqual(optional.notes.find(note => note.method === 'session/configured').params.mcpServers.find(server => server.name === 'docs'), { name: 'docs', required: false, status: 'failed' });
   assert.deepEqual(optional.errors, []);
+  // Even when the session's start and the turn's result arrive in the same chunk.
+  const together = harness(['--fake-mcp-failed', 'lean', '--fake-init-with-reply']);
+  assert.equal((await together.turn((await start(together)).id)).status, 'failed');
+  assert.match(together.errors.join(' '), /The required MCP server lean did not connect; ending the turn/);
   const boardDown = harness(['--fake-board-failed']);
   assert.equal((await boardDown.turn((await start(boardDown)).id)).status, 'failed');
   assert.match(boardDown.errors.join(' '), /The board MCP server did not connect/);
