@@ -62,6 +62,7 @@ const child = { pid: 7 };
 let launched;
 assert.equal(factory.startLiteWorker({
   provider: 'claude',
+  agentId: 'agent-a',
   spawnImpl(command, args, options) {
     launched = { command, args, options };
     return child;

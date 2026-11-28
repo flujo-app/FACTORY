@@ -46,7 +46,7 @@ factory.createSwarm({
   ],
 });
 
-factory.startLiteWorker({ provider: 'claude', prompt: 'Work on the Factory board' });
+factory.startLiteWorker({ provider: 'claude', agentId: 'builder', prompt: 'Work on the Factory board' });
 ```
 
 That's a team. Claude Code opens in your terminal on your normal login, sees the shared job board and gets to work. Change `'claude'` to `'codex'` to use Codex instead.
@@ -81,6 +81,7 @@ await model.deploy({ profile: 'qwen' });
 
 factory.startLiteWorker({
   provider: 'claude',
+  agentId: 'builder',
   modelProvider: model.endpoint(),
   providerKey: await model.key(),
 });
@@ -99,6 +100,7 @@ When you're done, `await model.retire()` deletes it all. [More on self-hosting â
 ```js
 factory.startLiteWorker({
   provider: 'claude',
+  agentId: 'builder',
   modelProvider: {
     id: 'my-server',
     envKey: 'MY_MODEL_KEY',

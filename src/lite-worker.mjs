@@ -6,28 +6,55 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { applyProviderEnvironment, claudeProviderEnvironment, codexProviderOverrides, flujoProviderModel, validateModelProvider } from './model-provider.mjs';
 import { FlujoProgram, FlujoSessionDriver, FLUJO_WORKER_PORT } from './cloud-lite/flujo-driver.mjs';
+import { FactoryControl } from './control.mjs';
 
 const mcp = fileURLToPath(new URL('../bin/factory-mcp.mjs', import.meta.url));
+const AGENT_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+
+/**
+ * Every worker is one agent of the swarm, fixed when it starts: its board connection is launched
+ * with `--actor <agentId>`, so the model cannot claim, hand in or review under another name.
+ * `root` is the supervisor (the person or agent running the swarm), never a worker.
+ */
+export function workerIdentity(agentId) {
+  if (typeof agentId !== 'string' || !AGENT_ID.test(agentId) || agentId === 'root')
+    throw new TypeError('Give the worker its agentId: the id of one agent in the swarm. A worker cannot be root.');
+  return agentId;
+}
+
+/** Refuses to start a worker for an agent the swarm does not have, or one that is not ready. */
+export function requireReadyAgent(database, agentId) {
+  workerIdentity(agentId);
+  const path = resolve(database);
+  if (!existsSync(path)) throw new Error(`There is no swarm at ${path} yet. Create the swarm first.`);
+  const control = new FactoryControl(path);
+  try {
+    const cell = control.db.prepare('SELECT id,role,status FROM cells WHERE id=?').get(agentId);
+    if (!cell) throw new Error(`The swarm has no agent "${agentId}". Add it first.`);
+    if (cell.status !== 'ready') throw new Error(`Agent "${agentId}" is ${cell.status}, not ready.`);
+    return cell;
+  } finally { control.close(); }
+}
 
 /**
  * Build a normal provider CLI command with its native tools and only FACTORY's MCP server.
  * With `modelProvider` (and its `providerKey`) the program talks to a self-hosted model
  * instead of its vendor login: Codex through the Responses API, Claude Code through the
  * Anthropic Messages API, FLUJO through a stored model record. `providerIndex` picks one of
- * several endpoints. For FLUJO this is the command that starts its server.
+ * several endpoints. For FLUJO this is the command that starts its server. `agentId` is required.
  */
 export function liteWorkerCommand({ provider, database, prompt, agentId, cwd = process.cwd(), modelProvider, providerKey, providerIndex = 0, env = process.env, port = FLUJO_WORKER_PORT, dataDirectory } = {}) {
   if (!['codex', 'claude', 'flujo'].includes(provider)) throw new TypeError('provider must be codex, claude or flujo');
   if (typeof database !== 'string' || !database.trim()) throw new TypeError('database path is required');
   if (prompt !== undefined && (typeof prompt !== 'string' || !prompt.trim())) throw new TypeError('prompt must be nonempty');
   const db = resolve(database);
-  if(agentId!==undefined && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(agentId)) throw new TypeError('Invalid bound agent identity.');
+  workerIdentity(agentId);
   if (modelProvider !== undefined) {
     validateModelProvider(modelProvider);
     if (typeof providerKey !== 'string' || providerKey.length < 8) throw new TypeError('A model provider needs its API key.');
     if (!Number.isSafeInteger(providerIndex) || providerIndex < 0) throw new TypeError('providerIndex must be a nonnegative integer.');
   }
-  const server = { command: process.execPath, args: [mcp, db, ...(agentId ? ['--actor',agentId] : [])] };
+  const server = { command: process.execPath, args: [mcp, db, '--actor', agentId] };
   if (provider === 'flujo') return {
     command: 'flujo', cwd, server, args: ['--no-open', '--port', String(port)],
     // Its own data folder, so a worker never touches the settings of a FLUJO someone uses by hand.
@@ -57,7 +84,8 @@ export function liteWorkerCommand({ provider, database, prompt, agentId, cwd = p
 export async function startFlujoLiteWorker({ origin, token, prompt, modelProvider, providerKey, providerIndex = 0, flujoModel, model, teamConcurrency, agentRole = 'orchestrator', servers, stateDirectory, developerInstructions, driverFactory = settings => new FlujoSessionDriver(settings), programFactory = settings => new FlujoProgram(settings), ...options } = {}) {
   const spec = liteWorkerCommand({ ...options, provider: 'flujo', prompt, modelProvider, providerKey, providerIndex });
   if (!modelProvider && !flujoModel) throw new TypeError('A FLUJO worker needs a modelProvider or a flujoModel record.');
-  const state = stateDirectory ?? resolve(homedir(), '.factory', 'lite-flujo', options.agentId ?? 'default');
+  requireReadyAgent(options.database, options.agentId);
+  const state = stateDirectory ?? resolve(homedir(), '.factory', 'lite-flujo', options.agentId);
   mkdirSync(state, { recursive: true, mode: 0o700 });
   const program = origin ? undefined : programFactory({ port: Number(spec.env.FLUJO_PORT), environment: () => spec.env });
   const driver = driverFactory({ origin, token, program, stateDirectory: state, servers, team: { ...(teamConcurrency ? { concurrency: teamConcurrency } : {}) },
@@ -98,10 +126,14 @@ export async function startFlujoLiteWorker({ origin, token, prompt, modelProvide
   return worker;
 }
 
-/** Launch an interactive native CLI session and return its ChildProcess. FLUJO has no such session: it returns a promise of its worker handle. */
+/**
+ * Launch an interactive native CLI session for one agent of the swarm and return its ChildProcess.
+ * FLUJO has no such session: it returns a promise of its worker handle.
+ */
 export function startLiteWorker({ stdio = 'inherit', spawnImpl = spawn, ...options } = {}) {
   if (options.provider === 'flujo') return startFlujoLiteWorker(options);
   const spec = liteWorkerCommand(options);
+  requireReadyAgent(options.database, options.agentId);
   if (spec.env?.CODEX_HOME) mkdirSync(spec.env.CODEX_HOME, { recursive: true, mode: 0o700 });
   return spawnImpl(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, stdio });
 }

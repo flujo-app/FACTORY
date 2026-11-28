@@ -70,20 +70,20 @@ test('a Claude Code child started from inside a Claude session inherits none of 
 
 test('local lite workers launch Codex and Claude Code against a self-hosted model', () => {
   const key = secret(); const inherited = { PATH: '/bin', ANTHROPIC_API_KEY: 'vendor-key-value', CLAUDE_CODE_OAUTH_TOKEN: 'vendor-login' };
-  const codex = liteWorkerCommand({ provider: 'codex', database: 'board.sqlite', modelProvider: endpoint(), providerKey: key, providerIndex: 1, env: inherited });
+  const codex = liteWorkerCommand({ provider: 'codex', database: 'board.sqlite', agentId: 'builder', modelProvider: endpoint(), providerKey: key, providerIndex: 1, env: inherited });
   assert.equal(codex.env.SELF_HOSTED_MODEL_KEY, key);
   assert.match(codex.env.CODEX_HOME, /lite-codex-selfhosted$/);
   assert.ok(codex.args.includes('model_providers.selfhosted.base_url="https://model-b.example.test/v1"'));
   assert.equal(JSON.stringify(codex.args).includes(key), false);
-  const claude = liteWorkerCommand({ provider: 'claude', database: 'board.sqlite', modelProvider: endpoint(), providerKey: key, env: inherited });
+  const claude = liteWorkerCommand({ provider: 'claude', database: 'board.sqlite', agentId: 'builder', modelProvider: endpoint(), providerKey: key, env: inherited });
   assert.equal(claude.env.ANTHROPIC_BASE_URL, 'https://model-a.example.test');
   assert.equal(claude.env.ANTHROPIC_AUTH_TOKEN, key);
   assert.equal('ANTHROPIC_API_KEY' in claude.env, false); assert.equal('CLAUDE_CODE_OAUTH_TOKEN' in claude.env, false);
   assert.equal(claude.env.PATH, '/bin');
   assert.equal(JSON.stringify(claude.args).includes(key), false);
-  assert.equal(liteWorkerCommand({ provider: 'claude', database: 'board.sqlite' }).env, undefined, 'without a provider Claude keeps its own login');
-  assert.throws(() => liteWorkerCommand({ provider: 'codex', database: 'board.sqlite', modelProvider: endpoint() }), /API key/);
-  assert.throws(() => liteWorkerCommand({ provider: 'claude', database: 'board.sqlite', modelProvider: endpoint({ apis: ['responses'] }), providerKey: key }), /anthropic API/);
+  assert.equal(liteWorkerCommand({ provider: 'claude', database: 'board.sqlite', agentId: 'builder' }).env, undefined, 'without a provider Claude keeps its own login');
+  assert.throws(() => liteWorkerCommand({ provider: 'codex', database: 'board.sqlite', agentId: 'builder', modelProvider: endpoint() }), /API key/);
+  assert.throws(() => liteWorkerCommand({ provider: 'claude', database: 'board.sqlite', agentId: 'builder', modelProvider: endpoint({ apis: ['responses'] }), providerKey: key }), /anthropic API/);
 });
 
 test('factory-lite reads an endpoint description and refuses to start without its key', () => {
@@ -91,9 +91,12 @@ test('factory-lite reads an endpoint description and refuses to start without it
   const file = join(dir, 'endpoint.json'); writeFileSync(file, JSON.stringify(endpoint()));
   const cli = fileURLToPath(new URL('../bin/factory-lite.mjs', import.meta.url));
   const env = { ...process.env }; delete env.SELF_HOSTED_MODEL_KEY;
-  const result = spawnSync(process.execPath, [cli, 'claude', join(dir, 'board.sqlite'), '--model-provider', file, 'hello'], { env, encoding: 'utf8' });
+  const result = spawnSync(process.execPath, [cli, 'claude', join(dir, 'board.sqlite'), '--agent', 'builder', '--model-provider', file, 'hello'], { env, encoding: 'utf8' });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Set SELF_HOSTED_MODEL_KEY to the endpoint key/);
+  const unnamed = spawnSync(process.execPath, [cli, 'claude', join(dir, 'board.sqlite'), 'hello'], { env, encoding: 'utf8' });
+  assert.equal(unnamed.status, 1);
+  assert.match(unnamed.stderr, /--agent <agent-id>/);
   assert.match(spawnSync(process.execPath, [cli, '--help'], { encoding: 'utf8' }).stdout, /--model-provider/);
 });
 
@@ -113,6 +116,6 @@ test('a model server on this computer may be plain http; every other address sta
   assert.equal(claudeProviderEnvironment(local, { key: 'local-key-0001' }).ANTHROPIC_BASE_URL, 'http://host.docker.internal:11434');
   assert.equal(flujoProviderModel(local, { key: 'local-key-0001', model: 'served-model' }).baseUrl, 'http://host.docker.internal:11434/v1');
   // A local lite worker on this computer may use a loopback address.
-  const command = liteWorkerCommand({ provider: 'codex', database: 'board.sqlite', modelProvider: endpoint({ baseUrls: ['http://127.0.0.1:11434/v1'] }), providerKey: 'local-key-0001', env: {} });
+  const command = liteWorkerCommand({ provider: 'codex', database: 'board.sqlite', agentId: 'builder', modelProvider: endpoint({ baseUrls: ['http://127.0.0.1:11434/v1'] }), providerKey: 'local-key-0001', env: {} });
   assert.ok(command.args.includes('model_providers.selfhosted.base_url="http://127.0.0.1:11434/v1"'));
 });

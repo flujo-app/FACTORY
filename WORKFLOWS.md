@@ -292,8 +292,8 @@ filters. Foreign/ahead cursors are rejected. SDK subscriptions poll the transpor
 without model turns. Improved native workers wake on new messages or workflow
 events, without periodic idle leader turns.
 
-Pass `agentId` to `liteWorkerCommand`/`startLiteWorker` for local workers. The MCP
-launcher binds it with `factory-mcp <db> --actor builder`; tool arguments cannot
+Local workers need an `agentId` (`liteWorkerCommand`/`startLiteWorker`, `factory-lite --agent`);
+`root` is refused. The MCP launcher binds it with `factory-mcp <db> --actor builder`; tool arguments cannot
 select another actor or broaden verification policy. Default local MCP is the
 trusted supervisor; its launch option `--verification-scopes` controls gates.
 The trusted CLI accepts `factory workflow <db> @request.json`, with
