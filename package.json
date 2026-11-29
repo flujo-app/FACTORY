@@ -1,6 +1,6 @@
 {
   "name": "flujo-factory",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "Durable FLUJO swarm engine and Factory SDK, CLI, and MCP server",
   "license": "MIT",
   "repository": {
@@ -17,6 +17,7 @@
     "bin/factory-evidence.mjs",
     "bin/factory-mcp.mjs",
     "bin/factory-lite.mjs",
+    "bin/factory-herdr.mjs",
     "bin/factory-cloud-mcp.mjs",
     "bin/factory-cloud-runtime.mjs",
     "bin/factory-selfhost.mjs",
@@ -58,7 +59,8 @@
     "factory": "./bin/factory-public.mjs",
     "factory-mcp": "./bin/factory-mcp.mjs",
     "factory-lite": "./bin/factory-lite.mjs",
-    "factory-selfhost": "./bin/factory-selfhost.mjs"
+    "factory-selfhost": "./bin/factory-selfhost.mjs",
+    "factory-herdr": "./bin/factory-herdr.mjs"
   },
   "type": "module",
   "engines": {

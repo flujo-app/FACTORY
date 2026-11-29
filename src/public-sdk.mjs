@@ -107,6 +107,7 @@ export { createPresentationServer, startPresentationServer } from './presentatio
 export { createObservatoryClient } from './observatory-client.mjs';
 export { liteWorkerCommand, startLiteWorker, startFlujoLiteWorker, workerIdentity, requireReadyAgent } from './lite-worker.mjs';
 export { LocalWorkers, localWorkerPrompt, workerActivity, LOCAL_WORKER_PROVIDERS } from './local-workers.mjs';
+export { followWorker, followFleet, showWorkerInHerdr, workerView, fleetAgentView, fleetActivity } from './herdr-follow.mjs';
 export { ModalSelfHostedModel, selfHostedProfiles, probeSelfHostedModel, modalResult, readBoundedJson, modalEndpointOrigin, runCommand, SELFHOST_MODAL_DIR, SELFHOSTED_KEY_ENV } from './selfhost/modal.mjs';
 export { RunPodSelfHostedModel, runpodGpus, runpodEndpointOrigin, runpodPodRequest, SELFHOST_RUNPOD_DIR, RUNPOD_API, RUNPOD_KEY_ENV } from './selfhost/runpod.mjs';
 export { MODEL_PROVIDER_APIS, WORKER_PROGRAM_APIS, LOCAL_MODEL_HOSTS, validateModelProvider, providerPrograms, codexProviderConfig, codexProviderOverrides, claudeProviderEnvironment, claudeLoginEnvironment, flujoProviderModel, programApi } from './model-provider.mjs';

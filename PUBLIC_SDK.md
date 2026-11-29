@@ -1,16 +1,17 @@
 # Public local Factory SDK, CLI, and MCP
 
-FACTORY is on npm as `flujo-factory`. Version 0.14.0 is in
-[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.14.0) with checksums:
+FACTORY is on npm as `flujo-factory`. Version 0.15.0 is in
+[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.15.0) with checksums:
 
 ```sh
 npm install flujo-factory
-npm install https://github.com/flujo-app/FACTORY/releases/download/v0.14.0/flujo-factory-0.14.0.tgz
+npm install https://github.com/flujo-app/FACTORY/releases/download/v0.15.0/flujo-factory-0.15.0.tgz
 ```
 
-New in 0.14.0: a `factory-lite` worker started in a [herdr](https://herdr.dev) pane shows up in
-herdr's sidebar under its team name, with the job it is on; see
-[Seeing your workers in herdr](#seeing-your-workers-in-herdr).
+New in 0.15.0: the whole team shows up in [herdr](https://herdr.dev). Workers your agent starts get
+a herdr pane of their own, and `factory-herdr fleet` shows every agent of a Docker or cloud fleet, one
+pane each; see [Seeing your workers in herdr](#seeing-your-workers-in-herdr). Since 0.14.0 a
+`factory-lite` worker started in a herdr pane shows up under its team name, with the job it is on.
 
 Since 0.13.0 the agent you already use can run the team through the MCP server, starting,
 watching and stopping each worker on this computer; see
@@ -260,11 +261,24 @@ this avoids `cmd.exe` quote conversion. Use `-` to read JSON from stdin.
 #### Seeing your workers in herdr
 
 [herdr](https://herdr.dev) is a terminal app that shows many coding agents side by side, with a
-sidebar that says which one is working, waiting or needs you. Start each `factory-lite claude` or
-`factory-lite codex` worker in its own herdr pane. In herdr's sidebar it appears as
-`FACTORY · builder` instead of plain "Claude" or "Codex", with its job next to it, for example
+sidebar that says which one is working, waiting or needs you. Every FACTORY agent can show up there
+as `FACTORY · builder` instead of plain "Claude" or "Codex", with its job next to it, for example
 `building login-page`, `fixing login-page`, `reviewing menu` or `next: footer`. You need nothing
-extra: no setting, and no change to herdr.
+extra: no setting, and no change to herdr. There are three ways in.
+
+**Workers your agent starts.** When the process that starts a worker (`factory_start_worker`, or
+`factory.workers.start` in code) runs inside a herdr pane, the worker gets a pane of its own in a
+`FACTORY team` tab of the same herdr workspace: the first worker the tab's first pane, later ones split
+next to it. The pane runs `factory-herdr worker <board> <agent>`, which prints what the worker does, step
+by step, and tells herdr its state: a turn running is *working*, waiting for the board is *idle*, and a
+run that failed or vanished *needs you*, with the reason. It keeps following when the worker is started
+again. Claude Code hands herdr's settings on to FACTORY's MCP server. If your agent does not (Codex passes
+its MCP servers only a few settings), run `factory-herdr team team.sqlite` in a herdr pane: it opens the
+panes for every worker started from that board. Pass `herdr: false` to `workers.start` to skip the pane.
+
+**Workers you start yourself.** Start each `factory-lite claude` or `factory-lite codex` worker in its own
+herdr pane. Here herdr sees Claude Code or Codex in the pane itself, so it keeps deciding their state;
+FACTORY only changes the name, the pane title and the text next to the state:
 
 - herdr still decides on its own whether the agent is working, waiting or needs you. FACTORY only
   changes the name, the pane title and the text shown next to the state.
@@ -276,12 +290,33 @@ extra: no setting, and no change to herdr.
   and `$factory_job` (its job).
 - Outside herdr nothing changes. If herdr is missing, slow or fails, the worker carries on: each
   label is sent in the background, and a stuck herdr is given up on after 3 seconds.
-- Only workers started in a terminal label a pane. Background workers started by
-  `factory_start_worker` never label the pane of the agent that started them.
+- A background worker never labels the pane of the agent that started it: it gets its own pane, above.
 
-Under the hood this is herdr's own way for tools to label their pane: `factory-lite` passes
-herdr's `HERDR_*` settings to its board server, which runs
-`herdr pane report-metadata … --source factory:worker --agent claude|codex`. Checked with herdr 0.9.5.
+**Docker and cloud fleets.** In a herdr pane, run
+
+```sh
+factory-herdr fleet /private/fleet
+```
+
+with the fleet's private folder (the `directory` of `FactoryDockerLiteFleet`, `FactoryCloudLiteFleet` or
+`FactorySpriteLiteFleet`). It opens one herdr tab per machine (`<app> · m0`, `<app> · m1`, …) with one pane
+per agent. Each pane shows what its agent does (joined the fleet, started a turn, finished it, its job), and
+herdr's sidebar shows each agent as working (a turn is running), idle, or needing you (its last turn failed),
+with its job from the fleet's job board or its claims. Stop it with Ctrl+C; the panes stay, and started again
+it reuses them.
+
+It reads the fleet's folder, which `fleet.observe()` and `fleet.supervise()` keep up to date. When nothing
+else watches the fleet, add `--observe docker` (or `cloud`, or `sprites --sprites-token <file>`) and it asks
+the fleet itself every few seconds (`--every <seconds>`, default 5). Do not use `--observe` beside another
+watcher of the same fleet.
+
+Under the hood these are herdr's own ways for tools to show up in its sidebar. `factory-lite` passes herdr's
+`HERDR_*` settings to its board server, which runs
+`herdr pane report-metadata … --source factory:worker --agent claude|codex`. The worker and fleet panes run
+`herdr pane report-agent … --source factory:follow --agent factory` and `report-metadata` for the name and
+job, and open their panes with `herdr tab create`, `pane split` and `pane run`, quoted for the pane's own
+shell (PowerShell, cmd or a POSIX shell). Checked with herdr 0.9.5. In code: `showWorkerInHerdr`,
+`followWorker` and `followFleet`.
 
 ## JavaScript SDK
 

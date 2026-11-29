@@ -83,8 +83,22 @@ export class LocalWorkers {
 
   #files(agentId) { workerIdentity(agentId); return { record: join(this.directory, agentId + '.json'), state: join(this.directory, agentId + '.state.json'), log: join(this.directory, agentId + '.log') }; }
 
-  /** Starts one agent of the swarm. Resolves once the program is running, or with why it could not start. */
-  async start({ agentId, provider = 'claude', instructions, prompt, cwd = process.cwd(), model, modelProvider, providerKey, providerIndex, maxTurns = 30, pollMs = 3000, waitMs = 10000 } = {}) {
+  /**
+   * Starts one agent of the swarm. Resolves once the program is running, or with why it could not start.
+   * When this process runs inside a herdr pane, the worker also gets a pane of its own in a "FACTORY team" tab,
+   * which follows what it does and shows it in herdr's sidebar (`herdrPane` in the result); `herdr: false` skips that
+   * (an object instead is passed on to the pane opener, for tests).
+   */
+  async start({ herdr = true, ...options } = {}) {
+    const worker = await this.#start(options);
+    // A worker that already finished or failed gets its pane too: it shows what happened.
+    if (!herdr || !worker) return worker;
+    const { showWorkerInHerdr } = await import('./herdr-follow.mjs');
+    const paneId = await showWorkerInHerdr({ database: this.database, agentId: worker.agentId, cwd: worker.cwd, env: this.env, ...(typeof herdr === 'object' ? herdr : {}) });
+    return paneId ? { ...worker, herdrPane: paneId } : worker;
+  }
+
+  async #start({ agentId, provider = 'claude', instructions, prompt, cwd = process.cwd(), model, modelProvider, providerKey, providerIndex, maxTurns = 30, pollMs = 3000, waitMs = 10000 } = {}) {
     if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || !Number.isSafeInteger(pollMs) || pollMs < 50) throw new TypeError('maxTurns and pollMs must be positive whole numbers.');
     if (!LOCAL_WORKER_PROVIDERS.includes(provider)) throw new TypeError('provider must be claude or codex');
     if (instructions !== undefined && (typeof instructions !== 'string' || !instructions.trim())) throw new TypeError('instructions must be text');

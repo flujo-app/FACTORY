@@ -221,18 +221,13 @@ await fleet.deploy({
 
 ## Watch your team in herdr
 
-[herdr](https://herdr.dev) is a terminal app that shows many coding agents side by side. Its sidebar tells you which one is working, which is waiting and which needs you. Start a FACTORY worker in a herdr pane, in the folder with your team's board, and it shows up as that team member, with the job it is on:
+[herdr](https://herdr.dev) is a terminal app that shows many coding agents side by side. Its sidebar tells you which one is working, which is waiting and which needs you. Every FACTORY agent shows up there as the team member it is, with the job it is on:
 
-```sh
-factory-lite claude team.sqlite --agent builder "Work on the board"
-factory-lite codex team.sqlite --agent reviewer "Work on the board"
-```
+- **The workers your agent starts.** Run your agent in a herdr pane. Each worker it starts gets a pane of its own in a `FACTORY team` tab, where you can watch what it does, step by step.
+- **Workers you start yourself.** Run `factory-lite claude team.sqlite --agent builder "Work on the board"` in a herdr pane.
+- **Docker and cloud fleets.** Run `factory-herdr fleet ./private/fleet` in a herdr pane: one pane per agent, one tab per machine, whether the fleet runs in Docker on your computer or on Fly.io.
 
-- **Its name:** `FACTORY · builder` instead of plain "Claude" or "Codex". The pane title is the job, for example "page: Build a landing page".
-- **Its job, kept up to date:** `next: page` while the job waits for it, `building page` once it took it, `fixing page` when a review sends it back, and `reviewing page` for the reviewer.
-- **Nothing to set up**, and no change to herdr. herdr still decides on its own who is working, waiting or needs you; FACTORY only adds the name and the job. When the worker stops, its label goes. Outside herdr nothing changes.
-
-For now this covers workers you start yourself in a pane. Workers your agent starts for you run in the background without a pane, so they don't show up in herdr yet. [More in the guide.](PUBLIC_SDK.md#seeing-your-workers-in-herdr)
+In the sidebar each one reads **FACTORY · builder** instead of plain "Claude", with its job next to it: `next: page`, `building page`, `fixing page` when a review sends it back, `reviewing page` for the reviewer. herdr's alerts tell you when one finishes or needs you. Nothing to set up, and no change to herdr; outside herdr nothing changes. [More in the guide.](PUBLIC_SDK.md#seeing-your-workers-in-herdr)
 
 <br>
 
