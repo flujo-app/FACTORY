@@ -1,16 +1,17 @@
 # Public local Factory SDK, CLI, and MCP
 
-FACTORY is on npm as `flujo-factory`. Version 0.14.0 is in
-[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.14.0) with checksums:
+FACTORY is on npm as `flujo-factory`. Version 0.15.0 is in
+[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.15.0) with checksums:
 
 ```sh
 npm install flujo-factory
-npm install https://github.com/flujo-app/FACTORY/releases/download/v0.14.0/flujo-factory-0.14.0.tgz
+npm install https://github.com/flujo-app/FACTORY/releases/download/v0.15.0/flujo-factory-0.15.0.tgz
 ```
 
-New in 0.14.0: a `factory-lite` worker started in a [herdr](https://herdr.dev) pane shows up in
-herdr's sidebar under its team name, with the job it is on; see
-[Seeing your workers in herdr](#seeing-your-workers-in-herdr).
+New in 0.15.0: the whole team shows up in [herdr](https://herdr.dev). Workers your agent starts get
+a herdr pane of their own, and `factory-herdr fleet` shows every agent of a Docker or cloud fleet, one
+pane each; see [Seeing your workers in herdr](#seeing-your-workers-in-herdr). Since 0.14.0 a
+`factory-lite` worker started in a herdr pane shows up under its team name, with the job it is on.
 
 Since 0.13.0 the agent you already use can run the team through the MCP server, starting,
 watching and stopping each worker on this computer; see
