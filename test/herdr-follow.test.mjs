@@ -144,6 +144,13 @@ test('herdr follow: a fleet agent\'s turn, failure and work become herdr\'s stat
   assert.equal(fleetActivity({ kind: 'native.turn.completed', body: { turn: { status: 'interrupted' } } }), 'finished its turn (interrupted)');
   assert.equal(fleetActivity({ kind: 'agent.enrolled', body: { machine: 'm0' } }), 'joined the fleet on m0');
   assert.equal(fleetActivity({ kind: 'native.item.custom', body: { text: 'hello\nthere' } }), 'item.custom: hello there');
+  // Seen in a real Docker fleet: the steps read as words, the runtime's own bookkeeping stays out.
+  assert.equal(fleetActivity({ kind: 'item/completed', body: { item: { type: 'agentMessage', text: 'Claimed my task.' } } }), 'said: Claimed my task.');
+  assert.equal(fleetActivity({ kind: 'item/completed', body: { item: { type: 'toolCall', tool: 'mcp__factory__factory_claim', arguments: { resource: 'task:x' } } } }), 'used mcp__factory__factory_claim');
+  assert.equal(fleetActivity({ kind: 'item/completed', body: { item: { type: 'commandExecution', command: 'npm test' } } }), 'ran: npm test');
+  assert.equal(fleetActivity({ kind: 'item/completed', body: { item: { type: 'reasoning', text: 'hmm' } } }), null);
+  for (const kind of ['thread/tokenUsage/updated', 'thread/status/changed', 'machine.health', 'turn/completed', 'item/stream/delta']) assert.equal(fleetActivity({ kind, body: { status: { type: 'idle' } } }), null, kind);
+  assert.equal(fleetActivity({ kind: 'something/else', body: { status: { type: 'idle' } } }), 'something/else');
 });
 
 function team(prefix) {

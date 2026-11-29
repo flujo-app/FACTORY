@@ -104,20 +104,38 @@ export function fleetAgentView(agent, snapshot) {
   return { state: 'idle', look };
 }
 
-/** One line for a fleet agent's activity event (from the fleet's traces.jsonl). */
+/** Events that only say the runtime is alive, or repeat another event: not shown in the agent's pane. */
+const QUIET = new Set(['thread/tokenUsage/updated', 'thread/status/changed', 'thread/started', 'item/started', 'turn/started', 'turn/completed',
+  'account/rateLimits/updated', 'session/configured', 'machine.health', 'trace.delivery_pending', 'auth.refresh_pending', 'monitor.pending']);
+
+/** One line for a fleet agent's activity event (from the fleet's traces.jsonl), or null for one not worth showing. */
 export function fleetActivity(event) {
-  const body = event?.body ?? {};
-  const what = {
+  const body = event?.body ?? {}, kind = String(event?.kind ?? '');
+  const known = {
     'native.turn.started': 'started a turn',
     'native.turn.completed': `finished its turn${body.turn?.status && body.turn.status !== 'completed' ? ` (${body.turn.status})` : ''}`,
     'native.thread.started': 'started its session', 'native.thread.resumed': 'resumed its session',
     'agent.enrolled': `joined the fleet on ${body.machine ?? 'its machine'}`, 'machine.ready': 'its machine is ready',
     'workflow.wake.pending': 'woken up: the board has something new for it', 'supervisor.command': 'got a message from the supervisor',
     'agent.session_unavailable': 'its session is not available', 'continuation.failed': 'could not continue',
-  }[event?.kind];
-  if (what) return what;
-  const detail = body.text ?? body.message ?? body.error?.message ?? body.status ?? '';
-  return clip(`${String(event?.kind ?? 'event').replace(/^native\./, '')}${detail ? ': ' + detail : ''}`, 160);
+  }[kind];
+  if (known) return known;
+  if (QUIET.has(kind) || /delta$/i.test(kind)) return null;
+  if (kind === 'item/completed') {
+    const item = body.item ?? {}, args = item.arguments ?? {};
+    const how = typeof args.action === 'string' ? ' ' + args.action : typeof args.command === 'string' ? ': ' + clip(args.command, 120) : '';
+    switch (item.type) {
+      case 'agentMessage': return typeof item.text === 'string' && item.text.trim() ? `said: ${clip(item.text, 160)}` : null;
+      case 'toolCall': case 'mcpToolCall': return `used ${item.tool ?? 'a tool'}${how}`;
+      case 'commandExecution': return `ran: ${clip(item.command ?? '', 120)}`;
+      case 'fileChange': return 'changed files';
+      case 'toolResult': return item.isError ? 'a tool call failed' : null;
+      default: return null;
+    }
+  }
+  if (kind === 'model/retry') return `the model is busy, trying again${Number.isSafeInteger(body.attempt) ? ` (attempt ${body.attempt})` : ''}`;
+  const detail = [body.text, body.message, body.error?.message, body.status].find(value => typeof value === 'string' && value.trim());
+  return clip(`${kind.replace(/^native./, '')}${detail ? ': ' + detail : ''}`, 160);
 }
 
 const fleetPlan = directory => { try { return JSON.parse(readFileSync(join(directory, 'fleet.json'), 'utf8')).plan ?? {}; } catch { return {}; } };
@@ -136,7 +154,7 @@ export async function followFleet({ directory, env = process.env, out = process.
   const logs = join(directory, 'herdr');
   mkdirSync(logs, { recursive: true, mode: 0o700 });
   const name = plan.app ?? plan.runId ?? 'fleet';
-  out.write(`FACTORY fleet ${name}: one herdr pane per agent, one tab per machine. Stop with Ctrl+C.\n`);
+  out.write(`FACTORY fleet ${name}: one herdr pane per agent, one tab per machine. Stop with Ctrl+C or q.\n`);
   // Where the agents' activity was read up to, and each agent's last job shown, so a restarted follower writes nothing twice.
   const cursorFile = join(logs, 'cursor.json');
   const saved = (() => { try { return JSON.parse(readFileSync(cursorFile, 'utf8')); } catch { return {}; } })();
@@ -165,7 +183,8 @@ export async function followFleet({ directory, env = process.env, out = process.
     const grown = grow(join(directory, 'traces.jsonl'), traceCursor); traceCursor = grown.cursor;
     for (const line of grown.lines) {
       let event; try { event = JSON.parse(line); } catch { continue; }
-      if (event?.source && reporters.has(event.source)) log(event.source, fleetActivity(event), event.observed ?? clock());
+      const shown = event?.source && reporters.has(event.source) ? fleetActivity(event) : null;
+      if (shown) log(event.source, shown, event.observed ?? clock());
     }
     if (grown.lines.length || changed) writeFileSync(cursorFile, JSON.stringify({ offset: traceCursor.offset - Buffer.byteLength(traceCursor.rest), jobs: Object.fromEntries(jobs) }), { mode: 0o600 });
     changed = false;

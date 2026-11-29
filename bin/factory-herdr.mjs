@@ -13,21 +13,33 @@ const usage = `Usage: factory-herdr <command>   (run it inside a herdr pane: htt
                                shows every agent of a Docker or cloud fleet, one pane each, one tab per
                                machine. It follows the fleet's folder, which fleet.observe() and
                                fleet.supervise() keep up to date; --observe lets it ask the fleet itself,
-                               for when nothing else watches it. Stop with Ctrl+C.
+                               for when nothing else watches it. Stop it with Ctrl+C or q.
   worker <board.sqlite> <agent>  follows one worker in this pane (the team panes run this).
   tail <file>                  prints a file as it grows (the fleet panes run this).
 `;
 const [command, ...words] = process.argv.slice(2);
 const controller = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => controller.abort());
+/**
+ * Ctrl+C typed into a herdr pane on Windows reaches no Node program as a signal, so a follower in a terminal reads
+ * its own keys: Ctrl+C or q stops it (on every system alike). Returns the undo.
+ */
+function stopOnKeys() {
+  if (!process.stdin.isTTY) return () => {};
+  try { process.stdin.setRawMode(true); } catch { return () => {}; }
+  const onKeys = data => { const keys = data.toString('utf8'); if (keys.includes('\u0003') || /^[qQ]$/.test(keys.trim())) controller.abort(); };
+  process.stdin.on('data', onKeys).resume();
+  return () => { process.stdin.off('data', onKeys); try { process.stdin.setRawMode(false); } catch {} process.stdin.pause(); };
+}
+const following = async run => { const undo = stopOnKeys(); try { await run(); } finally { undo(); } process.exit(process.exitCode ?? 0); };
 const flag = name => { const index = words.indexOf(name); if (index === -1) return undefined; const [, value] = words.splice(index, 2); return value; };
 const fail = message => { process.stderr.write(message + '\n'); process.exitCode = 1; };
 
 if (!command || command === '--help' || command === 'help') process.stdout.write(usage);
-else if (command === 'tail') await tailFile({ file: words[0], signal: controller.signal });
+else if (command === 'tail') await following(() => tailFile({ file: words[0], signal: controller.signal }));
 else if (command === 'worker') {
   if (words.length < 2) fail('Usage: factory-herdr worker <board.sqlite> <agent>');
-  else await followWorker({ database: words[0], agentId: words[1], signal: controller.signal });
+  else await following(() => followWorker({ database: words[0], agentId: words[1], signal: controller.signal }));
 } else if (command === 'team') {
   if (!words[0]) fail('Usage: factory-herdr team <board.sqlite>');
   else if (!herdrPane(process.env)) fail('Run this inside a herdr pane.');
@@ -54,8 +66,9 @@ else if (command === 'worker') {
       fleet = kind === 'docker' ? new sdk.FactoryDockerLiteFleet({ directory }) : kind === 'sprites'
         ? new sdk.FactorySpriteLiteFleet({ directory, tokenFile: tokenFile && (isAbsolute(tokenFile) ? tokenFile : resolve(tokenFile)) }) : new sdk.FactoryCloudLiteFleet({ directory });
     }
-    try {
-      await followFleet({ directory, intervalMs: every * 1000, signal: controller.signal, observe: fleet && (() => fleet.observe({ maxPages: 5 })) });
-    } finally { await fleet?.disconnect().catch(() => {}); }
+    await following(async () => {
+      try { await followFleet({ directory, intervalMs: every * 1000, signal: controller.signal, observe: fleet && (() => fleet.observe({ maxPages: 5 })) }); }
+      finally { await fleet?.disconnect().catch(() => {}); }
+    });
   }
 } else fail(usage);
