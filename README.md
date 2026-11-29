@@ -219,6 +219,23 @@ await fleet.deploy({
 
 <br>
 
+## Watch your team in herdr
+
+[herdr](https://herdr.dev) is a terminal app that shows many coding agents side by side. Its sidebar tells you which one is working, which is waiting and which needs you. Start a FACTORY worker in a herdr pane, in the folder with your team's board, and it shows up as that team member, with the job it is on:
+
+```sh
+factory-lite claude team.sqlite --agent builder "Work on the board"
+factory-lite codex team.sqlite --agent reviewer "Work on the board"
+```
+
+- **Its name:** `FACTORY · builder` instead of plain "Claude" or "Codex". The pane title is the job, for example "page: Build a landing page".
+- **Its job, kept up to date:** `next: page` while the job waits for it, `building page` once it took it, `fixing page` when a review sends it back, and `reviewing page` for the reviewer.
+- **Nothing to set up**, and no change to herdr. herdr still decides on its own who is working, waiting or needs you; FACTORY only adds the name and the job. When the worker stops, its label goes. Outside herdr nothing changes.
+
+For now this covers workers you start yourself in a pane. Workers your agent starts for you run in the background without a pane, so they don't show up in herdr yet. [More in the guide.](PUBLIC_SDK.md#seeing-your-workers-in-herdr)
+
+<br>
+
 ## Prefer to write the code yourself?
 
 Everything your agent does is also a few lines of JavaScript:
@@ -256,7 +273,6 @@ There is a command line too (`factory`, `factory-lite`). [Full guide →](PUBLIC
 - **Check your AI plan's terms** before running lots of agents on one subscription.
 - **In the cloud you can lock agents down** with `sandbox: 'workspace-write'`. [See the guide.](PUBLIC_SDK.md#claude-code-as-the-worker-program)
 - **Give every fleet agent more tools** with `mcpServers` in a fleet plan. [See the guide.](PUBLIC_SDK.md#extra-mcp-servers-for-every-agent)
-- **Watch your workers in [herdr](https://herdr.dev).** A `factory-lite` worker started in a herdr pane shows up as `FACTORY · builder`, with the job it is on. [See the guide.](PUBLIC_SDK.md#seeing-your-workers-in-herdr)
 
 <br>
 
