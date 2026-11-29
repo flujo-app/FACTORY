@@ -1,16 +1,20 @@
 # Public local Factory SDK, CLI, and MCP
 
-Version 0.13.0 is on npm as `flujo-factory`, and in
-[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.13.0) with checksums:
+FACTORY is on npm as `flujo-factory`. Version 0.14.0 is in
+[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.14.0) with checksums:
 
 ```sh
 npm install flujo-factory
-npm install https://github.com/flujo-app/FACTORY/releases/download/v0.13.0/flujo-factory-0.13.0.tgz
+npm install https://github.com/flujo-app/FACTORY/releases/download/v0.14.0/flujo-factory-0.14.0.tgz
 ```
 
-New in 0.13.0: the agent you already use can run the team through the MCP server, starting,
+New in 0.14.0: a `factory-lite` worker started in a [herdr](https://herdr.dev) pane shows up in
+herdr's sidebar under its team name, with the job it is on; see
+[Seeing your workers in herdr](#seeing-your-workers-in-herdr).
+
+Since 0.13.0 the agent you already use can run the team through the MCP server, starting,
 watching and stopping each worker on this computer; see
-[Let your agent run the team](#let-your-agent-run-the-team). Every local worker is now one named
+[Let your agent run the team](#let-your-agent-run-the-team). Every local worker is one named
 agent (`agentId`, `factory-lite --agent`), never `root`.
 
 FACTORY can serve an open-weight model on your own Modal GPUs and run workers on it.
