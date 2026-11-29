@@ -7,6 +7,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { Factory } from '../src/public-sdk.mjs';
 import { localWorkflowTools, callLocalWorkflowTool } from '../src/workflows/local.mjs';
 import { LocalWorkers } from '../src/local-workers.mjs';
+import { herdrReporter, workerJob } from '../src/herdr.mjs';
 
 const database = process.argv[2];
 const options = process.argv.slice(3);
@@ -153,6 +154,31 @@ server.setRequestHandler(CallToolRequestSchema, async request => {
     return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
   } catch (error) {
     return { isError: true, content: [{ type: 'text', text: `${error.code ?? 'FACTORY_ERROR'}: ${error.message}` }] };
-  }
+  } finally { setImmediate(showJob); }
 });
+// A worker started by factory-lite inside a herdr pane shows its name and job in herdr's sidebar.
+// Only a worker's own board does this (never root's), and only when factory-lite handed it herdr's settings.
+const herdr = boundActor === 'root' ? null : herdrReporter({ program: process.env.FACTORY_HERDR_AGENT });
+let shown, shownAt = 0, looking = false, again = false;
+async function showJob() {
+  if (!herdr) return;
+  // One look at a time, so an older look can never finish after a newer one and put its job back.
+  if (looking) { again = true; return; }
+  looking = true;
+  try {
+    do {
+      again = false;
+      let job = null;
+      try { job = workerJob((await callLocalWorkflowTool(database, 'factory_workflow', { action: 'list' }, { actor: 'root', allowedScopes })).tasks, boundActor); } catch {}
+      const key = JSON.stringify(job);
+      // Unchanged labels are sent again twice a day, before herdr's one-day limit removes them.
+      if (key === shown && Date.now() - shownAt < 43_200_000) continue;
+      shown = key; shownAt = Date.now();
+      void herdr.show({ agentId: boundActor, job });
+    } while (again);
+  } finally { looking = false; }
+}
+// Other agents change the board too (a review sends work back): look again now and then.
+if (herdr) setInterval(showJob, 15000).unref();
 await server.connect(new StdioServerTransport());
+void showJob();

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { applyProviderEnvironment, claudeLoginEnvironment, claudeProviderEnvironment, codexProviderOverrides, flujoProviderModel, validateModelProvider } from './model-provider.mjs';
 import { FlujoProgram, FlujoSessionDriver, FLUJO_WORKER_PORT } from './cloud-lite/flujo-driver.mjs';
 import { FactoryControl } from './control.mjs';
+import { herdrReporter, herdrServerEnvironment } from './herdr.mjs';
 
 const mcp = fileURLToPath(new URL('../bin/factory-mcp.mjs', import.meta.url));
 const AGENT_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
@@ -44,6 +45,8 @@ export function requireReadyAgent(database, agentId) {
  * several endpoints. For FLUJO this is the command that starts its server. `agentId` is required.
  * `headless` builds a run with no terminal for Codex or Claude Code (`codex exec`, `claude -p`):
  * it needs a prompt and prints its progress as JSON lines. `model` picks the program's model.
+ * An interactive session started inside a herdr pane hands its board server herdr's settings,
+ * so the server can show the agent's name and job in herdr's sidebar (see herdr.mjs).
  */
 export function liteWorkerCommand({ provider, database, prompt, agentId, cwd = process.cwd(), modelProvider, providerKey, providerIndex = 0, env = process.env, port = FLUJO_WORKER_PORT, dataDirectory, headless = false, model } = {}) {
   if (!['codex', 'claude', 'flujo'].includes(provider)) throw new TypeError('provider must be codex, claude or flujo');
@@ -65,6 +68,8 @@ export function liteWorkerCommand({ provider, database, prompt, agentId, cwd = p
     // Its own data folder, so a worker never touches the settings of a FLUJO someone uses by hand.
     env: { ...env, FLUJO_DATA_DIR: dataDirectory ?? resolve(homedir(), '.factory', 'lite-flujo', 'data'), FLUJO_PORT: String(port) },
   };
+  // Only a session in a terminal can sit in a herdr pane; a background worker must never label the pane it was started from.
+  const herdr = headless ? undefined : herdrServerEnvironment(env, provider);
   if (provider === 'claude') {
     const environment = modelProvider ? applyProviderEnvironment(env, claudeProviderEnvironment(modelProvider, { index: providerIndex, key: providerKey, inherited: env })) : claudeLoginEnvironment(env);
     // The prompt goes first: --mcp-config takes several values and would read a prompt after it as a file.
@@ -72,11 +77,12 @@ export function liteWorkerCommand({ provider, database, prompt, agentId, cwd = p
       command: 'claude', cwd, ...(environment ? { env: environment } : {}),
       args: [...(headless ? ['-p'] : []), ...(prompt === undefined ? [] : [prompt]), '--dangerously-skip-permissions', '--strict-mcp-config',
         ...(headless ? ['--output-format', 'stream-json', '--verbose'] : []), ...(model ? ['--model', model] : []),
-        '--mcp-config', JSON.stringify({ mcpServers: { factory: server } })],
+        '--mcp-config', JSON.stringify({ mcpServers: { factory: herdr ? { ...server, env: herdr } : server } })],
     };
   }
   const toml = value => JSON.stringify(value);
-  const config = `mcp_servers={factory={command=${toml(server.command)},args=[${server.args.map(toml).join(',')}]}}`;
+  const serverEnvironment = herdr ? `,env={${Object.entries(herdr).map(([name, value]) => `${name}=${toml(value)}`).join(',')}}` : '';
+  const config = `mcp_servers={factory={command=${toml(server.command)},args=[${server.args.map(toml).join(',')}]${serverEnvironment}}}`;
   // A provider gets its own Codex home, so no vendor login or earlier settings apply. A run with no terminal
   // cannot ask for a login: it uses the normal Codex login but none of the person's Codex settings.
   const home = modelProvider ? resolve(homedir(), '.factory', `lite-codex-${modelProvider.id}`) : headless ? undefined : resolve(homedir(), '.factory', 'lite-codex');
@@ -141,11 +147,16 @@ export async function startFlujoLiteWorker({ origin, token, prompt, modelProvide
 /**
  * Launch an interactive native CLI session for one agent of the swarm and return its ChildProcess.
  * FLUJO has no such session: it returns a promise of its worker handle.
+ * Inside a herdr pane the session's board server labels the pane; when the session ends, the label goes too.
+ * `herdrSpawn` replaces how herdr's command is run (for tests).
  */
-export function startLiteWorker({ stdio = 'inherit', spawnImpl = spawn, ...options } = {}) {
+export function startLiteWorker({ stdio = 'inherit', spawnImpl = spawn, herdrSpawn, ...options } = {}) {
   if (options.provider === 'flujo') return startFlujoLiteWorker(options);
   const spec = liteWorkerCommand({ ...options, headless: false });
   requireReadyAgent(options.database, options.agentId);
   if (spec.env?.CODEX_HOME) mkdirSync(spec.env.CODEX_HOME, { recursive: true, mode: 0o700 });
-  return spawnImpl(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, stdio });
+  const child = spawnImpl(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, stdio });
+  const herdr = herdrReporter({ env: options.env ?? process.env, program: options.provider, spawnImpl: herdrSpawn });
+  if (herdr) child.once('exit', () => { void herdr.clear(); });
+  return child;
 }
