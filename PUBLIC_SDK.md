@@ -253,6 +253,32 @@ depth ceilings while preserving each parent's logical budget allocation.
 On Windows, put JSON in a file and pass `@config.json` as the final argument;
 this avoids `cmd.exe` quote conversion. Use `-` to read JSON from stdin.
 
+#### Seeing your workers in herdr
+
+[herdr](https://herdr.dev) is a terminal app that shows many coding agents side by side, with a
+sidebar that says which one is working, waiting or needs you. Start each `factory-lite claude` or
+`factory-lite codex` worker in its own herdr pane. In herdr's sidebar it appears as
+`FACTORY · builder` instead of plain "Claude" or "Codex", with its job next to it, for example
+`building login-page`, `fixing login-page`, `reviewing menu` or `next: footer`. You need nothing
+extra: no setting, and no change to herdr.
+
+- herdr still decides on its own whether the agent is working, waiting or needs you. FACTORY only
+  changes the name, the pane title and the text shown next to the state.
+- The label follows the job board. It changes when the worker takes, hands in or reviews work, and
+  every 15 seconds when another agent changed the board (for example a review that sends work back).
+- When the session ends, the label goes. If `factory-lite` is killed before it can say so, herdr
+  stops showing the name and job once Claude or Codex has left the pane, and drops the rest after a day.
+- Two values are also available for your own herdr sidebar layout: `$factory_agent` (the agent)
+  and `$factory_job` (its job).
+- Outside herdr nothing changes. If herdr is missing, slow or fails, the worker carries on: each
+  label is sent in the background, and a stuck herdr is given up on after 3 seconds.
+- Only workers started in a terminal label a pane. Background workers started by
+  `factory_start_worker` never label the pane of the agent that started them.
+
+Under the hood this is herdr's own way for tools to label their pane: `factory-lite` passes
+herdr's `HERDR_*` settings to its board server, which runs
+`herdr pane report-metadata … --source factory:worker --agent claude|codex`. Checked with herdr 0.9.5.
+
 ## JavaScript SDK
 
 ```js

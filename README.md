@@ -256,6 +256,7 @@ There is a command line too (`factory`, `factory-lite`). [Full guide →](PUBLIC
 - **Check your AI plan's terms** before running lots of agents on one subscription.
 - **In the cloud you can lock agents down** with `sandbox: 'workspace-write'`. [See the guide.](PUBLIC_SDK.md#claude-code-as-the-worker-program)
 - **Give every fleet agent more tools** with `mcpServers` in a fleet plan. [See the guide.](PUBLIC_SDK.md#extra-mcp-servers-for-every-agent)
+- **Watch your workers in [herdr](https://herdr.dev).** A `factory-lite` worker started in a herdr pane shows up as `FACTORY · builder`, with the job it is on. [See the guide.](PUBLIC_SDK.md#seeing-your-workers-in-herdr)
 
 <br>
 
