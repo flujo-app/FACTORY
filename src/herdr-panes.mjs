@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { dirname } from 'node:path';
 import { herdrPane } from './herdr.mjs';
 
 /**
@@ -32,7 +32,8 @@ export function herdrCall(env, args, { spawnImpl = spawn, timeoutMs = 5000 } = {
   });
 }
 
-const shellName = name => basename(String(name ?? '')).replace(/^-/, '').replace(/\.exe$/i, '').toLowerCase();
+// Both separators, on every system, as herdr does: a pane's shell can be reported as a Windows path.
+const shellName = name => String(name ?? '').split(/[\\/]/).pop().replace(/^-/, '').replace(/\.exe$/i, '').toLowerCase();
 const quoteWindows = value => {
   if (value && !/[\s"]/.test(value)) return value;
   let quoted = '"', slashes = 0;
