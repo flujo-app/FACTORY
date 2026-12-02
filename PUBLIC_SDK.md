@@ -62,7 +62,8 @@ an npm publication to the `next` tag. Its first registry publication still
 requires an authorized npm owner session; npm's trusted-publisher setup is
 configured from an existing package's settings. After that bootstrap, a
 [trusted GitHub publisher](https://docs.npmjs.com/trusted-publishers/) can be
-configured for subsequent releases. No npm publication has occurred.
+configured for subsequent releases. No npm publication had occurred then; since
+0.13.0 the package is on npm as `flujo-factory` (see the top of this guide).
 The [0.3.0-dev.7 release-candidate check](evidence/public-release-candidate-20261008.json)
 packed the current source, installed its tarball into a fresh local consumer,
 created a durable two-cell swarm, opened the installed CLI and passed all 793
@@ -1047,7 +1048,7 @@ about $0.04 per CPU-hour and $0.02 per GB-hour of memory, November 2026).
 `createSpritesInfrastructure({ directory, token })` is the provider on its own, for
 use as the `infrastructure` of a `FactoryCloudLiteFleet`.
 
-The [2026-11-23 Sprite runs](evidence/sprite-fleet-run-20261123.json) used real
+The 2026-11-23 Sprite runs (their record was not kept in this repository) used real
 Sprites on a Free plan organization, one Sprite with four Claude Code agents on a
 subscription login. In the final run the Sprite was created in 11 seconds, set
 itself up, and all four agents had enrolled on the board through its public

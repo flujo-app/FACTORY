@@ -89,7 +89,7 @@ Your agents, your choice of brain. Your agent picks it when it starts a worker.
 | | 💳 Your subscription | 🖥️ Your own GPUs | 🔌 Any server |
 |---|---|---|---|
 | **Runs on** | Claude Code or Codex | Qwen or Nemotron on your Modal account, Nemotron on RunPod GPUs | Anything that speaks the OpenAI or Anthropic API |
-| **You pay** | The plan you already have | From about $4.84 an hour while it runs ([Modal list price](selfhost/README.md), GPU only), nothing when idle | Whatever that server costs |
+| **You pay** | The plan you already have | From about $4.84 an hour while it runs ([Modal list price](selfhost/README.md): the GPU with its reserved CPU and memory), nothing when idle | Whatever that server costs |
 | **Your code goes to** | That AI company | Only your own Modal or RunPod account | That server |
 | **Setup** | Sign in once | Two commands | One small file |
 
