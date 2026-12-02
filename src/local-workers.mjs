@@ -1,8 +1,9 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { liteWorkerCommand, requireReadyAgent, workerIdentity } from './lite-worker.mjs';
+import { replaceFile } from './cloud-lite/replace-file.mjs';
 
 const RUNNER = fileURLToPath(new URL('./local-worker-runner.mjs', import.meta.url));
 export const LOCAL_WORKER_PROVIDERS = ['claude', 'codex'];
@@ -30,7 +31,7 @@ const alive = pid => {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
 };
 const readJson = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
-const writeJson = (file, value) => { writeFileSync(file + '.next', JSON.stringify(value), { mode: 0o600 }); renameSync(file + '.next', file); };
+const writeJson = (file, value) => { writeFileSync(file + '.next', JSON.stringify(value), { mode: 0o600 }); replaceFile(file + '.next', file); };
 const clip = (text, size = 300) => { const flat = String(text).replace(/\s+/g, ' ').trim(); return flat.length > size ? flat.slice(0, size - 1) + '…' : flat; };
 
 /** Turns the JSON lines of `claude -p --output-format stream-json` or `codex exec --json` into short readable steps. */

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync, openSync, fsyncSync, closeSync, renameSync, readSync, ftruncateSync, writeSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, openSync, fsyncSync, closeSync, readSync, ftruncateSync, writeSync } from 'node:fs';
 import { join, resolve, isAbsolute } from 'node:path';
 import { secret, hash, agentInventory, validateCloudLitePlan, machineConfig, redact } from './protocol.mjs';
 import { CodexRpc } from './rpc.mjs';
@@ -12,6 +12,7 @@ import { gzipSync } from 'node:zlib';
 import { createEvidenceClient } from '../evidence.mjs';
 import { plainHttpHosts } from '../model-provider.mjs';
 import { mcpPlainHttpHosts, validateMcpSecrets } from './mcp-servers.mjs';
+import { replaceFile } from './replace-file.mjs';
 
 const TRACE_PAGE_SIZE = 100;
 const DEFAULT_OBSERVATION_PAGES = 5;
@@ -108,8 +109,12 @@ function persistObservation(file, value) {
   const temporary = `${file}.${secret()}.next`;
   const fd = openSync(temporary, 'wx', 0o600);
   try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
-  renameSync(temporary, file);
+  replaceFile(temporary, file);
 }
+
+// An error from reading or writing a local file (it names the file and the file call), not from the coordinator.
+const FILE_CALLS = new Set(['open', 'read', 'write', 'fsync', 'close', 'rename', 'unlink']);
+const fileError = error => typeof error?.path === 'string' && FILE_CALLS.has(error.syscall);
 
 /** Only this native host owns managed refresh; remote harnesses receive external access tokens. */
 export class CodexSubscriptionBroker {
@@ -169,7 +174,7 @@ export class FactoryCloudLiteFleet {
     const temporary = `${this.journalPath}.${secret()}.next`;
     const fd = openSync(temporary, 'wx', 0o600);
     try { writeFileSync(fd, JSON.stringify(this.state, null, 2)); fsyncSync(fd); } finally { closeSync(fd); }
-    renameSync(temporary, this.journalPath);
+    replaceFile(temporary, this.journalPath);
   }
   event(type, body) { const event = { observedAt: new Date().toISOString(), type, body }; this.onEvent(event); }
   async upstream() {
@@ -676,8 +681,12 @@ export class FactoryCloudLiteFleet {
     for(;;){
       try{
         if(this.state.shutdownIntent)return await this.verifiedShutdown(shutdownOptions);
-        const snapshot=await this.observe();
-        if(signal?.aborted || this.state.plan.shutdown && Date.now()>=Date.parse(this.state.plan.shutdown.deadlineUtc) || shouldStop && await shouldStop(snapshot))return await this.verifiedShutdown(shutdownOptions);
+        // A local file that was briefly unavailable (on Windows, one a follower is reading) does not end the
+        // supervisor: the next round observes again, and the deadline below is still checked this round.
+        let snapshot,observed=true;
+        try{snapshot=await this.observe();}
+        catch(error){if(!fileError(error))throw error;observed=false;this.event('observe.failed',{error:error.message,code:error.code});}
+        if(signal?.aborted || this.state.plan.shutdown && Date.now()>=Date.parse(this.state.plan.shutdown.deadlineUtc) || observed && shouldStop && await shouldStop(snapshot))return await this.verifiedShutdown(shutdownOptions);
       }catch(error){if(!['EVIDENCE_PENDING','SHUTDOWN_PENDING'].includes(error.code)||signal?.aborted)throw error;this.event('shutdown.pending',{error:error.message});}
       await new Promise(accept=>{const finish=()=>{clearTimeout(timer);signal?.removeEventListener('abort',finish);accept();};const timer=setTimeout(finish,intervalMs);signal?.addEventListener('abort',finish,{once:true});});
     }

@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { FactoryCloudLiteFleet } from './fleet.mjs';
+import { replaceFile } from './replace-file.mjs';
 import { hash, validateCloudLitePlan } from './protocol.mjs';
 import { packFactorySdk, tarHeader } from './bundle.mjs';
 import { cloudLiteImageSetup } from './bootstrap.mjs';
@@ -82,7 +83,7 @@ function writePrivate(file, text) {
   const temporary = `${file}.${randomBytes(8).toString('hex')}.next`;
   const fd = openSync(temporary, 'wx', 0o600);
   try { writeFileSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
-  renameSync(temporary, file);
+  replaceFile(temporary, file);
 }
 
 /**
