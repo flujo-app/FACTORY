@@ -26,6 +26,7 @@ export async function callLocalWorkflowTool(database, name, args = {}, {actor='r
       if (args.action === 'reconcile') return reconcileVerification(workflow, args.runId);
       throw new TypeError('Unknown verification action.');
     }
-    return callWorkflowTool(workflow, actor, name, args);
+    // Root is the supervisor at the top of the tree: it may assign to any team (a lead's too) and reads every event.
+    return callWorkflowTool(workflow, actor, name, args, { supervisor: actor === 'root' });
   } finally { workflow.close(); }
 }

@@ -254,9 +254,17 @@ export class FactoryWorkflow {
   }
   nextActions(actor) {
     this.actor(actor);
-    return this.listTasks().flatMap(task => {
+    const tasks = this.listTasks();
+    return tasks.flatMap(task => {
       if (task.paused || task.waitingFor.length) return [];
-      if (task.assignee === actor && ['ready','running','revision_required'].includes(task.status)) return [{ taskId: task.taskId, action: task.status === 'revision_required' ? 'revise' : task.status === 'running' ? 'continue' : 'claim', candidateId: task.candidate?.id ?? null }];
+      if (task.assignee === actor && ['ready','running','revision_required'].includes(task.status)) {
+        // A task split into child tasks waits for its team: nothing to do until every child is accepted, then integrate.
+        const children = tasks.filter(child => child.parentTask === task.taskId);
+        const done = children.every(child => ['accepted','delivered'].includes(child.status));
+        if (task.status !== 'revision_required' && children.length && !done) return [];
+        const action = task.status === 'revision_required' ? 'revise' : children.length ? 'integrate' : task.status === 'running' ? 'continue' : 'claim';
+        return [{ taskId: task.taskId, action, candidateId: task.candidate?.id ?? null }];
+      }
       if (task.reviewerId === actor && task.status === 'review') return [{ taskId: task.taskId, action: 'review', candidateId: task.candidate.id }];
       return [];
     });

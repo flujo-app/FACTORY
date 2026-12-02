@@ -23,6 +23,8 @@ export async function submitWorkspaceCandidate({client,cwd,directory,taskId,subm
     const uploaded=await client.upload(store.get(artifact.ref));if(uploaded.ref!==artifact.ref)throw new Error('Candidate upload identity differs.');
     state.uploaded.push(artifact.ref);persist(state);
   }
+  // Work sent back by its review is reopened first, so handing in again with a new submissionId just works.
+  if(task.status==='revision_required')await client.call('factory_workflow',{action:'revise',taskId});
   await client.call('factory_workflow',{action:'claim',taskId});
   state.candidate=await client.call('factory_workflow',{action:'submit',taskId,input:state.submission});persist(state);return state.candidate;
 }
