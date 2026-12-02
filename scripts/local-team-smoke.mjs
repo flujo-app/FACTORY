@@ -143,7 +143,9 @@ try {
   }
   const reviewed = task => task.status === 'accepted' && task.review?.accepted === true && task.review.reviewerId === task.reviewerId && task.reviewerId !== task.assignee;
   if (team === '1+9') {
-    const root = record.tasks.find(task => !task.parentTask && task.assignee === 'lead');
+    // The whole job is the task the others hang under, whatever the lead is called.
+    const root = record.tasks.find(task => !task.parentTask && record.tasks.some(child => child.parentTask === task.taskId))
+      ?? record.tasks.find(task => !task.parentTask);
     const chapters = record.tasks.filter(task => task.parentTask === root?.taskId);
     // The names are the supervisor's own choice when Claude Code leads: read them from the board.
     record.team = { lead: root?.assignee ?? null, reviewer: root?.reviewerId ?? null, chapters: chapters.length,
