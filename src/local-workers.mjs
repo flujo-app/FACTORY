@@ -146,11 +146,16 @@ export class LocalWorkers {
       exitCode: state.exitCode ?? null, turns: state.turns ?? 0, ...(state.reason ? { reason: state.reason } : {}), ...(state.error ? { error: state.error } : {}) };
   }
 
-  /** Every worker started from this board, with the last few things each did. */
+  /**
+   * Every worker started from this board, with the last few things each did. Only worker records count: any other
+   * file in the folder (such as the herdr pane list release 0.15.0 kept there as herdr.json) is left out.
+   */
   list({ agentId, lines = 8 } = {}) {
     if (!existsSync(this.directory)) return [];
+    if (agentId) workerIdentity(agentId);
     const ids = agentId ? [agentId] : readdirSync(this.directory).filter(name => name.endsWith('.json') && !name.endsWith('.state.json')).map(name => name.slice(0, -5));
-    return ids.map(id => this.get(id)).filter(Boolean).map(worker => ({ ...worker, lastSteps: workerActivity(tail(worker.log)).slice(-Math.max(1, Math.min(lines, 50))) }));
+    const record = id => { try { const worker = this.get(id); return worker?.agentId === id ? worker : null; } catch { return null; } };
+    return ids.map(record).filter(Boolean).map(worker => ({ ...worker, lastSteps: workerActivity(tail(worker.log)).slice(-Math.max(1, Math.min(lines, 50))) }));
   }
 
   /** Stops a worker and everything it started. A worker that already ended is left as it is. */
