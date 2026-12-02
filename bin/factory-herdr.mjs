@@ -1,7 +1,8 @@
 #!/usr/bin/env node
+import { existsSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { herdrPane } from '../src/herdr.mjs';
-import { followFleet, followWorker, showWorkerInHerdr, tailFile } from '../src/herdr-follow.mjs';
+import { fleetObserver, followFleet, followWorker, showWorkerInHerdr, tailFile } from '../src/herdr-follow.mjs';
 import { LocalWorkers } from '../src/local-workers.mjs';
 
 const usage = `Usage: factory-herdr <command>   (run it inside a herdr pane: https://herdr.dev)
@@ -10,10 +11,13 @@ const usage = `Usage: factory-herdr <command>   (run it inside a herdr pane: htt
                                factory.workers.start), in a "FACTORY team" tab. Workers started later from
                                inside herdr get their pane by themselves.
   fleet <fleet folder> [--every <seconds>] [--observe docker|cloud|sprites] [--sprites-token <file>]
+        [--flujo-cloud <folder>]
                                shows every agent of a Docker or cloud fleet, one pane each, one tab per
                                machine. It follows the fleet's folder, which fleet.observe() and
                                fleet.supervise() keep up to date; --observe lets it ask the fleet itself,
-                               for when nothing else watches it. Stop it with Ctrl+C or q.
+                               for when nothing else watches it. --observe cloud needs the installed
+                               flujo-cloud folder (--flujo-cloud, or FACTORY_FLUJO_CLOUD_PATH) and Fly access
+                               (flyctl's login or FLY_API_TOKEN). Stop it with Ctrl+C or q.
   worker <board.sqlite> <agent>  follows one worker in this pane (the team panes run this).
   tail <file>                  prints a file as it grows (the fleet panes run this).
 `;
@@ -48,27 +52,29 @@ else if (command === 'worker') {
     const workers = new LocalWorkers(database).list({ lines: 1 });
     if (!workers.length) process.stdout.write('No worker was started from this board yet. Workers started later from inside herdr get their pane by themselves.\n');
     for (const worker of workers) {
+      if (!worker.agentId) continue;
       const paneId = await showWorkerInHerdr({ database, agentId: worker.agentId, cwd: worker.cwd });
       process.stdout.write(`${worker.agentId} (${worker.state}): ${paneId ? `pane ${paneId}` : 'no pane (herdr did not answer)'}\n`);
     }
   }
 } else if (command === 'fleet') {
-  const every = Number(flag('--every') ?? 5), kind = flag('--observe'), tokenFile = flag('--sprites-token');
+  const every = Number(flag('--every') ?? 5), kind = flag('--observe'), tokenFile = flag('--sprites-token'), flujoCloud = flag('--flujo-cloud');
   const directory = words[0] && resolve(words[0]);
-  if (!directory) fail('Usage: factory-herdr fleet <fleet folder> [--every <seconds>] [--observe docker|cloud|sprites]');
+  const absolute = file => file && (isAbsolute(file) ? file : resolve(file));
+  if (!directory) fail('Usage: factory-herdr fleet <fleet folder> [--every <seconds>] [--observe docker|cloud|sprites] [--flujo-cloud <folder>]');
   else if (!Number.isFinite(every) || every < 1) fail('--every needs a number of seconds, 1 or more.');
   else if (kind && !['docker', 'cloud', 'sprites'].includes(kind)) fail('--observe is docker, cloud or sprites.');
+  else if (!existsSync(directory)) fail(`There is no fleet folder at ${directory}.`);
   else if (!herdrPane(process.env)) fail('Run this inside a herdr pane: it opens one pane per fleet agent.');
   else {
-    let fleet;
-    if (kind) {
-      const sdk = await import('../src/public-sdk.mjs');
-      fleet = kind === 'docker' ? new sdk.FactoryDockerLiteFleet({ directory }) : kind === 'sprites'
-        ? new sdk.FactorySpriteLiteFleet({ directory, tokenFile: tokenFile && (isAbsolute(tokenFile) ? tokenFile : resolve(tokenFile)) }) : new sdk.FactoryCloudLiteFleet({ directory });
-    }
+    // The fleet object is made when the follower first asks, and again while the fleet's journal was still incomplete.
+    const sdk = kind && await import('../src/public-sdk.mjs');
+    const observe = kind && fleetObserver(() => kind === 'docker' ? new sdk.FactoryDockerLiteFleet({ directory })
+      : kind === 'sprites' ? new sdk.FactorySpriteLiteFleet({ directory, tokenFile: absolute(tokenFile) })
+        : new sdk.FactoryCloudLiteFleet({ directory, flujoCloudPath: absolute(flujoCloud) ?? process.env.FACTORY_FLUJO_CLOUD_PATH }));
     await following(async () => {
-      try { await followFleet({ directory, intervalMs: every * 1000, signal: controller.signal, observe: fleet && (() => fleet.observe({ maxPages: 5 })) }); }
-      finally { await fleet?.disconnect().catch(() => {}); }
+      try { await followFleet({ directory, intervalMs: every * 1000, signal: controller.signal, observe: observe || undefined }); }
+      finally { await observe?.disconnect(); }
     });
   }
 } else fail(usage);
