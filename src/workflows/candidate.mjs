@@ -1,9 +1,18 @@
-import { existsSync, readFileSync, mkdirSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync } from 'node:fs';
-import { resolve, isAbsolute } from 'node:path';
+import { existsSync, readFileSync, mkdirSync, realpathSync, openSync, writeFileSync, fsyncSync, closeSync, renameSync } from 'node:fs';
+import { resolve, isAbsolute, relative, sep } from 'node:path';
 import { FactoryArtifactStore, contentDigest } from './artifacts.mjs';
 import { captureWorkspace } from './workspace.mjs';
 
 export const candidateTool = { name:'factory_submit_workspace',description:'Freeze selected local deliverables, upload resumable immutable chunks, renew your claim and submit for independent review. Works for any task without Git. Retry the same submissionId after an uncertain result.',inputSchema:{type:'object',additionalProperties:false,required:['taskId','submissionId','paths','summary'],properties:{taskId:{type:'string'},submissionId:{type:'string'},paths:{type:'array',minItems:1,items:{type:'string'}},summary:{type:'string'},resolvedFindings:{type:'array',items:{type:'string'}}}} };
+
+/**
+ * The board's own working folders (every worker's frozen hand-ins and the gates' runs) often sit inside the shared
+ * work folder. They are never part of a hand-in, or a later hand-in would carry old copies of earlier work.
+ */
+function boardFolders(cwd,directory){
+  const board=resolve(realpathSync(directory),'..','..');
+  return ['candidate-captures','workflow-runs'].map(name=>relative(realpathSync(cwd),resolve(board,name)).split(sep).join('/')).filter(path=>path&&!path.startsWith('..')&&!isAbsolute(path));
+}
 
 /** All transport retries retain the original captured bytes and candidate identity. */
 export async function submitWorkspaceCandidate({client,cwd,directory,taskId,submissionId,paths,summary,resolvedFindings=[]}) {
@@ -14,7 +23,7 @@ export async function submitWorkspaceCandidate({client,cwd,directory,taskId,subm
   const store=new FactoryArtifactStore(resolve(directory,'objects'));
   let state=existsSync(file)?JSON.parse(readFileSync(file)):null;
   if(state && state.key!==key)throw new Error('Submission identity is already bound to different inputs.');
-  if(!state){const task=await client.task(taskId);const frozen=captureWorkspace(store,cwd,{paths,baseline:task.baseline});state={key,submission:{submissionId,source:frozen.source,artifacts:frozen.artifacts,summary,resolvedFindings},objects:[...frozen.objects,...frozen.artifacts],uploaded:[]};persist(state);}
+  if(!state){const task=await client.task(taskId);const frozen=captureWorkspace(store,cwd,{paths,baseline:task.baseline,exclude:['.git','node_modules',...boardFolders(cwd,directory)]});state={key,submission:{submissionId,source:frozen.source,artifacts:frozen.artifacts,summary,resolvedFindings},objects:[...frozen.objects,...frozen.artifacts],uploaded:[]};persist(state);}
   if(state.candidate)return state.candidate;
   const task=await client.task(taskId);
   if(task.candidate?.id===submissionId){state.candidate=task.candidate;persist(state);return state.candidate;}

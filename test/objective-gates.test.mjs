@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { Factory } from '../src/public-sdk.mjs';
+import { gateRunId } from '../src/workflows/local.mjs';
 import { tempDir } from './support/temp-dir.mjs';
 
 const mcp = fileURLToPath(new URL('../bin/factory-mcp.mjs', import.meta.url));
@@ -47,11 +48,17 @@ test('objective gates: root runs a gate on handed-in files without a cwd and the
   const run = await f.root('factory_verification', { action: 'run', candidateId: 'page-1', gateId: 'says-hello' });
   assert.equal(run.status, 'completed');
   assert.equal(run.result.outcome, 'passed', run.result.reason);
-  assert.equal(run.runId, 'page-1-says-hello');
-  assert.ok(existsSync(join(f.dir, 'workflow-runs', 'page-1-says-hello', 'candidate', 'index.html')), 'the gate ran on a fresh copy of the handed-in files');
+  const runId = gateRunId('page-1', 'says-hello');
+  assert.equal(run.runId, runId);
+  assert.match(runId, /^page-1-says-hello-[0-9a-f]{12}$/, 'the default run name is readable and unambiguous');
+  assert.notEqual(gateRunId('page-1-says', 'hello'), runId, 'different ids never share a run');
+  const folder = join(f.dir, 'workflow-runs', runId);
+  assert.ok(existsSync(join(folder, 'request.json')), 'the run is recorded next to the board');
+  assert.ok(!existsSync(join(folder, 'candidate')), 'the copy of the handed-in files is removed once the run has its result');
   assert.equal((await f.root('factory_workflow', { action: 'get', taskId: 'page' })).status, 'accepted');
   const again = await f.root('factory_verification', { action: 'run', candidateId: 'page-1', gateId: 'says-hello' });
-  assert.deepEqual([again.status, again.result.runId], ['completed', 'page-1-says-hello'], 'asking again picks up the first run');
+  assert.deepEqual([again.status, again.result.runId], ['completed', runId], 'asking again picks up the first run');
+  assert.ok(!existsSync(join(folder, 'candidate')), 'asking again leaves no copy behind');
 });
 
 test('objective gates: a failing gate sends the work back to its builder', async t => {
@@ -62,4 +69,24 @@ test('objective gates: a failing gate sends the work back to its builder', async
   assert.deepEqual([run.status, run.result.outcome], ['completed', 'failed']);
   assert.equal((await f.root('factory_workflow', { action: 'get', taskId: 'page' })).status, 'revision_required');
   assert.ok((await f.builder('factory_workflow', { action: 'next' })).actions.length > 0, 'the builder has work again');
+});
+
+test('objective gates: a hand-in never carries the board\'s own folders, and a gate sees only the handed-in files', async t => {
+  const f = await team(t, 'factory-objective-gates-own-folders-');
+  // The gate passes only when the page is the one and only file it was given.
+  const alone = { id: 'only-the-page', command: '$node', args: ['-e', "if(require('fs').readdirSync('.').join()!=='index.html')process.exit(1)"], adapter: 'exit-code', scope: 'development' };
+  await f.root('factory_assign', { taskId: 'page', assignee: 'builder', problem: 'Write the page', acceptance: 'It says hello', verificationPolicy: { mode: 'objective' }, gates: [gate, alone] });
+  // Old gate runs and other hand-ins sit in the shared folder; naming them hands in nothing of theirs.
+  mkdirSync(join(f.dir, 'workflow-runs', 'old-run', 'candidate'), { recursive: true });
+  writeFileSync(join(f.dir, 'workflow-runs', 'old-run', 'candidate', 'index.html'), '<p>old</p>');
+  mkdirSync(join(f.dir, 'candidate-captures', 'someone'), { recursive: true });
+  writeFileSync(join(f.dir, 'candidate-captures', 'someone', 'note.json'), '{}');
+  writeFileSync(join(f.dir, 'index.html'), '<p>hello</p>');
+  await f.builder('factory_submit_workspace', { taskId: 'page', submissionId: 'page-1', paths: ['index.html', 'workflow-runs', 'candidate-captures'], summary: 'The page.' });
+  await f.reviewer('factory_review', { candidateId: 'page-1', accepted: true, rationale: 'Reads well.' });
+  for (const gateId of ['says-hello', 'only-the-page']) {
+    const run = await f.root('factory_verification', { action: 'run', candidateId: 'page-1', gateId });
+    assert.equal(run.result.outcome, 'passed', `${gateId}: ${run.result.reason}`);
+  }
+  assert.equal((await f.root('factory_workflow', { action: 'get', taskId: 'page' })).status, 'accepted');
 });
