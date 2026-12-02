@@ -141,7 +141,8 @@ export function showWorkerInHerdr({ database, agentId, cwd, env = process.env, l
     const old = `${database}.workers/herdr.json`;
     if (!existsSync(layoutFile) && existsSync(old)) try { mkdirSync(join(`${database}.workers`, 'herdr'), { recursive: true, mode: 0o700 }); renameSync(old, layoutFile); } catch {}
   }
-  return openAgentPane({ env, layoutFile, group: 'team', groupLabel: 'FACTORY team', agentId, cwd,
+  // A worker's start waits at most 20 seconds behind another process opening panes; `factory-herdr team` opens it later.
+  return openAgentPane({ env, layoutFile, group: 'team', groupLabel: 'FACTORY team', agentId, cwd, lockWaitMs: 20_000,
     argv: [process.execPath, FOLLOW_PROGRAM, 'worker', database, agentId], ...options }).catch(() => null);
 }
 
@@ -157,8 +158,10 @@ export function fleetAgentView(agent, snapshot) {
   const runtime = agent.nativeRuntime;
   if (!runtime) return { state: 'idle', look: { ...look, idle: 'starting' } };
   if (runtime.turnStatus === 'inProgress') return { state: 'working', look };
-  // Stopped on purpose (the operator, a quiesce or a shutdown): not a failure.
-  if (runtime.operatorStopReceipt) return { state: 'idle', look: { ...look, idle: 'stopped' } };
+  // Stopped on purpose (the operator, a quiesce or a shutdown): not a failure. The board keeps an agent's latest stop
+  // receipt ever, so it only counts for the turn it stopped, not for a later turn on the same session.
+  const receipt = runtime.operatorStopReceipt;
+  if (receipt && (!runtime.turnId || !receipt.turnId || receipt.turnId === runtime.turnId)) return { state: 'idle', look: { ...look, idle: 'stopped' } };
   // The board keeps a failure as { category, errorCode }.
   const category = runtime.failure?.category ?? (runtime.turnStatus === 'failed' ? 'turn_failed' : runtime.turnStatus === 'interrupted' ? 'turn_interrupted' : null);
   if (category && category !== 'turn_interrupted') {

@@ -8,15 +8,17 @@
 // do (a review to make, findings to fix, child work to integrate) and ends when nothing assigned to the
 // agent, or to the lead of its team, is left open. Waiting costs no model turns.
 import { spawn } from 'node:child_process';
-import { appendFileSync, closeSync, openSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, openSync, writeFileSync } from 'node:fs';
 import { FactoryWorkflow } from './workflows/engine.mjs';
+import { replaceFile } from './cloud-lite/replace-file.mjs';
 
 const [stateFile, logFile] = process.argv.slice(2);
 let report = {};
 const save = value => {
   report = { ...report, ...value, runnerPid: process.pid };
   writeFileSync(stateFile + '.next', JSON.stringify(report), { mode: 0o600 });
-  renameSync(stateFile + '.next', stateFile);
+  // LocalWorkers and the herdr follower read this file: on Windows a read at the wrong moment blocks a plain rename.
+  replaceFile(stateFile + '.next', stateFile);
 };
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 const isOpen = task => !['accepted', 'delivered'].includes(task.status);
@@ -66,10 +68,11 @@ function turn(spec, prompt) {
 }
 
 async function main(spec) {
-  const { database, agentId, prompt, maxTurns = 30, pollMs = 3000 } = spec;
+  // nudgeMs: how long a pending piece of work waits before it is offered again (tests set it short).
+  const { database, agentId, prompt, maxTurns = 30, pollMs = 3000, nudgeMs = Math.max(60000, pollMs * 20) } = spec;
   // Only turns that changed nothing on the board count against maxTurns: the team's one reviewer, or its lead,
   // may need many turns of real work. Ten times as many turns in all is the last stop.
-  let idle = 0, failed = 0;
+  let idle = 0, failed = 0, nudges = 0;
   for (let turns = 1; ; turns++) {
     const before = database ? await lookAt(database, agentId, pollMs) : null;
     const woken = turns > 1 && before?.actions.length ? before.actions.map(item => `${item.action} ${item.taskId}`).join(', ') : null;
@@ -88,17 +91,21 @@ async function main(spec) {
       continue;
     }
     failed = 0;
-    if (after.fingerprint === before.fingerprint) idle++;
+    if (after.fingerprint === before.fingerprint) idle++; else nudges = 0;
     if (idle >= maxTurns) return save({ state: 'exited', endedAt: Date.now(), reason: `it reached its limit of ${maxTurns} turns that changed nothing` });
     if (turns >= maxTurns * 10) return save({ state: 'exited', endedAt: Date.now(), reason: `it reached its limit of ${maxTurns * 10} turns` });
     // Progress this turn and more to do: go on at once. Otherwise wait until the board changes.
     if (after.actions.length && after.fingerprint !== before.fingerprint) continue;
     save({ state: 'waiting', pid: null });
+    // A turn can end without doing what was waiting for it (the program gave up after a tool error): that work is then
+    // offered again after a while, each time twice as late, and such a turn counts as one that changed nothing.
+    const nudgeAt = after.actions.length ? Date.now() + Math.min(1800000, nudgeMs * 2 ** nudges) : Infinity;
     for (;;) {
       await sleep(pollMs);
       const now = await lookAt(database, agentId, pollMs);
       if (!now.open) return save({ state: 'exited', endedAt: Date.now(), reason: 'nothing assigned to it is left open' });
       if (now.actions.length && now.fingerprint !== after.fingerprint) break;
+      if (now.actions.length && Date.now() >= nudgeAt) { nudges++; break; }
       after = { ...after, open: now.open };
     }
   }

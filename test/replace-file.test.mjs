@@ -90,3 +90,11 @@ test('supervise() still ends on an error that is not about a local file', async 
   const { fleet } = supervisedFleet(async () => { throw new Error('Coordinator returned an invalid bounded trace page.'); });
   await assert.rejects(fleet.supervise({ shouldStop: () => false, intervalMs: 1000 }), /invalid bounded trace page/);
 });
+
+test('supervise() still ends on a file problem that does not clear by itself: a missing journal or a full disk', async () => {
+  for (const code of ['ENOENT', 'ENOSPC']) {
+    const { fleet, events } = supervisedFleet(async () => { throw Object.assign(new Error(`${code}: fleet.json`), { code, syscall: code === 'ENOENT' ? 'open' : 'write', path: 'fleet.json' }); });
+    await assert.rejects(fleet.supervise({ shouldStop: () => false, intervalMs: 1000 }), { code });
+    assert.deepEqual(events, [], code);
+  }
+});

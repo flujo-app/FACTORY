@@ -259,9 +259,10 @@ export class FactoryWorkflow {
       if (task.paused || task.waitingFor.length) return [];
       if (task.assignee === actor && ['ready','running','revision_required'].includes(task.status)) {
         // A task split into child tasks waits for its team: nothing to do until every child is accepted, then integrate.
+        // The same holds for a parent sent back: when the lead hands out more child work, it is woken once that is done.
         const children = tasks.filter(child => child.parentTask === task.taskId);
         const done = children.every(child => ['accepted','delivered'].includes(child.status));
-        if (task.status !== 'revision_required' && children.length && !done) return [];
+        if (children.length && !done) return [];
         const action = task.status === 'revision_required' ? 'revise' : children.length ? 'integrate' : task.status === 'running' ? 'continue' : 'claim';
         return [{ taskId: task.taskId, action, candidateId: task.candidate?.id ?? null }];
       }

@@ -99,7 +99,7 @@ export class LocalWorkers {
     return paneId ? { ...worker, herdrPane: paneId } : worker;
   }
 
-  async #start({ agentId, provider = 'claude', instructions, prompt, cwd = process.cwd(), model, modelProvider, providerKey, providerIndex, maxTurns = 30, pollMs = 3000, waitMs = 10000 } = {}) {
+  async #start({ agentId, provider = 'claude', instructions, prompt, cwd = process.cwd(), model, modelProvider, providerKey, providerIndex, maxTurns = 30, pollMs = 3000, waitMs = 10000, nudgeMs } = {}) {
     if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || !Number.isSafeInteger(pollMs) || pollMs < 50) throw new TypeError('maxTurns and pollMs must be positive whole numbers.');
     if (!LOCAL_WORKER_PROVIDERS.includes(provider)) throw new TypeError('provider must be claude or codex');
     if (instructions !== undefined && (typeof instructions !== 'string' || !instructions.trim())) throw new TypeError('instructions must be text');
@@ -119,7 +119,7 @@ export class LocalWorkers {
     record.runnerPid = runner.pid;
     writeJson(files.record, record);
     runner.stdin.end(JSON.stringify({ command: run.command, args: run.args ?? [], promptIndex: (run.args ?? []).indexOf(text), prompt: text, cwd: run.cwd, env: run.env ?? this.env,
-      database: this.database, agentId, maxTurns, pollMs }));
+      database: this.database, agentId, maxTurns, pollMs, ...(nudgeMs ? { nudgeMs } : {}) }));
     runner.unref?.();
     const deadline = this.clock() + waitMs;
     for (;;) {

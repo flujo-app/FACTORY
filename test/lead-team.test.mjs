@@ -77,6 +77,48 @@ test('a lead with eight builders and one reviewer, all started at once, finishes
   assert.ok(events.some(event => event.actor === 'rev') && events.some(event => event.actor === 'lead'));
 });
 
+test('a lead whose whole job is sent back hands out one more chapter and is woken again; a reviewer whose turn did nothing is offered the work again', async t => {
+  const dir = tempDir('factory-lead-team-redo-');
+  const database = join(dir, 'team.sqlite');
+  const root = new Client({ name: 'lead-team-redo-test', version: '1.0.0' });
+  await root.connect(new StdioClientTransport({ command: process.execPath, args: [mcp, database] }));
+  t.after(() => root.close());
+  const tool = async (name, args = {}) => {
+    const result = await root.callTool({ name, arguments: args });
+    assert.notEqual(result.isError, true, `${name}: ${result.content?.[0]?.text}`);
+    return JSON.parse(result.content[0].text);
+  };
+  await tool('factory_create', { mission: 'Write a book', agents: [{ id: 'lead', role: 'coordinator' },
+    ...builders.map(id => ({ id, parentId: 'lead' })), { id: 'rev', role: 'verifier', parentId: 'lead' }] });
+  await tool('factory_assign', { taskId: 'book', assignee: 'lead', problem: 'Write a book of eight chapters',
+    acceptance: 'Eight chapters, each with a title, in one file', verificationPolicy: { mode: 'review-only', reason: 'The reviewer reads it.' } });
+  // The reviewer sends the first whole book back (it needs a ninth chapter), and its own first turn with work waiting
+  // ends without doing it.
+  const env = { ...process.env, LEAD_TEAM_REDO: '1', LEAD_TEAM_IDLE: 'rev' };
+  delete env.CLAUDECODE;
+  const workers = new LocalWorkers(database, { env, program: spec => ({ command: process.execPath, args: [agent, ...spec.args] }) });
+  t.after(async () => { for (const id of team) await workers.stop(id).catch(() => {}); });
+  await Promise.all(team.map(id => {
+    const cwd = join(dir, id);
+    mkdirSync(cwd);
+    return workers.start({ agentId: id, cwd, pollMs: 100, maxTurns: 5, nudgeMs: 500, herdr: false });
+  }));
+  const deadline = Date.now() + 90000;
+  let now;
+  do {
+    now = await tool('factory_wait', { seconds: 5 });
+  } while (Date.now() < deadline && !(now.tasks.find(task => task.taskId === 'book')?.status === 'accepted'
+    && now.workers.length === team.length && now.workers.every(worker => worker.state === 'exited')));
+  const report = JSON.stringify(now);
+  assert.equal(now.tasks.find(task => task.taskId === 'book')?.status, 'accepted', report);
+  assert.equal(now.tasks.find(task => task.taskId === 'chapter9')?.status, 'accepted', report);
+  for (const worker of now.workers) assert.equal(worker.reason, 'nothing assigned to it is left open', report);
+  const finished = await tool('factory_workflow', { action: 'get', taskId: 'book' });
+  assert.equal(finished.candidate.id, 'book-v2');
+  assert.equal(finished.candidate.contributions.length, 9);
+  assert.match(readFileSync(join(dir, 'lead', 'book.md'), 'utf8'), /# Chapter 9\b/);
+});
+
 test('opening the board waits out another process\'s brief lock instead of failing with "database is locked"', async () => {
   const database = join(tempDir('factory-lead-team-lock-'), 'team.sqlite');
   new FactoryControl(database).close();

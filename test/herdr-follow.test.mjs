@@ -25,13 +25,15 @@ const sleep = ms => new Promise(done => setTimeout(done, ms));
  * shell with the same id, as herdr does when it restarts. `fail(args)` makes a call fail; `delayMs` slows answers.
  */
 function standInHerdr({ shell = 'pwsh.exe', delayMs = 0, size = [119, 40], fail = () => false, processes } = {}) {
-  const calls = [], panes = new Set(['w1:p1']), running = new Map(), tabs = new Map(), tabOf = new Map();
+  const calls = [], panes = new Set(['w1:p1']), running = new Map(), tabs = new Map(), tabOf = new Map(), labels = new Map();
   let next = 2;
   const replace = (node, target, by) => node.pane === target ? by : node.pane ? node : { ...node, first: replace(node.first, target, by), second: replace(node.second, target, by) };
   const answer = args => {
     const [noun, verb, target] = args;
     if (fail(args)) return { error: { code: 'internal', message: 'herdr is busy' }, exit: 1 };
-    if (noun === 'pane' && verb === 'get') return panes.has(target) ? { result: { pane: { pane_id: target, workspace_id: 'w1' }, type: 'pane_info' } } : { error: { code: 'pane_not_found', message: 'no such pane' }, exit: 1 };
+    // Real herdr 0.9.5 answers a missing pane with code pane_not_found, and shows a renamed pane's name as `label`.
+    if (noun === 'pane' && verb === 'get') return panes.has(target) ? { result: { pane: { pane_id: target, workspace_id: 'w1', ...(labels.has(target) ? { label: labels.get(target) } : {}) }, type: 'pane_info' } } : { error: { code: 'pane_not_found', message: `pane ${target} not found` }, exit: 1 };
+    if (noun === 'pane' && verb === 'rename') labels.set(target, args[3]);
     if (noun === 'tab' && verb === 'create') { const id = `w1:p${next++}`; panes.add(id); tabs.set(id, { pane: id }); tabOf.set(id, id); return { result: { tab: { tab_id: `w1:t${next}` }, root_pane: { pane_id: id } } }; }
     if (noun === 'pane' && verb === 'split') {
       const id = `w1:p${next++}`, root = tabOf.get(target); panes.add(id); tabOf.set(id, root);
@@ -68,7 +70,7 @@ function standInHerdr({ shell = 'pwsh.exe', delayMs = 0, size = [119, 40], fail 
     return found;
   };
   const restore = () => running.clear();
-  return { calls, panes, running, spawnImpl, of, sizes, restore };
+  return { calls, panes, running, labels, spawnImpl, of, sizes, restore };
 }
 const collect = () => { const lines = []; return { lines, out: { write: text => { lines.push(text); } } }; };
 
@@ -169,6 +171,13 @@ test('herdr panes: a pane whose follower ended gets it started again; nothing is
   herdr.running.set('w1:p2', 'claude');
   now += 60_000;
   assert.equal(await open('builder'), 'w1:p2');
+  assert.equal(herdr.of('pane', 'run').length, runs);
+  // The same id with only a shell, but no longer the name FACTORY gave it (herdr started over and the id now names
+  // someone's own shell): nothing is typed into it.
+  herdr.running.delete('w1:p3');
+  herdr.labels.delete('w1:p3');
+  now += 60_000;
+  assert.equal(await open('reviewer'), 'w1:p3');
   assert.equal(herdr.of('pane', 'run').length, runs);
 });
 
@@ -278,6 +287,10 @@ test('herdr follow: a fleet agent\'s turn, failure and work become herdr\'s stat
   // A turn the operator stopped is not a failure; one a restart cut off waits for a message.
   const stopped = fleetAgentView({ id: 'm0-a0', machine: 'm0', role: 'worker', nativeRuntime: { turnStatus: 'interrupted', failure: { category: 'turn_interrupted' }, operatorStopReceipt: { commandId: 'c1' } } }, snapshot);
   assert.deepEqual([stopped.state, stopped.look.idle], ['idle', 'stopped']);
+  // The board keeps the latest stop receipt ever: a later turn of the same session that failed still needs you.
+  const later = fleetAgentView({ id: 'm0-a0', machine: 'm0', role: 'worker', nativeRuntime: { turnId: 't2', turnStatus: 'failed', failure: { category: 'turn_failed' }, operatorStopReceipt: { commandId: 'c1', turnId: 't1' } } }, snapshot);
+  assert.equal(later.state, 'blocked');
+  assert.equal(fleetAgentView({ id: 'm0-a0', machine: 'm0', role: 'worker', nativeRuntime: { turnId: 't1', turnStatus: 'interrupted', operatorStopReceipt: { commandId: 'c1', turnId: 't1' } } }, snapshot).look.idle, 'stopped');
   const cut = fleetAgentView({ id: 'm0-a0', machine: 'm0', role: 'worker', nativeRuntime: { turnStatus: 'interrupted', failure: { category: 'turn_interrupted' } } }, snapshot);
   assert.equal(cut.state, 'blocked');
   assert.doesNotMatch(cut.message, /failed/);

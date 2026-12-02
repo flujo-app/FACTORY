@@ -120,8 +120,10 @@ const alive = pid => { if (!Number.isSafeInteger(pid) || pid <= 0) return false;
 const TAB_COLUMNS = 120, TAB_ROWS = 40;
 // A follower started this recently may still be loading, so it is not taken as gone (and started a second time).
 const STARTING_MS = 10_000;
-// A lock older than this is left over from an opener that hung: one open takes at most about 80 seconds.
-const LOCK_STALE_MS = 120_000;
+// A lock older than this is left over from an opener that hung. One open normally takes seconds, but with herdr
+// answering slowly every call may wait its full time limit, so this is generous; a lock whose process ended is
+// taken over at once anyway.
+const LOCK_STALE_MS = 600_000;
 
 // One open at a time per layout file: inside this process by a queue, across processes by a lock file next to it.
 const queues = new Map();
@@ -191,7 +193,10 @@ async function openPane({ env, layoutFile, group, groupLabel, agentId, cwd, argv
   if (ownState !== 'gone') {
     if (ownState === 'alive' && clock() - (layout.started[own] ?? 0) > STARTING_MS) {
       const now = await paneUse(env, own, { marker, agentId }, options);
-      if (now.use === 'shell' && await start(own, now.shell)) save();
+      // Typed into only when herdr still shows the name FACTORY gave the pane: after a herdr restart the same id
+      // can name someone's own shell, which must never get a command typed into it.
+      const named = now.use === 'shell' ? await herdrCall(env, ['pane', 'get', own], options) : null;
+      if (named?.ok && named.result?.pane?.label === agentId && await start(own, now.shell)) save();
     }
     return own;
   }

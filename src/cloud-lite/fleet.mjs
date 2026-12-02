@@ -112,9 +112,11 @@ function persistObservation(file, value) {
   replaceFile(temporary, file);
 }
 
-// An error from reading or writing a local file (it names the file and the file call), not from the coordinator.
+// A local file that is only busy for a moment (on Windows, one another process is reading or a scanner holds), not a
+// missing file, a full disk or an error from the coordinator: those do not clear on their own and still end supervise().
 const FILE_CALLS = new Set(['open', 'read', 'write', 'fsync', 'close', 'rename', 'unlink']);
-const fileError = error => typeof error?.path === 'string' && FILE_CALLS.has(error.syscall);
+const BUSY = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const fileError = error => typeof error?.path === 'string' && FILE_CALLS.has(error.syscall) && BUSY.has(error.code);
 
 /** Only this native host owns managed refresh; remote harnesses receive external access tokens. */
 export class CodexSubscriptionBroker {
