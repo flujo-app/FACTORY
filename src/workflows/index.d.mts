@@ -48,7 +48,7 @@ export class FactoryWorkflow {
   revise(taskId: string, actor: string): WorkflowTask;
   pauseTask(taskId: string, paused: boolean, actor?: string): WorkflowTask;
   reviewPacket(candidateId: string): {problem: string; acceptance: string; baseline: string; gates: VerificationGate[]; candidate: Candidate; instructions: string; contributions: {taskId:string;candidateRef:ArtifactRef}[]};
-  nextActions(actor: string): {taskId: string; action: 'claim' | 'continue' | 'integrate' | 'review' | 'revise'; candidateId: string | null}[];
+  nextActions(actor: string, tasks?: WorkflowTask[] | null): {taskId: string; action: 'claim' | 'continue' | 'integrate' | 'review' | 'revise'; candidateId: string | null}[];
   events(options?: EventFilter): EventPage;
   subscribe(options?: SubscriptionOptions): AsyncGenerator<EventPage>;
   curateKnowledge(input: KnowledgeInput, actor: string): KnowledgeRecord;

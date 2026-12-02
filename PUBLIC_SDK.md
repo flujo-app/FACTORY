@@ -146,7 +146,8 @@ job: "a builder writes the landing page, a reviewer checks it.") The agent then 
    done when its status is `accepted`: the reviewer accepted it, and every gate passed. For an
    objective task the supervisor runs each gate once the work is handed in:
    `factory_verification {action:'run', candidateId, gateId}`. It runs on a clean copy of the
-   handed-in files; a failing gate sends the work back to its builder.
+   handed-in files and nothing else, so hand in everything the check needs (for `npm test`, the tests
+   and `package.json` too); a failing gate sends the work back to its builder.
 5. `factory_stop_worker` to stop a worker early.
 
 Each worker is one agent of the team, started in the background as `claude -p` or
@@ -279,10 +280,10 @@ this avoids `cmd.exe` quote conversion. Use `-` to read JSON from stdin.
 sidebar that says which one is working, waiting or needs you. Every FACTORY agent can show up there
 as `FACTORY · builder` instead of plain "Claude" or "Codex", with its job next to it, for example
 `building login-page`, `handed in login-page`, `fixing login-page`, `reviewing menu` or `next: footer`.
-You need nothing extra: no setting, and no change to herdr. There are three ways in.
+You need nothing extra and no change to herdr. There are three ways in.
 
-herdr's sidebar shows the agent's name by default. To see its job under the name, as in the README's
-pictures, add this to herdr's `config.toml` (`~/.config/herdr/config.toml`, or `%APPDATA%\herdr\config.toml`
+herdr's sidebar shows the agent's name by default. To also see its job under the name, as in the README's
+pictures, add this optional setting to herdr's `config.toml` (`~/.config/herdr/config.toml`, or `%APPDATA%\herdr\config.toml`
 on Windows):
 
 ```toml
@@ -297,12 +298,15 @@ new one splits the largest pane of the tab along its longer side, so ten workers
 The pane runs `factory-herdr worker <board> <agent>`, which prints what the worker does, step by step,
 and tells herdr its state: a turn running is *working*, waiting for the board is *idle*, and a run that
 failed, vanished, ended with an error or used up its turns *needs you*, with the reason. It keeps
-following when the worker is started again, and if its follower ended (for example after a herdr
-restart), the next start runs it again in the same pane, but only while herdr still shows the pane
-under the agent's name. Workers started at the same moment share one tab. Claude Code hands herdr's
-settings on to FACTORY's MCP server. If your agent does not (Codex passes its MCP servers only a few
-settings), run `factory-herdr team team.sqlite` in a herdr pane: it opens the panes for every worker
-started from that board. Pass `herdr: false` to `workers.start` to skip the pane. The pane list is kept
+following when the worker is started again. A pane stays the agent's only while herdr shows it under
+the agent's name; otherwise (for example a pane id that names one of your own panes after a herdr
+restart) the agent gets a new pane, and FACTORY never types into a pane where another program runs. On
+Linux and macOS, if the follower ended, the next start runs it again in the same pane. On Windows herdr
+cannot tell the follower from its shell, so FACTORY never types into a pane twice there: close the pane
+and the next start opens a new one. Workers started at the same moment share one tab. Claude Code hands
+herdr's settings on to FACTORY's MCP server. If your agent does not (Codex passes its MCP servers only a
+few settings), run `factory-herdr team team.sqlite` in a herdr pane once the workers are started, and
+again after more are: it opens the panes for every worker started from that board. Pass `herdr: false` to `workers.start` to skip the pane. The pane list is kept
 in `team.sqlite.workers/herdr/layout.json`.
 
 **Workers you start yourself.** Start each `factory-lite claude` or `factory-lite codex` worker in its own

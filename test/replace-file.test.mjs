@@ -72,7 +72,7 @@ function supervisedFleet(observe, plan = {}) {
 test('supervise() records a failed observation write and observes again at the next interval', async () => {
   let calls = 0;
   const { fleet, events } = supervisedFleet(async () => { if (++calls === 1) throw busy(); return { done: true }; });
-  const result = await fleet.supervise({ shouldStop: snapshot => snapshot.done, intervalMs: 1000 });
+  const result = await fleet.supervise({ shouldStop: snapshot => snapshot.done, intervalMs: 1000, platform: 'win32' });
   assert.equal(result.status, 'stopped');
   assert.equal(calls, 2);
   assert.deepEqual(events.map(event => event.type), ['observe.failed']);
@@ -82,8 +82,19 @@ test('supervise() records a failed observation write and observes again at the n
 test('supervise() still keeps the shutdown deadline when the observation write fails', async () => {
   let calls = 0;
   const { fleet } = supervisedFleet(async () => { calls++; throw busy(); }, { shutdown: { deadlineUtc: new Date(Date.now() - 1000).toISOString() } });
-  assert.equal((await fleet.supervise({ intervalMs: 1000 })).status, 'stopped');
+  assert.equal((await fleet.supervise({ intervalMs: 1000, platform: 'win32' })).status, 'stopped');
   assert.equal(calls, 1);
+});
+
+test('supervise() ends on a permission error that lasts, and on any permission error outside Windows', async () => {
+  let calls = 0;
+  const lasting = supervisedFleet(async () => { calls++; throw busy('EACCES'); });
+  await assert.rejects(lasting.fleet.supervise({ shouldStop: () => false, intervalMs: 1000, platform: 'win32' }), { code: 'EACCES' });
+  assert.equal(calls, 4, 'three rounds are given, then it ends');
+  assert.equal(lasting.events.length, 3);
+  const linux = supervisedFleet(async () => { throw busy(); });
+  await assert.rejects(linux.fleet.supervise({ shouldStop: () => false, intervalMs: 1000, platform: 'linux' }), { code: 'EPERM' });
+  assert.deepEqual(linux.events, []);
 });
 
 test('supervise() still ends on an error that is not about a local file', async () => {

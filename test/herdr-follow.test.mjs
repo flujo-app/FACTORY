@@ -21,10 +21,12 @@ const sleep = ms => new Promise(done => setTimeout(done, ms));
 /**
  * A stand-in herdr server: answers the CLI calls FACTORY makes, with herdr's JSON shapes, and records them.
  * Like herdr, it keeps each tab's panes as a split tree (a split halves the pane it splits), remembers what
- * `pane run` started in a pane (process-info lists it after the shell), and `restore()` gives every pane a fresh
- * shell with the same id, as herdr does when it restarts. `fail(args)` makes a call fail; `delayMs` slows answers.
+ * `pane run` started in a pane, and `restore()` gives every pane a fresh shell with the same id, as herdr does when
+ * it restarts. Its process-info lists what real herdr 0.9.5 lists: the pane's foreground processes only (the shell
+ * while it is idle, else the program it runs), and on Windows (`windows`) a single one: an agent herdr knows, such
+ * as Claude Code, else the shell. `fail(args)` makes a call fail; `delayMs` slows answers.
  */
-function standInHerdr({ shell = 'pwsh.exe', delayMs = 0, size = [119, 40], fail = () => false, processes } = {}) {
+function standInHerdr({ shell = 'pwsh.exe', delayMs = 0, size = [119, 40], fail = () => false, processes, windows = false } = {}) {
   const calls = [], panes = new Set(['w1:p1']), running = new Map(), tabs = new Map(), tabOf = new Map(), labels = new Map();
   let next = 2;
   const replace = (node, target, by) => node.pane === target ? by : node.pane ? node : { ...node, first: replace(node.first, target, by), second: replace(node.second, target, by) };
@@ -41,8 +43,12 @@ function standInHerdr({ shell = 'pwsh.exe', delayMs = 0, size = [119, 40], fail 
       return { result: { pane: { pane_id: id } } };
     }
     if (noun === 'pane' && verb === 'process-info') {
-      const pane = option(args, '--pane');
-      return { result: { process_info: { shell_pid: 10, processes: processes ?? [{ pid: 10, name: shell, argv: [shell] }, ...(running.has(pane) ? [{ pid: 11, name: 'node.exe', argv: ['node', running.get(pane)] }] : [])] } } };
+      const pane = option(args, '--pane'), command = running.get(pane);
+      const own = { pid: 10, name: shell, argv: [shell], cmdline: shell };
+      // A node program shows as MainThread; claude is an agent herdr knows.
+      const program = command === undefined ? null : command === 'claude' ? { pid: 11, name: 'claude', argv: ['claude'], cmdline: 'claude' } : { pid: 11, name: 'MainThread', argv: ['node', command], cmdline: `node ${command}` };
+      const listed = processes ?? [windows ? (program?.name === 'claude' ? program : own) : program ?? own];
+      return { result: { process_info: { pane_id: pane, shell_pid: 10, foreground_process_group_id: listed.some(item => item.pid === 10) ? 10 : listed[0]?.pid ?? 10, foreground_processes: listed } } };
     }
     if (noun === 'pane' && verb === 'run') running.set(target, args[3]);
     return { result: { type: 'ok' } };
@@ -150,7 +156,7 @@ test('herdr panes: a pane whose follower ended gets it started again; nothing is
   const dir = tempDir('factory-herdr-restart-');
   const herdr = standInHerdr();
   let now = Date.now();
-  const open = agentId => openAgentPane({ env: inside, layoutFile: join(dir, 'layout.json'), group: 'team', agentId, argv: ['node', 'follow', agentId], spawnImpl: herdr.spawnImpl, clock: () => now });
+  const open = agentId => openAgentPane({ env: inside, layoutFile: join(dir, 'layout.json'), group: 'team', agentId, argv: ['node', 'follow', agentId], spawnImpl: herdr.spawnImpl, clock: () => now, platform: 'linux' });
   assert.equal(await open('builder'), 'w1:p2');
   assert.equal(await open('reviewer'), 'w1:p3');
   // Just started: its follower may still be loading, so it is not started a second time.
@@ -166,19 +172,59 @@ test('herdr panes: a pane whose follower ended gets it started again; nothing is
   now += 60_000;
   assert.deepEqual([await open('builder'), await open('reviewer')], ['w1:p2', 'w1:p3']);
   assert.deepEqual(herdr.of('pane', 'run').slice(-2).map(args => args[2]), ['w1:p2', 'w1:p3']);
-  // A pane that now runs another program is not typed into.
+  // A pane that now runs another program (herdr lists only that program, not the shell) is not typed into, and
+  // not handed out as the agent's pane.
   const runs = herdr.of('pane', 'run').length;
   herdr.running.set('w1:p2', 'claude');
   now += 60_000;
-  assert.equal(await open('builder'), 'w1:p2');
+  assert.equal(await open('builder'), null);
   assert.equal(herdr.of('pane', 'run').length, runs);
   // The same id with only a shell, but no longer the name FACTORY gave it (herdr started over and the id now names
-  // someone's own shell): nothing is typed into it.
+  // someone's own pane): it is not used, not split and not typed into; the agent gets a new pane of its own.
   herdr.running.delete('w1:p3');
-  herdr.labels.delete('w1:p3');
+  herdr.labels.set('w1:p3', 'notes');
   now += 60_000;
-  assert.equal(await open('reviewer'), 'w1:p3');
-  assert.equal(herdr.of('pane', 'run').length, runs);
+  assert.equal(await open('reviewer'), 'w1:p4');
+  assert.deepEqual(herdr.of('pane', 'run').slice(runs).map(args => args[2]), ['w1:p4']);
+  assert.deepEqual(herdr.of('pane', 'split').at(-1).slice(0, 3), ['pane', 'split', 'w1:p2']);
+  // Every pane of the group now names someone else's: a new tab, nothing split.
+  herdr.labels.set('w1:p2', 'my-server'); herdr.labels.set('w1:p4', 'scratch');
+  const tabs = herdr.of('tab', 'create').length, splits = herdr.of('pane', 'split').length;
+  now += 60_000;
+  assert.equal(await open('writer'), 'w1:p5');
+  assert.deepEqual([herdr.of('tab', 'create').length, herdr.of('pane', 'split').length], [tabs + 1, splits]);
+});
+
+test('herdr panes: a pane whose first start failed is named at once, and its follower starts there next time', async () => {
+  const dir = tempDir('factory-herdr-first-run-');
+  let failRun = true;
+  const herdr = standInHerdr({ fail: args => args[1] === 'run' && failRun });
+  let now = Date.now();
+  const open = () => openAgentPane({ env: inside, layoutFile: join(dir, 'layout.json'), group: 'team', agentId: 'dev2', argv: ['node', 'follow', 'dev2'], spawnImpl: herdr.spawnImpl, clock: () => now, platform: 'linux' });
+  assert.equal(await open(), null);
+  assert.equal(herdr.labels.get('w1:p2'), 'dev2');
+  failRun = false; now += 60_000;
+  assert.equal(await open(), 'w1:p2');
+  assert.deepEqual(herdr.of('pane', 'run').at(-1), ['pane', 'run', 'w1:p2', "& 'node' 'follow' 'dev2'"]);
+  assert.equal(herdr.of('tab', 'create').length, 1);
+});
+
+test('herdr panes: on Windows, where herdr lists only the shell while the follower runs, a pane is never typed into twice', async () => {
+  const dir = tempDir('factory-herdr-windows-');
+  const herdr = standInHerdr({ windows: true });
+  let now = Date.now();
+  const open = () => openAgentPane({ env: inside, layoutFile: join(dir, 'layout.json'), group: 'team', agentId: 'dev1', argv: ['node', 'follow', 'dev1'], spawnImpl: herdr.spawnImpl, clock: () => now, platform: 'win32' });
+  assert.equal(await open(), 'w1:p2');
+  // The follower runs, but herdr shows only pwsh: nothing is typed.
+  now += 60_000;
+  assert.equal(await open(), 'w1:p2');
+  // The follower ended: still nothing is typed, since herdr's answer looks the same.
+  herdr.running.delete('w1:p2'); now += 60_000;
+  assert.equal(await open(), 'w1:p2');
+  // Claude Code runs there now: herdr names it, and the pane is not handed out.
+  herdr.running.set('w1:p2', 'claude'); now += 60_000;
+  assert.equal(await open(), null);
+  assert.equal(herdr.of('pane', 'run').length, 1);
 });
 
 test('herdr panes: agents opened at the same time share one tab, and the list keeps them all', async () => {

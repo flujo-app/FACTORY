@@ -252,9 +252,10 @@ export class FactoryWorkflow {
       contributions:candidate.contributions??[],
       instructions: 'Inspect frozen bytes against the original requirements. Return findings; do not silently repair the candidate.' };
   }
-  nextActions(actor) {
+  /** `tasks`: the board's task list when the caller has just read it, so it is not read a second time. */
+  nextActions(actor, tasks = null) {
     this.actor(actor);
-    const tasks = this.listTasks();
+    tasks ??= this.listTasks();
     return tasks.flatMap(task => {
       if (task.paused || task.waitingFor.length) return [];
       if (task.assignee === actor && ['ready','running','revision_required'].includes(task.status)) {

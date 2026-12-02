@@ -32,7 +32,7 @@ function boardFor(database, agentId) {
     // A member of a lead's team stays while the lead's own work is open: the lead hands out its tasks, and any fixes, later.
     const lead = workflow.db.prepare('SELECT p.id, p.role FROM cells c JOIN cells p ON p.id = c.parent_id WHERE c.id = ?').get(agentId);
     const team = lead?.role === 'coordinator' && lead.id !== 'root' ? tasks.filter(task => task.assignee === lead.id && isOpen(task)) : [];
-    const actions = workflow.nextActions(agentId);
+    const actions = workflow.nextActions(agentId, tasks);
     return {
       open: mine.filter(isOpen).length + team.length,
       actions,

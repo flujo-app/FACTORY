@@ -33,7 +33,7 @@
 <p align="center">
   <img src="assets/herdr-team.webp" alt="herdr showing a FACTORY team of ten at work: the sidebar lists FACTORY · lead building book, eight builders building or handing in their chapters, and the reviewer reviewing chapter 1; each agent has its own pane with its live steps" width="100%">
   <br>
-  <sub><b>A real run, not a mock-up.</b> One sentence to Claude Code; it set up a lead, eight builders and a reviewer, and <a href="https://herdr.dev">herdr</a> shows every one of them at work. <a href="evidence/local-team-1plus9-20261202.json">The run's record.</a></sub>
+  <sub><b>A real run, not a mock-up.</b> One plain request to Claude Code; it set up a lead, eight builders and a reviewer, and <a href="https://herdr.dev">herdr</a> shows every one of them at work. <a href="evidence/local-team-1plus9-20261202.json">The run's record.</a></sub>
 </p>
 
 <br>
@@ -92,7 +92,7 @@ In the sidebar each agent reads **FACTORY · builder-3** instead of plain "Claud
 rows = [["state_icon", "agent"], ["state_text"]]
 ```
 
-Nothing else to set up, and no change to herdr; outside herdr nothing changes. With Codex as your agent, run `factory-herdr team team.sqlite` in a herdr pane to open the panes: Codex passes its tools only a few settings. A fleet shows what its watcher (`fleet.supervise()`) records; with none, add `--observe docker`. Needs FACTORY 0.16 or later. [More in the guide.](PUBLIC_SDK.md#seeing-your-workers-in-herdr)
+That line is optional. Nothing else to set up, and no change to herdr; outside herdr nothing changes. With Codex as your agent, run `factory-herdr team team.sqlite` in a herdr pane once Codex has started the workers (and again after it starts more): Codex passes its tools only a few settings, so the workers cannot open their panes by themselves. A fleet shows what its watcher (`fleet.supervise()`) records; with none, add `--observe docker`. Needs FACTORY 0.16 or later. [More in the guide.](PUBLIC_SDK.md#seeing-your-workers-in-herdr)
 
 <br>
 
@@ -105,7 +105,7 @@ Nothing else to set up, and no change to herdr; outside herdr nothing changes. W
   </tr>
   <tr>
     <td valign="top"><b>🧭 Leads split big jobs</b><br>A lead hands each builder a piece and waits. Once every piece is accepted, it puts them together and hands in the whole, which is checked again. Builders and the reviewer stay on call until the lead's job is done.</td>
-    <td valign="top"><b>✅ Work counts after review</b><br>A task is done only when its reviewer accepts it, and any checks you asked for (commands that must pass, which your agent runs) have passed. <a href="WORKFLOWS.md">How review works.</a></td>
+    <td valign="top"><b>✅ Work counts after review</b><br>A task is done only when its reviewer accepts it, and any checks you asked for (commands that must pass, which your agent runs on exactly the files that were handed in) have passed. <a href="WORKFLOWS.md">How review works.</a></td>
   </tr>
   <tr>
     <td valign="top"><b>😴 Waiting is free</b><br>A worker with nothing to do waits without using your AI plan, wakes up when there is new work for it, and stops by itself when its team is done.</td>
@@ -115,7 +115,7 @@ Nothing else to set up, and no change to herdr; outside herdr nothing changes. W
 
 <table>
   <tr>
-    <td align="center" width="50%"><h1>1 sentence</h1>was enough for Claude Code to set up a team of ten (a lead, eight builders and a reviewer) and get a small book written, every chapter reviewed and the whole put together<br><sub><a href="evidence/local-team-1plus9-20261202.json">in a real run</a>, about two minutes from start to finish</sub></td>
+    <td align="center" width="50%"><h1>1 request</h1>was enough for Claude Code to set up a team of ten (a lead, eight builders and a reviewer) and get a small book written, every chapter reviewed and the whole put together<br><sub><a href="evidence/local-team-1plus9-20261202.json">in a real run</a>, about two minutes from start to finish</sub></td>
     <td align="center" width="50%"><h1>100</h1>agent sessions on 10 cloud machines<br><sub><a href="evidence/cloud-lite-run-20261014.json">in one real run</a>; it was a scale test, and no finished change is credited to the team</sub></td>
   </tr>
 </table>
