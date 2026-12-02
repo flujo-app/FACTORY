@@ -145,7 +145,9 @@ try {
   if (team === '1+9') {
     const root = record.tasks.find(task => !task.parentTask && task.assignee === 'lead');
     const chapters = record.tasks.filter(task => task.parentTask === root?.taskId);
-    record.team = { lead: 'lead', builders, reviewer: 'reviewer', chapters: chapters.length, buildersWhoHandedIn: [...new Set(chapters.filter(reviewed).map(task => task.assignee))].sort() };
+    // The names are the supervisor's own choice when Claude Code leads: read them from the board.
+    record.team = { lead: root?.assignee ?? null, reviewer: root?.reviewerId ?? null, chapters: chapters.length,
+      buildersWhoHandedIn: [...new Set(chapters.filter(reviewed).map(task => task.assignee))].sort() };
     record.accepted = Boolean(root) && reviewed(root) && chapters.length >= 8 && chapters.every(reviewed) && record.team.buildersWhoHandedIn.length === 8
       && Object.keys(root.texts ?? {}).some(path => /index\.md$/.test(path));
   } else record.accepted = record.tasks.length > 0 && record.tasks.every(reviewed) && record.tasks.some(task => task.texts?.['note.md']);
