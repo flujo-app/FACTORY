@@ -12,6 +12,8 @@ const text = value => String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f]+
 const clip = (value, size = 80) => { const flat = text(value); return flat.length > size ? flat.slice(0, size - 1) + '…' : flat; };
 const time = at => new Date(at ?? Date.now()).toTimeString().slice(0, 8);
 const sleep = (ms, signal) => new Promise(done => { const timer = setTimeout(done, ms); signal?.addEventListener('abort', () => { clearTimeout(timer); done(); }, { once: true }); });
+/** A pane starts clean: the command typed to start the follower would otherwise stay at its top. */
+const clearScreen = out => { if (out?.isTTY) out.write('\x1b[2J\x1b[3J\x1b[H'); };
 
 /** How much of a growing file is read at once: a trace record is at most about 2 MB, a fleet's traces can pass any size. */
 const CHUNK_BYTES = 8 * 1024 * 1024;
@@ -103,6 +105,7 @@ export async function followWorker({ database, agentId, env = process.env, out =
   const workers = new LocalWorkers(database);
   const pane = herdrPane(env);
   const reporter = pane ? paneReporter({ env, paneId: pane.paneId, clock, ...options }) : null;
+  clearScreen(out);
   out.write(`FACTORY · ${agentId}: following this worker of ${database}\n`);
   let cursor = { offset: 0 }, said, run = null, tasks = [], tasksAt = -Infinity;
   for (;;) {
@@ -304,6 +307,7 @@ export async function followFleet({ directory, env = process.env, out = process.
 
 /** Runs in a fleet agent's pane: prints the agent's activity file as it grows. */
 export async function tailFile({ file, out = process.stdout, intervalMs = 500, chunkBytes, signal, once = false } = {}) {
+  clearScreen(out);
   let cursor = { offset: 0 };
   for (;;) {
     for (let more = true; more;) {
