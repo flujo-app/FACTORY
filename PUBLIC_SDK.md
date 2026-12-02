@@ -123,19 +123,27 @@ cannot start the server, put `cmd /c` in front of `factory-mcp`. A relative boar
 from the folder the agent runs in.
 
 The server tells the agent how to run a team (the MCP `instructions` field), so a plain
-request is enough: "Use FACTORY: a builder writes the landing page, a reviewer checks it."
-The agent then calls:
+request is enough: "Use FACTORY with a team of ten: a lead who splits the work and puts it
+together, eight builders, and a reviewer who checks every piece and the whole." (Or, for a small
+job: "a builder writes the landing page, a reviewer checks it.") The agent then calls:
 
 1. `factory_create`: the mission and the agents, each with a role. `developer` builds,
-   `verifier` reviews; a team has exactly one verifier.
-2. `factory_assign`: a task for one builder, with the problem, what counts as done and a
-   verification policy (`review-only` with a reason, or `objective` with gates, commands that
-   must pass). The team's verifier becomes its reviewer.
-3. `factory_start_worker` for each agent: `agentId`, `provider` (`claude` by default, or
-   `codex`), optional `instructions`, `cwd`, `model` and `endpointFile`.
-4. `factory_workers`, `factory_workflow {action:'list'}` and `factory_candidate_files` to
-   watch the work. A task is done when its status is `accepted`: the reviewer accepted it, and
-   every gate passed.
+   `verifier` reviews, `coordinator` leads a team of its own; every team has exactly one
+   verifier. For a team with a lead, list the lead (role `coordinator`) and give its builders
+   and its verifier `parentId` set to the lead, all in the same call.
+2. `factory_assign`: a task, with the problem, what counts as done and a verification policy
+   (`review-only` with a reason, or `objective` with gates, commands that must pass). The team's
+   verifier becomes its reviewer. With a lead, the whole job goes to the lead: it splits it into
+   child tasks for its builders (`parentTask` set to its own task), waits until every child is
+   accepted, then puts them together and hands in the whole, which its reviewer checks again.
+3. `factory_start_worker` for each agent, all at once: `agentId`, `provider` (`claude` by
+   default, or `codex`), optional `instructions`, `cwd`, `model` and `endpointFile`.
+4. `factory_wait` (it returns when something changes), `factory_workers`,
+   `factory_workflow {action:'list'}` and `factory_candidate_files` to watch the work. A task is
+   done when its status is `accepted`: the reviewer accepted it, and every gate passed. For an
+   objective task the supervisor runs each gate once the work is handed in:
+   `factory_verification {action:'run', candidateId, gateId}`. It runs on a clean copy of the
+   handed-in files; a failing gate sends the work back to its builder.
 5. `factory_stop_worker` to stop a worker early.
 
 Each worker is one agent of the team, started in the background as `claude -p` or
@@ -144,10 +152,13 @@ Each worker is one agent of the team, started in the background as `claude -p` o
 name. Its built-in instructions teach the board for its role; the supervisor's
 `instructions` follow them. One program run is one turn. Between turns the worker waits for
 the board, which costs no model turns, and wakes when it has something new to do: work to
-review, findings to fix. It ends when nothing assigned to it is left open, after 30 turns, or
-when its program ends with an error, and keeps running if the supervisor's own session ends.
-So start a team only after its tasks are assigned. Its record and output are kept beside the board,
-in `team.sqlite.workers/`; `factory_workers` shows the last steps of each.
+review, findings to fix, child work to put together. A lead's builders and reviewer stay on call
+until the lead's own job is accepted. A turn that ends with an error is tried again after a pause
+(three in a row end the worker), work left waiting by a turn that did nothing is offered again
+after a while, and only turns that changed nothing count against the limit of 30. A worker ends
+when nothing assigned to it, or to its lead, is left open, and keeps running if the supervisor's
+own session ends. Its record and output are kept beside the board, in `team.sqlite.workers/`;
+`factory_workers` shows the last steps of each.
 
 Workers have full access to this computer and no permission prompts, like lite workers.
 
@@ -264,18 +275,32 @@ this avoids `cmd.exe` quote conversion. Use `-` to read JSON from stdin.
 [herdr](https://herdr.dev) is a terminal app that shows many coding agents side by side, with a
 sidebar that says which one is working, waiting or needs you. Every FACTORY agent can show up there
 as `FACTORY · builder` instead of plain "Claude" or "Codex", with its job next to it, for example
-`building login-page`, `fixing login-page`, `reviewing menu` or `next: footer`. You need nothing
-extra: no setting, and no change to herdr. There are three ways in.
+`building login-page`, `handed in login-page`, `fixing login-page`, `reviewing menu` or `next: footer`.
+You need nothing extra: no setting, and no change to herdr. There are three ways in.
+
+herdr's sidebar shows the agent's name by default. To see its job under the name, as in the README's
+pictures, add this to herdr's `config.toml` (`~/.config/herdr/config.toml`, or `%APPDATA%\herdr\config.toml`
+on Windows):
+
+```toml
+[ui.sidebar.agents]
+rows = [["state_icon", "agent"], ["state_text"]]
+```
 
 **Workers your agent starts.** When the process that starts a worker (`factory_start_worker`, or
 `factory.workers.start` in code) runs inside a herdr pane, the worker gets a pane of its own in a
-`FACTORY team` tab of the same herdr workspace: the first worker the tab's first pane, later ones split
-next to it. The pane runs `factory-herdr worker <board> <agent>`, which prints what the worker does, step
-by step, and tells herdr its state: a turn running is *working*, waiting for the board is *idle*, and a
-run that failed or vanished *needs you*, with the reason. It keeps following when the worker is started
-again. Claude Code hands herdr's settings on to FACTORY's MCP server. If your agent does not (Codex passes
-its MCP servers only a few settings), run `factory-herdr team team.sqlite` in a herdr pane: it opens the
-panes for every worker started from that board. Pass `herdr: false` to `workers.start` to skip the pane.
+`FACTORY team` tab of the same herdr workspace, named after the agent. The panes stay an even grid: each
+new one splits the largest pane of the tab along its longer side, so ten workers get ten readable panes.
+The pane runs `factory-herdr worker <board> <agent>`, which prints what the worker does, step by step,
+and tells herdr its state: a turn running is *working*, waiting for the board is *idle*, and a run that
+failed, vanished, ended with an error or used up its turns *needs you*, with the reason. It keeps
+following when the worker is started again, and if its follower ended (for example after a herdr
+restart), the next start runs it again in the same pane, but only while herdr still shows the pane
+under the agent's name. Workers started at the same moment share one tab. Claude Code hands herdr's
+settings on to FACTORY's MCP server. If your agent does not (Codex passes its MCP servers only a few
+settings), run `factory-herdr team team.sqlite` in a herdr pane: it opens the panes for every worker
+started from that board. Pass `herdr: false` to `workers.start` to skip the pane. The pane list is kept
+in `team.sqlite.workers/herdr/layout.json`.
 
 **Workers you start yourself.** Start each `factory-lite claude` or `factory-lite codex` worker in its own
 herdr pane. Here herdr sees Claude Code or Codex in the pane itself, so it keeps deciding their state;
@@ -301,15 +326,19 @@ factory-herdr fleet /private/fleet
 
 with the fleet's private folder (the `directory` of `FactoryDockerLiteFleet`, `FactoryCloudLiteFleet` or
 `FactorySpriteLiteFleet`). It opens one herdr tab per machine (`<app> · m0`, `<app> · m1`, …) with one pane
-per agent. Each pane shows what its agent does (joined the fleet, started a turn, finished it, its job), and
-herdr's sidebar shows each agent as working (a turn is running), idle, or needing you (its last turn failed),
-with its job from the fleet's job board or its claims. Stop it with Ctrl+C; the panes stay, and started again
-it reuses them.
+per agent. Each pane shows what its agent does (joined the fleet, started a turn, used a tool, said
+something, finished its turn, its job), and herdr's sidebar shows each agent as working (a turn is running),
+idle, or needing you (its last turn failed, or was cut off), with its job from the fleet's job board or its
+claims. A turn the operator stopped shows as *stopped*, not as a failure. When the fleet is stopped or
+retired, or its status report has not changed for a while, its agents show as idle with a note such as
+`fleet stopped` or `no news since 14:02`. Stop it with Ctrl+C or `q`; the panes stay, and started again it
+reuses them and writes nothing twice.
 
 It reads the fleet's folder, which `fleet.observe()` and `fleet.supervise()` keep up to date. When nothing
-else watches the fleet, add `--observe docker` (or `cloud`, or `sprites --sprites-token <file>`) and it asks
-the fleet itself every few seconds (`--every <seconds>`, default 5). Do not use `--observe` beside another
-watcher of the same fleet.
+else watches the fleet, add `--observe docker` (or `cloud --flujo-cloud <folder>`, or
+`sprites --sprites-token <file>`) and it asks the fleet itself every few seconds (`--every <seconds>`,
+default 5). Do not use `--observe` beside another watcher of the same fleet, and note that it cannot renew a
+subscription login on the fleet's behalf the way `fleet.supervise()` with `auth` does.
 
 Under the hood these are herdr's own ways for tools to show up in its sidebar. `factory-lite` passes herdr's
 `HERDR_*` settings to its board server, which runs
@@ -1440,7 +1469,7 @@ Configure a local stdio MCP server with command pointing to your project's
 `/absolute/path/my-factory.sqlite`. It exposes `factory_create`,
 `factory_add_agent`, `factory_add_task`, `factory_claim_task`, `factory_status`,
 `factory_pause`, `factory_resume`, the worker tools `factory_start_worker`,
-`factory_workers` and `factory_stop_worker` (see
+`factory_workers`, `factory_wait` and `factory_stop_worker` (see
 [Let your agent run the team](#let-your-agent-run-the-team)), plus the workflow tools (`factory_assign`,
 `factory_workflow`, `factory_submit_workspace`, `factory_review` and others; see
 [WORKFLOWS.md](WORKFLOWS.md)). Started this way it is the supervisor (`root`): the MCP
