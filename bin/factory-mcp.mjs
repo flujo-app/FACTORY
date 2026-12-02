@@ -135,6 +135,7 @@ const instructions = boundActor === 'root' ? [
   "2. factory_assign: one task per piece of work, with the problem, what counts as done (acceptance) and a verificationPolicy: {mode:'review-only', reason} when the reviewer's judgment is the check, or {mode:'objective'} with gates (commands that must pass). The team's verifier becomes the reviewer.",
   '3. factory_start_worker: start each agent, the reviewer too (it waits until something is handed in). Each runs as its own Claude Code or Codex on this computer, with full access and no permission prompts.',
   "4. Watch with factory_wait (it returns when something changes), factory_workers (what each worker did last) and factory_candidate_files (the handed-in files). A task is done when its status is accepted; a worker ends on its own when nothing assigned to it is left open.",
+  "For an objective task, once it is handed in, run factory_verification {action:'run', candidateId, gateId} for each of its gates: it is accepted only when the reviewer accepts and every gate passes, and a failing gate sends the work back to its builder.",
   '5. factory_stop_worker stops a worker.',
 ].join('\n') : `You are ${boundActor}, one agent of a FACTORY team. These tools are your job board and already know who you are: everything you claim, hand in or review goes under the name ${boundActor}. Start with factory_workflow {action:"next"}.`;
 const packageVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
