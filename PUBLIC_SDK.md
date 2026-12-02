@@ -1,17 +1,20 @@
 # Public local Factory SDK, CLI, and MCP
 
-FACTORY is on npm as `flujo-factory`. Version 0.15.0 is in
-[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.15.0) with checksums:
+FACTORY is on npm as `flujo-factory`. Version 0.16.0 is in
+[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.16.0) with checksums:
 
 ```sh
 npm install flujo-factory
-npm install https://github.com/flujo-app/FACTORY/releases/download/v0.15.0/flujo-factory-0.15.0.tgz
+npm install https://github.com/flujo-app/FACTORY/releases/download/v0.16.0/flujo-factory-0.16.0.tgz
 ```
 
-New in 0.15.0: the whole team shows up in [herdr](https://herdr.dev). Workers your agent starts get
-a herdr pane of their own, and `factory-herdr fleet` shows every agent of a Docker or cloud fleet, one
-pane each; see [Seeing your workers in herdr](#seeing-your-workers-in-herdr). Since 0.14.0 a
-`factory-lite` worker started in a herdr pane shows up under its team name, with the job it is on.
+New in 0.16.0: a team with a lead finishes on its own. One `factory_create` makes a lead with its
+builders and its reviewer, the lead splits the job and is woken to put it together once every piece is
+accepted, and its team stays on call until then; checks that must pass are run on a clean copy of the
+handed-in files. herdr panes stay an even grid for ten agents and more; see
+[Let your agent run the team](#let-your-agent-run-the-team) and
+[Seeing your workers in herdr](#seeing-your-workers-in-herdr). Since 0.15.0 the whole team shows up in
+[herdr](https://herdr.dev), and since 0.14.0 a `factory-lite` worker started in a herdr pane does too.
 
 Since 0.13.0 the agent you already use can run the team through the MCP server, starting,
 watching and stopping each worker on this computer; see
