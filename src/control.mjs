@@ -207,7 +207,9 @@ export class FactoryControl {
     if (!isAbsolute(path)) fail('INVALID', 'Database path must be absolute.');
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.clock = clock;
-    this.db = new DatabaseSync(path);
+    // Wait for a lock from the very first statement: many workers open and close the same board at once,
+    // and a read that meets another opener's brief lock must wait for it, not fail with "database is locked".
+    this.db = new DatabaseSync(path, { timeout: 10000 });
     const version = this.db.prepare('PRAGMA user_version').get().user_version;
     try {
       if (![0,1,2,MODEL_STEP_DATABASE_VERSION,MODEL_PARENT_START_DATABASE_VERSION].includes(version)) fail('SCHEMA', 'Unsupported factory schema.');
