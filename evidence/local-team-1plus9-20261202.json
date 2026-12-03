@@ -1,21 +1,21 @@
 {
   "schemaVersion": 1,
   "kind": "local-team-run",
-  "startedAt": "2026-12-02T22:47:09.170Z",
+  "startedAt": "2026-12-02T23:53:39.283Z",
   "platform": "linux-x64",
   "node": "v24.22.1",
-  "factory": "0.15.0",
+  "factory": "0.16.0",
   "supervisor": "claude (2.1.289 (Claude Code))",
   "workerProgram": "claude (2.1.289 (Claude Code))",
   "model": "sonnet",
   "timeline": [
     {
-      "at": "2026-12-02T22:47:09.202Z",
+      "at": "2026-12-02T23:53:39.452Z",
       "event": "lead_started",
       "request": "Use FACTORY to get this done: a small book about working as a team, in a folder named book: eight chapter files, book/chapter-1.md to book/chapter-8.md, each holding one poem of three lines, and book/index.md listing the eight chapters in order. Run it as a team of ten: one lead who splits the work and puts the book together, eight builders who each write one chapter, and one reviewer who checks every chapter and the finished book. Wait until the reviewer has accepted the finished book, then show me book/index.md."
     },
     {
-      "at": "2026-12-02T22:49:10.274Z",
+      "at": "2026-12-02T23:56:22.616Z",
       "event": "lead_ended",
       "exitCode": 0
     }
@@ -39,27 +39,32 @@
       "used mcp__factory__factory_start_worker",
       "used mcp__factory__factory_wait",
       "used mcp__factory__factory_wait",
-      "said: Still running: the builders have finished their chapters and the lead is assembling the book. Next I'm waiting on the reviewer's acceptance.",
+      "said: Team is running: lead has created chapter tasks, builders are picking them up. Still waiting for the chapters and review.",
       "used mcp__factory__factory_wait",
       "used mcp__factory__factory_wait",
       "used mcp__factory__factory_wait",
       "used mcp__factory__factory_wait",
       "used mcp__factory__factory_wait",
       "used mcp__factory__factory_wait",
-      "said: Six of the eight chapters are in review, and the last two are still being written. I'm still waiting on the reviewer.",
+      "said: Six chapters are handed in and with the reviewer. Chapters 7 and 8 are still being written. I'm still waiting.",
       "used mcp__factory__factory_wait",
       "used mcp__factory__factory_wait",
       "used mcp__factory__factory_wait",
       "used mcp__factory__factory_wait",
-      "said: All eight chapters are accepted. Next the lead assembles the book and the reviewer checks it.",
+      "said: Reviewer is accepting chapters one by one (1 of 8 done).",
       "used mcp__factory__factory_wait",
       "used mcp__factory__factory_wait",
       "used mcp__factory__factory_wait",
       "used mcp__factory__factory_wait",
-      "said: The reviewer accepted the finished book. Now I'll read the index.",
-      "used Bash: cd /home/node/run/team/book && ls && cat index.md",
-      "said: The reviewer accepted the finished book, so I read `book/index.md` once that was done. The book has eight chapter files, each with one three-line poem, plus the index. I didn't open the chapter files myself, so I'm relying on the reviewer for their content. It accepted every chapter and the finishe…",
-      "finished: The reviewer accepted the finished book, so I read `book/index.md` once that was done. The book has eight chapter files, each with one three-line poem, plus the index. I didn't open the chapter files myself, so I'm relying on the reviewer for their content. It accepted every chapter and the finishe…"
+      "said: All eight chapters are accepted. Next the lead builds the index, then the reviewer checks the whole book.",
+      "used mcp__factory__factory_wait",
+      "used mcp__factory__factory_wait",
+      "used mcp__factory__factory_wait",
+      "used mcp__factory__factory_wait",
+      "said: The reviewer has accepted the finished book. Now I'll read the index.",
+      "used Bash: cd /home/node/run/team/book && ls && cat index.md && wc -l chapter-*.md",
+      "said: The book is finished and the reviewer accepted it. All eight chapters were accepted first, then the finished book. Here is `book/index.md`: ```markdown # Working as a Team 1. [Trust](chapter-1.md) 2. [Sharing the Load](chapter-2.md) 3. [Listening](chapter-3.md) 4. [Handing Off Work](chapter-4.md) 5…",
+      "finished: The book is finished and the reviewer accepted it. All eight chapters were accepted first, then the finished book. Here is `book/index.md`: ```markdown # Working as a Team 1. [Trust](chapter-1.md) 2. [Sharing the Load](chapter-2.md) 3. [Listening](chapter-3.md) 4. [Handing Off Work](chapter-4.md) 5…"
     ],
     "toolsUsed": [
       "ToolSearch",
@@ -69,7 +74,7 @@
       "mcp__factory__factory_wait",
       "Bash:"
     ],
-    "answer": "The reviewer accepted the finished book, so I read `book/index.md` once that was done. The book has eight chapter files, each with one three-line poem, plus the index. I didn't open the chapter files myself, so I'm relying on the reviewer for their content. It accepted every chapter and the finished book with no findings.\n\n```\n# Working as a Team\n\n1. [Coming Together](chapter-1.md)\n2. [A Shared Goal](chapter-2.md)\n3. [Roles and Strengths](chapter-3.md)\n4. [Listening and Speaking](chapter-4.md)\n5. [Trust](chapter-5.md)\n6. [Working Through Disagreement](chapter-6.md)\n7. [Lifting Each Other Up](chapter-7.md)\n8. [Finishing Together](chapter-8.md)\n```\n\nThe folder is `/home/node/run/team/book`."
+    "answer": "The book is finished and the reviewer accepted it. All eight chapters were accepted first, then the finished book. Here is `book/index.md`:\n\n```markdown\n# Working as a Team\n\n1. [Trust](chapter-1.md)\n2. [Sharing the Load](chapter-2.md)\n3. [Listening](chapter-3.md)\n4. [Handing Off Work](chapter-4.md)\n5. [Different Skills](chapter-5.md)\n6. [Resolving Disagreement](chapter-6.md)\n7. [Celebrating Together](chapter-7.md)\n8. [A Shared Goal](chapter-8.md)\n```\n\nA line count confirms that each chapter file is exactly 3 lines.\n\nThe team had ten members. The lead split the work into one task per chapter and wrote the index. Eight builders each wrote one chapter, and the reviewer checked every chapter and then the whole book, with no findings."
   },
   "tasks": [
     {
@@ -78,299 +83,299 @@
       "status": "accepted",
       "assignee": "lead",
       "reviewerId": "reviewer",
-      "problem": "Make a small book about working as a team in /home/node/run/team/book/. Split it: create one child task per builder b1..b8 (parentTask = this task), where bN writes book/chapter-N.md containing one poem of exactly three lines about a different facet of teamwork (give each a distinct theme, ordered sensibly from forming a team to finishing together). Then, after all chapters are accepted, write book/index.md listing the eight chapters in order as links (chapter-1.md ... chapter-8.md, with titles), and hand in the finished book for review.",
-      "acceptance": "Folder book/ has chapter-1.md..chapter-8.md, each exactly three lines of poem (a title heading may be added only if the reviewer accepts it as not counting; prefer no heading), and index.md listing all eight chapters in order. Reviewer has checked every chapter and the finished book.",
+      "problem": "Make a small book about working as a team in folder book/ (relative to the working directory). Split the work: create one child task per chapter (parentTask=book) for builders b1..b8, where bN writes book/chapter-N.md containing exactly one poem of exactly three lines on a theme about teamwork (distinct theme per chapter, with a title line allowed only if the poem stays three lines — prefer no title). Then, once all chapters are accepted, you write book/index.md listing the eight chapters in order (links to chapter-1.md .. chapter-8.md with a short title each) and hand in the whole book (all 9 files) for review.",
+      "acceptance": "book/chapter-1.md..chapter-8.md exist, each a three-line poem about teamwork; book/index.md lists all eight chapters in order with working links; reviewer has checked every chapter and the finished book.",
       "candidate": {
         "id": "book-s1",
         "round": 1,
-        "summary": "Finished book: eight accepted three-line chapters (no headings) ordered from forming a team to finishing together, plus index.md linking all eight in order with titles."
+        "summary": "Full book: eight accepted three-line teamwork poems (chapter-1..8.md) plus index.md linking all chapters in order."
       },
       "review": {
         "reviewerId": "reviewer",
         "accepted": true,
-        "rationale": "Checked all files in the frozen snapshot. chapter-1..8.md each have exactly three poem lines and no heading. Themes are distinct and run in a sensible order: coming together, shared goal, roles, listening, trust, disagreement, support, finishing. index.md links chapter-1.md to chapter-8.md in order, each with a title. The heading \"# Working as a Team\" on the index is fine. All acceptance criteria are met.",
+        "rationale": "All 9 files are present. Each of chapter-1..8.md has exactly three lines, no title, and is about teamwork. The themes are distinct: trust, sharing load, listening, handoff, different skills, resolving disagreement, celebration, shared goal. index.md lists chapters 1-8 in order with short titles and correct relative links to chapter-N.md. Minor note, not blocking: chapters 2 and 8 both open with \"Many hands lift\".",
         "findings": []
       },
       "handedIn": [
         {
           "path": "book/chapter-1.md",
-          "size": 113
+          "size": 199
         },
         {
           "path": "book/chapter-2.md",
-          "size": 138
+          "size": 151
         },
         {
           "path": "book/chapter-3.md",
-          "size": 184
+          "size": 186
         },
         {
           "path": "book/chapter-4.md",
-          "size": 131
+          "size": 141
         },
         {
           "path": "book/chapter-5.md",
-          "size": 152
+          "size": 173
         },
         {
           "path": "book/chapter-6.md",
-          "size": 211
+          "size": 203
         },
         {
           "path": "book/chapter-7.md",
-          "size": 177
+          "size": 179
         },
         {
           "path": "book/chapter-8.md",
-          "size": 129
+          "size": 120
         },
         {
           "path": "book/index.md",
-          "size": 322
+          "size": 298
         }
       ],
       "texts": {
-        "book/chapter-1.md": "Scattered hands drift in from every side,\nEach one carrying a single spark;\nJoined at last, they light the dark.\n",
-        "book/chapter-2.md": "We lift our eyes to the same far shore,\nEach oar a different hand, one distant light,\nAnd pull as one toward what we're all steering for.\n",
-        "book/chapter-3.md": "The planner sketches the map while the builder lays the stone,\nThe tester finds the hairline crack the rest had never known,\nEach hand a different instrument, together one clear tone.\n",
-        "book/chapter-4.md": "We lean in close and let the other voice land,\nEach question held until the answer's done,\nFor hearing first is how we understand.\n",
-        "book/chapter-5.md": "I let go of the rope, and your hands were there.\nUnspoken, steady, we lean on what we cannot see.\nTrust is the bridge we build by crossing it together.\n",
-        "book/chapter-6.md": "We argue like rivers cutting stone, each bend a new idea to hear;\nwe trade the sharpened edge of \"I am right\" for \"tell me what you see.\"\nThe knot between us loosens once we pull the thread together, not apart.\n",
-        "book/chapter-7.md": "When one of us stumbles, three hands reach down to lift;\nwe share the weight of every fall until the sting is gone,\nand setbacks turn to stepping stones because we walk as one.\n",
-        "book/chapter-8.md": "The last stone is set by many hands as one,\nAnd tired voices rise in a single cheer;\nWe share the glow of all that we have done.\n",
-        "book/index.md": "# Working as a Team\n\n1. [Coming Together](chapter-1.md)\n2. [A Shared Goal](chapter-2.md)\n3. [Roles and Strengths](chapter-3.md)\n4. [Listening and Speaking](chapter-4.md)\n5. [Trust](chapter-5.md)\n6. [Working Through Disagreement](chapter-6.md)\n7. [Lifting Each Other Up](chapter-7.md)\n8. [Finishing Together](chapter-8.md)\n"
+        "book/chapter-1.md": "We lean on one another's steady hands, and none of us will fall.\nEach promise kept becomes a beam that holds the roof up for us all.\nTogether we build the bridge of trust, and cross it, one and all.\n",
+        "book/chapter-2.md": "Many hands lift what one pair could never raise,\nEach step divided makes the heavy road grow light,\nAnd side by side we carry on through all our days.\n",
+        "book/chapter-3.md": "We hush our own loud plans to hear the quiet voice beside us,\nand in that pause the scattered threads of many minds grow one.\nA team is built less by what we say than by what we let in.\n",
+        "book/chapter-4.md": "I pass the baton before my strength is gone,\nand your open hands close warm around my work;\nno thread is dropped, so the whole team runs on.\n",
+        "book/chapter-5.md": "One hand draws the map while another lays the stone,\nThe climber finds the path the dreamer's eyes had shown;\nNo single gift builds bridges, but together, none stand alone.\n",
+        "book/chapter-6.md": "We argued till our separate maps lay side by side on the floor,\nthen listened until each saw the road the other's eyes had found;\nthe path we chose was neither yours nor mine, and we walked it together.\n",
+        "book/chapter-7.md": "Side by side we raise our cups as the last task is done,\nEvery hand that carried the load now lifted toward the sun,\nLaughing together, we know the victory was won by all as one.\n",
+        "book/chapter-8.md": "Many hands lift the same far star,\neach step a thread in one shared map,\nand we arrive as one, not as the parts we are.\n",
+        "book/index.md": "# Working as a Team\n\n1. [Trust](chapter-1.md)\n2. [Sharing the Load](chapter-2.md)\n3. [Listening](chapter-3.md)\n4. [Handing Off Work](chapter-4.md)\n5. [Different Skills](chapter-5.md)\n6. [Resolving Disagreement](chapter-6.md)\n7. [Celebrating Together](chapter-7.md)\n8. [A Shared Goal](chapter-8.md)\n"
       }
     },
     {
-      "taskId": "book-c1",
+      "taskId": "book-ch1",
       "parentTask": "book",
       "status": "accepted",
       "assignee": "b1",
       "reviewerId": "reviewer",
-      "problem": "Write book/chapter-1.md: one poem of exactly three lines (no heading, no extra text) on teamwork facet: forming a team / coming together.",
-      "acceptance": "book/chapter-1.md has exactly three poem lines, no heading, on the theme.",
+      "problem": "Write book/chapter-1.md: exactly one poem of exactly three lines (no title) about teamwork, theme: trust. File must contain only those three lines.",
+      "acceptance": "book/chapter-1.md has exactly three non-empty lines forming a poem about trust in a team.",
       "candidate": {
-        "id": "book-c1-s1",
+        "id": "book-ch1-s1",
         "round": 1,
-        "summary": "Three-line poem on forming a team / coming together."
+        "summary": "Three-line untitled poem about trust in a team."
       },
       "review": {
         "reviewerId": "reviewer",
         "accepted": true,
-        "rationale": "book/chapter-1.md contains exactly three poem lines, no heading or extra text, and the poem is about people coming together to form a team.",
+        "rationale": "book/chapter-1.md contains exactly three non-empty lines, no title, and nothing else. The poem is about trust in a team (leaning on one another, promises kept, a bridge of trust). It meets the acceptance text.",
         "findings": []
       },
       "handedIn": [
         {
           "path": "book/chapter-1.md",
-          "size": 113
+          "size": 199
         }
       ],
       "texts": {
-        "book/chapter-1.md": "Scattered hands drift in from every side,\nEach one carrying a single spark;\nJoined at last, they light the dark.\n"
+        "book/chapter-1.md": "We lean on one another's steady hands, and none of us will fall.\nEach promise kept becomes a beam that holds the roof up for us all.\nTogether we build the bridge of trust, and cross it, one and all.\n"
       }
     },
     {
-      "taskId": "book-c2",
+      "taskId": "book-ch2",
       "parentTask": "book",
       "status": "accepted",
       "assignee": "b2",
       "reviewerId": "reviewer",
-      "problem": "Write book/chapter-2.md: one poem of exactly three lines (no heading, no extra text) on teamwork facet: a shared goal / common vision.",
-      "acceptance": "book/chapter-2.md has exactly three poem lines, no heading, on the theme.",
+      "problem": "Write book/chapter-2.md: exactly one poem of exactly three lines (no title) about teamwork, theme: sharing the load. File must contain only those three lines.",
+      "acceptance": "book/chapter-2.md has exactly three non-empty lines forming a poem about sharing the load.",
       "candidate": {
-        "id": "book-c2-s1",
+        "id": "book-ch2-s1",
         "round": 1,
-        "summary": "Three-line poem on shared goal/common vision, no heading."
+        "summary": "Three-line untitled poem about teamwork and sharing the load."
       },
       "review": {
         "reviewerId": "reviewer",
         "accepted": true,
-        "rationale": "Three lines, no heading, on shared goal/common vision.",
+        "rationale": "Exactly three non-empty lines, no title, and the poem is about sharing the load.",
         "findings": []
       },
       "handedIn": [
         {
           "path": "book/chapter-2.md",
-          "size": 138
+          "size": 151
         }
       ],
       "texts": {
-        "book/chapter-2.md": "We lift our eyes to the same far shore,\nEach oar a different hand, one distant light,\nAnd pull as one toward what we're all steering for.\n"
+        "book/chapter-2.md": "Many hands lift what one pair could never raise,\nEach step divided makes the heavy road grow light,\nAnd side by side we carry on through all our days.\n"
       }
     },
     {
-      "taskId": "book-c3",
+      "taskId": "book-ch3",
       "parentTask": "book",
       "status": "accepted",
       "assignee": "b3",
       "reviewerId": "reviewer",
-      "problem": "Write book/chapter-3.md: one poem of exactly three lines (no heading, no extra text) on teamwork facet: roles and complementary strengths.",
-      "acceptance": "book/chapter-3.md has exactly three poem lines, no heading, on the theme.",
+      "problem": "Write book/chapter-3.md: exactly one poem of exactly three lines (no title) about teamwork, theme: listening. File must contain only those three lines.",
+      "acceptance": "book/chapter-3.md has exactly three non-empty lines forming a poem about listening in a team.",
       "candidate": {
-        "id": "book-c3-s1",
+        "id": "book-ch3-s1",
         "round": 1,
-        "summary": "Three-line poem on roles and complementary strengths; no heading."
+        "summary": "Three-line untitled poem about listening in a team."
       },
       "review": {
         "reviewerId": "reviewer",
         "accepted": true,
-        "rationale": "Three lines, no heading, on roles and complementary strengths.",
+        "rationale": "Exactly three non-empty lines, no title, and the poem is about listening in a team.",
         "findings": []
       },
       "handedIn": [
         {
           "path": "book/chapter-3.md",
-          "size": 184
+          "size": 186
         }
       ],
       "texts": {
-        "book/chapter-3.md": "The planner sketches the map while the builder lays the stone,\nThe tester finds the hairline crack the rest had never known,\nEach hand a different instrument, together one clear tone.\n"
+        "book/chapter-3.md": "We hush our own loud plans to hear the quiet voice beside us,\nand in that pause the scattered threads of many minds grow one.\nA team is built less by what we say than by what we let in.\n"
       }
     },
     {
-      "taskId": "book-c4",
+      "taskId": "book-ch4",
       "parentTask": "book",
       "status": "accepted",
       "assignee": "b4",
       "reviewerId": "reviewer",
-      "problem": "Write book/chapter-4.md: one poem of exactly three lines (no heading, no extra text) on teamwork facet: communication and listening.",
-      "acceptance": "book/chapter-4.md has exactly three poem lines, no heading, on the theme.",
+      "problem": "Write book/chapter-4.md: exactly one poem of exactly three lines (no title) about teamwork, theme: handing off work. File must contain only those three lines.",
+      "acceptance": "book/chapter-4.md has exactly three non-empty lines forming a poem about handoffs in a team.",
       "candidate": {
-        "id": "book-c4-s1",
+        "id": "book-ch4-s1",
         "round": 1,
-        "summary": "Three-line poem on communication and listening, no heading."
+        "summary": "Three-line untitled poem about handing off work in a team."
       },
       "review": {
         "reviewerId": "reviewer",
         "accepted": true,
-        "rationale": "Three lines, no heading, on communication and listening.",
+        "rationale": "Exactly three non-empty lines, no title, and the poem is about handing off work (the baton pass).",
         "findings": []
       },
       "handedIn": [
         {
           "path": "book/chapter-4.md",
-          "size": 131
+          "size": 141
         }
       ],
       "texts": {
-        "book/chapter-4.md": "We lean in close and let the other voice land,\nEach question held until the answer's done,\nFor hearing first is how we understand.\n"
+        "book/chapter-4.md": "I pass the baton before my strength is gone,\nand your open hands close warm around my work;\nno thread is dropped, so the whole team runs on.\n"
       }
     },
     {
-      "taskId": "book-c5",
+      "taskId": "book-ch5",
       "parentTask": "book",
       "status": "accepted",
       "assignee": "b5",
       "reviewerId": "reviewer",
-      "problem": "Write book/chapter-5.md: one poem of exactly three lines (no heading, no extra text) on teamwork facet: trust.",
-      "acceptance": "book/chapter-5.md has exactly three poem lines, no heading, on the theme.",
+      "problem": "Write book/chapter-5.md: exactly one poem of exactly three lines (no title) about teamwork, theme: different skills. File must contain only those three lines.",
+      "acceptance": "book/chapter-5.md has exactly three non-empty lines forming a poem about differing skills in a team.",
       "candidate": {
-        "id": "book-c5-s1",
+        "id": "book-ch5-s1",
         "round": 1,
-        "summary": "Three-line poem on teamwork facet: trust."
+        "summary": "Three-line poem about teamwork through differing skills, no title."
       },
       "review": {
         "reviewerId": "reviewer",
         "accepted": true,
-        "rationale": "Three lines, no heading, on trust.",
+        "rationale": "Exactly three non-empty lines, no title, and the poem is about differing skills in a team.",
         "findings": []
       },
       "handedIn": [
         {
           "path": "book/chapter-5.md",
-          "size": 152
+          "size": 173
         }
       ],
       "texts": {
-        "book/chapter-5.md": "I let go of the rope, and your hands were there.\nUnspoken, steady, we lean on what we cannot see.\nTrust is the bridge we build by crossing it together.\n"
+        "book/chapter-5.md": "One hand draws the map while another lays the stone,\nThe climber finds the path the dreamer's eyes had shown;\nNo single gift builds bridges, but together, none stand alone.\n"
       }
     },
     {
-      "taskId": "book-c6",
+      "taskId": "book-ch6",
       "parentTask": "book",
       "status": "accepted",
       "assignee": "b6",
       "reviewerId": "reviewer",
-      "problem": "Write book/chapter-6.md: one poem of exactly three lines (no heading, no extra text) on teamwork facet: handling disagreement and conflict.",
-      "acceptance": "book/chapter-6.md has exactly three poem lines, no heading, on the theme.",
+      "problem": "Write book/chapter-6.md: exactly one poem of exactly three lines (no title) about teamwork, theme: resolving disagreement. File must contain only those three lines.",
+      "acceptance": "book/chapter-6.md has exactly three non-empty lines forming a poem about resolving disagreement in a team.",
       "candidate": {
-        "id": "book-c6-s1",
+        "id": "book-ch6-s1",
         "round": 1,
-        "summary": "Three-line poem on handling disagreement and conflict, no heading."
+        "summary": "Three-line untitled poem about resolving disagreement in a team."
       },
       "review": {
         "reviewerId": "reviewer",
         "accepted": true,
-        "rationale": "Three lines, no heading, on handling disagreement.",
+        "rationale": "Exactly three non-empty lines, no title, and the poem is about resolving disagreement.",
         "findings": []
       },
       "handedIn": [
         {
           "path": "book/chapter-6.md",
-          "size": 211
+          "size": 203
         }
       ],
       "texts": {
-        "book/chapter-6.md": "We argue like rivers cutting stone, each bend a new idea to hear;\nwe trade the sharpened edge of \"I am right\" for \"tell me what you see.\"\nThe knot between us loosens once we pull the thread together, not apart.\n"
+        "book/chapter-6.md": "We argued till our separate maps lay side by side on the floor,\nthen listened until each saw the road the other's eyes had found;\nthe path we chose was neither yours nor mine, and we walked it together.\n"
       }
     },
     {
-      "taskId": "book-c7",
+      "taskId": "book-ch7",
       "parentTask": "book",
       "status": "accepted",
       "assignee": "b7",
       "reviewerId": "reviewer",
-      "problem": "Write book/chapter-7.md: one poem of exactly three lines (no heading, no extra text) on teamwork facet: supporting each other through setbacks.",
-      "acceptance": "book/chapter-7.md has exactly three poem lines, no heading, on the theme.",
+      "problem": "Write book/chapter-7.md: exactly one poem of exactly three lines (no title) about teamwork, theme: celebrating together. File must contain only those three lines.",
+      "acceptance": "book/chapter-7.md has exactly three non-empty lines forming a poem about celebrating as a team.",
       "candidate": {
-        "id": "book-c7-s1",
+        "id": "book-ch7-s1",
         "round": 1,
-        "summary": "Three-line poem on supporting each other through setbacks; no heading."
+        "summary": "Three-line untitled poem about celebrating together as a team."
       },
       "review": {
         "reviewerId": "reviewer",
         "accepted": true,
-        "rationale": "Three lines, no heading, on supporting each other through setbacks.",
+        "rationale": "Exactly three non-empty lines, no title, and the poem is about celebrating together as a team.",
         "findings": []
       },
       "handedIn": [
         {
           "path": "book/chapter-7.md",
-          "size": 177
+          "size": 179
         }
       ],
       "texts": {
-        "book/chapter-7.md": "When one of us stumbles, three hands reach down to lift;\nwe share the weight of every fall until the sting is gone,\nand setbacks turn to stepping stones because we walk as one.\n"
+        "book/chapter-7.md": "Side by side we raise our cups as the last task is done,\nEvery hand that carried the load now lifted toward the sun,\nLaughing together, we know the victory was won by all as one.\n"
       }
     },
     {
-      "taskId": "book-c8",
+      "taskId": "book-ch8",
       "parentTask": "book",
       "status": "accepted",
       "assignee": "b8",
       "reviewerId": "reviewer",
-      "problem": "Write book/chapter-8.md: one poem of exactly three lines (no heading, no extra text) on teamwork facet: finishing together and celebrating.",
-      "acceptance": "book/chapter-8.md has exactly three poem lines, no heading, on the theme.",
+      "problem": "Write book/chapter-8.md: exactly one poem of exactly three lines (no title) about teamwork, theme: a shared goal. File must contain only those three lines.",
+      "acceptance": "book/chapter-8.md has exactly three non-empty lines forming a poem about a shared goal.",
       "candidate": {
-        "id": "book-c8-s1",
+        "id": "book-ch8-s1",
         "round": 1,
-        "summary": "Three-line poem on finishing together and celebrating."
+        "summary": "Three-line untitled poem about teamwork and a shared goal."
       },
       "review": {
         "reviewerId": "reviewer",
         "accepted": true,
-        "rationale": "Three lines, no heading, on finishing together and celebrating.",
+        "rationale": "book/chapter-8.md has exactly three non-empty lines, no title, and nothing else. The poem is about teamwork toward a shared goal (a far star, one shared map, arriving as one).",
         "findings": []
       },
       "handedIn": [
         {
           "path": "book/chapter-8.md",
-          "size": 129
+          "size": 120
         }
       ],
       "texts": {
-        "book/chapter-8.md": "The last stone is set by many hands as one,\nAnd tired voices rise in a single cheer;\nWe share the glow of all that we have done.\n"
+        "book/chapter-8.md": "Many hands lift the same far star,\neach step a thread in one shared map,\nand we arrive as one, not as the parts we are.\n"
       }
     }
   ],
@@ -404,13 +409,13 @@
         "used mcp__factory__factory_workflow next",
         "said: Nothing on the board is assigned to me right now, so I'm ending my turn. I'll pick up work when the board wakes me.",
         "finished: Nothing on the board is assigned to me right now, so I'm ending my turn. I'll pick up work when the board wakes me.",
-        "woke up: claim book-c1",
+        "woke up: claim book-ch1",
         "used ToolSearch",
         "used mcp__factory__factory_workflow claim",
         "used Write",
         "used mcp__factory__factory_submit_workspace",
-        "said: I claimed book-c1, wrote `book/chapter-1.md`, and submitted it for review as submission `book-c1-s1`. The file is a three-line poem on forming a team, with no heading or extra text: > Scattered hands drift in from every side, > Each one carrying a single spark; > Joined at last, they light the dark…",
-        "finished: I claimed book-c1, wrote `book/chapter-1.md`, and submitted it for review as submission `book-c1-s1`. The file is a three-line poem on forming a team, with no heading or extra text: > Scattered hands drift in from every side, > Each one carrying a single spark; > Joined at last, they light the dark…"
+        "said: I claimed book-ch1, wrote `book/chapter-1.md`, and submitted it for review as `book-ch1-s1`. The reviewer hasn't responded yet. The file holds one untitled, three-line poem about trust in a team, and nothing else. I didn't check the line count after writing it.",
+        "finished: I claimed book-ch1, wrote `book/chapter-1.md`, and submitted it for review as `book-ch1-s1`. The reviewer hasn't responded yet. The file holds one untitled, three-line poem about trust in a team, and nothing else. I didn't check the line count after writing it."
       ]
     },
     {
@@ -426,14 +431,13 @@
         "used mcp__factory__factory_workflow next",
         "said: There's nothing assigned to me on the board right now, so I'm ending my turn. I'll pick up work when the board wakes me.",
         "finished: There's nothing assigned to me on the board right now, so I'm ending my turn. I'll pick up work when the board wakes me.",
-        "woke up: claim book-c2",
+        "woke up: claim book-ch2",
         "used ToolSearch",
         "used mcp__factory__factory_workflow claim",
-        "used mcp__factory__factory_workflow next",
         "used Write",
         "used mcp__factory__factory_submit_workspace",
-        "said: I claimed book-c2, wrote `book/chapter-2.md`, and submitted it for review as `book-c2-s1`. The review hasn't come back yet. The file has exactly three poem lines and no heading. The poem is about a shared goal and common vision, told as a boat crew rowing toward the same shore: > We lift our eyes t…",
-        "finished: I claimed book-c2, wrote `book/chapter-2.md`, and submitted it for review as `book-c2-s1`. The review hasn't come back yet. The file has exactly three poem lines and no heading. The poem is about a shared goal and common vision, told as a boat crew rowing toward the same shore: > We lift our eyes t…"
+        "said: I claimed book-ch2, wrote `book/chapter-2.md` and submitted it for review as `book-ch2-s1`. I haven't seen a review result yet. The file holds one untitled, three-line poem about sharing the load, and nothing else. I didn't run a line-count check on the file. The task has no automated gates, so the…",
+        "finished: I claimed book-ch2, wrote `book/chapter-2.md` and submitted it for review as `book-ch2-s1`. I haven't seen a review result yet. The file holds one untitled, three-line poem about sharing the load, and nothing else. I didn't run a line-count check on the file. The task has no automated gates, so the…"
       ]
     },
     {
@@ -447,16 +451,15 @@
       "lastSteps": [
         "used ToolSearch",
         "used mcp__factory__factory_workflow next",
-        "said: I have nothing to do right now. The board returned no actions for b3, so I haven't claimed or submitted anything.",
-        "finished: I have nothing to do right now. The board returned no actions for b3, so I haven't claimed or submitted anything.",
-        "woke up: claim book-c3",
+        "said: I have nothing to do right now. `factory_workflow {action:\"next\"}` returned no actions, so no task is assigned to me. I'm ending my turn and will pick up work when the board has something new.",
+        "finished: I have nothing to do right now. `factory_workflow {action:\"next\"}` returned no actions, so no task is assigned to me. I'm ending my turn and will pick up work when the board has something new.",
+        "woke up: claim book-ch3",
         "used ToolSearch",
         "used mcp__factory__factory_workflow claim",
-        "used mcp__factory__factory_workflow next",
         "used Write",
         "used mcp__factory__factory_submit_workspace",
-        "said: I claimed book-c3, wrote `book/chapter-3.md` and submitted it for review as `book-c3-s1`. I haven't seen a review result yet. The file is a three-line poem with no heading, about roles and complementary strengths: planner, builder and tester each contribute something different. There are no gates o…",
-        "finished: I claimed book-c3, wrote `book/chapter-3.md` and submitted it for review as `book-c3-s1`. I haven't seen a review result yet. The file is a three-line poem with no heading, about roles and complementary strengths: planner, builder and tester each contribute something different. There are no gates o…"
+        "said: I claimed `book-ch3`, wrote `book/chapter-3.md`, and submitted it for review as `book-ch3-s1`. The review hasn't come back yet. The file has one untitled poem of exactly three lines about listening in a team, and nothing else. I didn't run any checks on it. This task has no automated gates, only re…",
+        "finished: I claimed `book-ch3`, wrote `book/chapter-3.md`, and submitted it for review as `book-ch3-s1`. The review hasn't come back yet. The file has one untitled poem of exactly three lines about listening in a team, and nothing else. I didn't run any checks on it. This task has no automated gates, only re…"
       ]
     },
     {
@@ -470,16 +473,15 @@
       "lastSteps": [
         "used ToolSearch",
         "used mcp__factory__factory_workflow next",
-        "said: Nothing on the board is assigned to me right now, so I'm ending my turn. I'll pick up work when the board wakes me.",
-        "finished: Nothing on the board is assigned to me right now, so I'm ending my turn. I'll pick up work when the board wakes me.",
-        "woke up: claim book-c4",
+        "said: Nothing on the board is assigned to me right now, so I'm ending my turn. I'll pick up work when the board has something new for me.",
+        "finished: Nothing on the board is assigned to me right now, so I'm ending my turn. I'll pick up work when the board has something new for me.",
+        "woke up: claim book-ch4",
         "used ToolSearch",
         "used mcp__factory__factory_workflow claim",
-        "used mcp__factory__factory_workflow next",
         "used Write",
         "used mcp__factory__factory_submit_workspace",
-        "said: I claimed book-c4, wrote `book/chapter-4.md`, and submitted it for review as `book-c4-s1`. The review hasn't come back yet. The file is a three-line poem on communication and listening, with no heading and no other text. This task is review-only, so a reviewer will judge it and there are no automat…",
-        "finished: I claimed book-c4, wrote `book/chapter-4.md`, and submitted it for review as `book-c4-s1`. The review hasn't come back yet. The file is a three-line poem on communication and listening, with no heading and no other text. This task is review-only, so a reviewer will judge it and there are no automat…"
+        "said: I claimed book-ch4, wrote `book/chapter-4.md` and submitted it for review as `book-ch4-s1`. The review hasn't come back yet. The file has an untitled, three-line poem about handing off work in a team. I didn't run any checks. The task is review-only, so there are no gates.",
+        "finished: I claimed book-ch4, wrote `book/chapter-4.md` and submitted it for review as `book-ch4-s1`. The review hasn't come back yet. The file has an untitled, three-line poem about handing off work in a team. I didn't run any checks. The task is review-only, so there are no gates."
       ]
     },
     {
@@ -493,15 +495,15 @@
       "lastSteps": [
         "used ToolSearch",
         "used mcp__factory__factory_workflow next",
-        "said: I have nothing to do right now. `factory_workflow next` returned no actions, so no tasks are assigned to me. I'm ending my turn and will pick up work when the board has something new for me.",
-        "finished: I have nothing to do right now. `factory_workflow next` returned no actions, so no tasks are assigned to me. I'm ending my turn and will pick up work when the board has something new for me.",
-        "woke up: claim book-c5",
+        "said: You have nothing to do right now. The board returned no actions for b5, so I'm ending my turn until it has something new for me.",
+        "finished: You have nothing to do right now. The board returned no actions for b5, so I'm ending my turn until it has something new for me.",
+        "woke up: claim book-ch5",
         "used ToolSearch",
         "used mcp__factory__factory_workflow claim",
         "used Write",
         "used mcp__factory__factory_submit_workspace",
-        "said: I claimed book-c5, wrote `book/chapter-5.md`, and submitted it for review as `book-c5-s1`. I haven't seen a review result yet. The file is a three-line poem on trust, with no heading or extra text: > I let go of the rope, and your hands were there. > Unspoken, steady, we lean on what we cannot see.…",
-        "finished: I claimed book-c5, wrote `book/chapter-5.md`, and submitted it for review as `book-c5-s1`. I haven't seen a review result yet. The file is a three-line poem on trust, with no heading or extra text: > I let go of the rope, and your hands were there. > Unspoken, steady, we lean on what we cannot see.…"
+        "said: I claimed book-ch5, wrote `book/chapter-5.md` and submitted it for review as `book-ch5-s1`. The file holds one untitled three-line poem about a team whose members have different skills. The task is in review-only mode, so a reviewer judges the poem. There are no automated checks.",
+        "finished: I claimed book-ch5, wrote `book/chapter-5.md` and submitted it for review as `book-ch5-s1`. The file holds one untitled three-line poem about a team whose members have different skills. The task is in review-only mode, so a reviewer judges the poem. There are no automated checks."
       ]
     },
     {
@@ -515,15 +517,15 @@
       "lastSteps": [
         "used ToolSearch",
         "used mcp__factory__factory_workflow next",
-        "said: I have nothing to do right now. `factory_workflow` with `action:\"next\"` returned no actions, so no task is assigned to me. I'm ending my turn and will pick up work when the board has something new.",
-        "finished: I have nothing to do right now. `factory_workflow` with `action:\"next\"` returned no actions, so no task is assigned to me. I'm ending my turn and will pick up work when the board has something new.",
-        "woke up: claim book-c6",
+        "said: Nothing on the board is assigned to me right now, so I'm ending my turn. I'll pick up work when the board wakes me.",
+        "finished: Nothing on the board is assigned to me right now, so I'm ending my turn. I'll pick up work when the board wakes me.",
+        "woke up: claim book-ch6",
         "used ToolSearch",
         "used mcp__factory__factory_workflow claim",
         "used Write",
         "used mcp__factory__factory_submit_workspace",
-        "said: I claimed book-c6, wrote `book/chapter-6.md`, and submitted it for review as `book-c6-s1`. The review hasn't come back yet. The file is a three-line poem on handling disagreement and conflict, with no heading or extra text. I didn't run any checks, and the task's gate is reviewer judgment only.",
-        "finished: I claimed book-c6, wrote `book/chapter-6.md`, and submitted it for review as `book-c6-s1`. The review hasn't come back yet. The file is a three-line poem on handling disagreement and conflict, with no heading or extra text. I didn't run any checks, and the task's gate is reviewer judgment only."
+        "said: I claimed `book-ch6`, wrote `book/chapter-6.md` and submitted it for review as `book-ch6-s1`. The review hasn't come back yet. The file has three non-empty lines and no title. It's a poem about a team resolving a disagreement: two maps laid side by side, listening, then a path that is neither perso…",
+        "finished: I claimed `book-ch6`, wrote `book/chapter-6.md` and submitted it for review as `book-ch6-s1`. The review hasn't come back yet. The file has three non-empty lines and no title. It's a poem about a team resolving a disagreement: two maps laid side by side, listening, then a path that is neither perso…"
       ]
     },
     {
@@ -537,16 +539,15 @@
       "lastSteps": [
         "used ToolSearch",
         "used mcp__factory__factory_workflow next",
-        "said: Nothing on the board is assigned to me right now, so I'm ending my turn. I'll pick up work when the board wakes me.",
-        "finished: Nothing on the board is assigned to me right now, so I'm ending my turn. I'll pick up work when the board wakes me.",
-        "woke up: claim book-c7",
+        "said: I have nothing to do right now. `factory_workflow next` returned no actions, so no task is assigned to me. I'm ending my turn and will pick up work when the board has something new.",
+        "finished: I have nothing to do right now. `factory_workflow next` returned no actions, so no task is assigned to me. I'm ending my turn and will pick up work when the board has something new.",
+        "woke up: claim book-ch7",
         "used ToolSearch",
         "used mcp__factory__factory_workflow claim",
-        "used mcp__factory__factory_workflow next",
         "used Write",
         "used mcp__factory__factory_submit_workspace",
-        "said: I claimed book-c7, wrote `book/chapter-7.md`, and submitted it for review as `book-c7-s1`. I haven't seen a review result yet. The file is a three-line poem with no heading, on supporting each other through setbacks: > When one of us stumbles, three hands reach down to lift; > we share the weight o…",
-        "finished: I claimed book-c7, wrote `book/chapter-7.md`, and submitted it for review as `book-c7-s1`. I haven't seen a review result yet. The file is a three-line poem with no heading, on supporting each other through setbacks: > When one of us stumbles, three hands reach down to lift; > we share the weight o…"
+        "said: I claimed `book-ch7`, wrote `book/chapter-7.md`, and submitted it for review as `book-ch7-s1`. The review hasn't come back yet. The file holds one untitled, three-line poem about celebrating together as a team, and nothing else. The task is review-only, so there were no automated checks to run.",
+        "finished: I claimed `book-ch7`, wrote `book/chapter-7.md`, and submitted it for review as `book-ch7-s1`. The review hasn't come back yet. The file holds one untitled, three-line poem about celebrating together as a team, and nothing else. The task is review-only, so there were no automated checks to run."
       ]
     },
     {
@@ -560,15 +561,15 @@
       "lastSteps": [
         "used ToolSearch",
         "used mcp__factory__factory_workflow next",
-        "said: Nothing is assigned to me on the board right now, so I'm ending my turn. I'll pick up work when I'm woken.",
-        "finished: Nothing is assigned to me on the board right now, so I'm ending my turn. I'll pick up work when I'm woken.",
-        "woke up: claim book-c8",
+        "said: I checked the job board with `factory_workflow {action:\"next\"}`, and it returned no actions. I have nothing to claim or submit, so I'm ending my turn.",
+        "finished: I checked the job board with `factory_workflow {action:\"next\"}`, and it returned no actions. I have nothing to claim or submit, so I'm ending my turn.",
+        "woke up: claim book-ch8",
         "used ToolSearch",
         "used mcp__factory__factory_workflow claim",
         "used Write",
         "used mcp__factory__factory_submit_workspace",
-        "said: I claimed book-c8, wrote `book/chapter-8.md`, and submitted it for review as `book-c8-s1`. The review is pending. The file holds one three-line poem with no heading or extra text, on finishing together and celebrating. The task is review-only (reviewer judgment on creative text), so there were no a…",
-        "finished: I claimed book-c8, wrote `book/chapter-8.md`, and submitted it for review as `book-c8-s1`. The review is pending. The file holds one three-line poem with no heading or extra text, on finishing together and celebrating. The task is review-only (reviewer judgment on creative text), so there were no a…"
+        "said: I claimed book-ch8, wrote `book/chapter-8.md`, and submitted it for review as submission `book-ch8-s1`. It's a three-line untitled poem about teamwork and a shared goal. The file contains only those three lines. The task has no executable gates, so the reviewer's judgment decides acceptance, and I …",
+        "finished: I claimed book-ch8, wrote `book/chapter-8.md`, and submitted it for review as submission `book-ch8-s1`. It's a three-line untitled poem about teamwork and a shared goal. The file contains only those three lines. The task has no executable gates, so the reviewer's judgment decides acceptance, and I …"
       ]
     },
     {
@@ -583,23 +584,23 @@
         "used mcp__factory__factory_assign",
         "used mcp__factory__factory_assign",
         "used mcp__factory__factory_assign",
-        "said: I claimed the `book` task and assigned eight child tasks, `book-c1` to `book-c8`, to builders b1 to b8. Each builder writes one three-line poem as `book/chapter-N.md`, with no heading. The reviewer was picked automatically for each task. The themes run in this order: 1. Forming a team 2. A shared g…",
-        "finished: I claimed the `book` task and assigned eight child tasks, `book-c1` to `book-c8`, to builders b1 to b8. Each builder writes one three-line poem as `book/chapter-N.md`, with no heading. The reviewer was picked automatically for each task. The themes run in this order: 1. Forming a team 2. A shared g…",
+        "used mcp__factory__factory_assign",
+        "used mcp__factory__factory_assign",
+        "said: I've claimed `book` and assigned all eight chapters, one per builder (b1 to b8). Each child task has `parentTask` set to `book`. Nothing is left for me until they're accepted. Each chapter is a three-line poem with no title, and all are review-only: | Chapter | Builder | Theme | |---|---|---| | 1 |…",
+        "finished: I've claimed `book` and assigned all eight chapters, one per builder (b1 to b8). Each child task has `parentTask` set to `book`. Nothing is left for me until they're accepted. Each chapter is a three-line poem with no title, and all are review-only: | Chapter | Builder | Theme | |---|---|---| | 1 |…",
         "woke up: integrate book",
         "used ToolSearch",
         "used mcp__factory__factory_workflow next",
-        "said: I need the child candidates. Let me look at the task.",
         "used mcp__factory__factory_workflow get",
         "used mcp__factory__factory_candidate_files",
         "used mcp__factory__factory_workflow list",
-        "used Bash: ls -R /home/node/run/team/book 2>&1 | head",
-        "said: Chapters are already in the folder; verify they match the accepted ones.",
-        "used Bash: cd /home/node/run/team/book; for f in chapter-*.md; do echo \"== $f\"; cat -A $f; done",
-        "used mcp__factory__factory_candidate_files",
+        "used Bash: ls -R book 2>&1 | head -30",
+        "used Bash: cd book; for f in chapter-*.md; do echo \"== $f\"; cat $f; done",
+        "said: Integrating now: all eight chapters are accepted and on disk, so I'm writing the index and submitting.",
         "used Write",
         "used mcp__factory__factory_submit_workspace",
-        "said: I wrote `book/index.md` and handed in the book for review as `book-s1`. Nothing is left on my side until the reviewer responds. All eight chapters (`chapter-1.md` to `chapter-8.md`) were already in `book/`. I printed all eight: each is exactly three lines with no heading. I compared only chapter 1 …",
-        "finished: I wrote `book/index.md` and handed in the book for review as `book-s1`. Nothing is left on my side until the reviewer responds. All eight chapters (`chapter-1.md` to `chapter-8.md`) were already in `book/`. I printed all eight: each is exactly three lines with no heading. I compared only chapter 1 …"
+        "said: I wrote `book/index.md` and submitted all nine files for review as `book-s1`. The task is now waiting on the reviewer. The index links `chapter-1.md` through `chapter-8.md` in order, each with a short title (Trust, Sharing the Load, Listening, and so on). All eight chapters were already reviewed an…",
+        "finished: I wrote `book/index.md` and submitted all nine files for review as `book-s1`. The task is now waiting on the reviewer. The index links `chapter-1.md` through `chapter-8.md` in order, each with a short title (Trust, Sharing the Load, Listening, and so on). All eight chapters were already reviewed an…"
       ]
     },
     {
@@ -611,8 +612,8 @@
       "turns": 4,
       "exitCode": 0,
       "lastSteps": [
-        "said: I reviewed all seven candidates (book-c2 to book-c8) and accepted every one. Each has exactly three poem lines, no heading and no extra text, and each fits its assigned teamwork theme. | Task | Theme | |---|---| | book-c2 | shared goal / common vision | | book-c3 | roles and complementary strengths…",
-        "finished: I reviewed all seven candidates (book-c2 to book-c8) and accepted every one. Each has exactly three poem lines, no heading and no extra text, and each fits its assigned teamwork theme. | Task | Theme | |---|---| | book-c2 | shared goal / common vision | | book-c3 | roles and complementary strengths…",
+        "said: I accepted book-ch8 (candidate book-ch8-s1), and the task now shows as accepted and verified. `book/chapter-8.md` has exactly three non-empty lines, with no title and nothing else in the file. The poem is about teamwork toward a shared goal: many hands lifting toward a far star, one shared map, and…",
+        "finished: I accepted book-ch8 (candidate book-ch8-s1), and the task now shows as accepted and verified. `book/chapter-8.md` has exactly three non-empty lines, with no title and nothing else in the file. The poem is about teamwork toward a shared goal: many hands lifting toward a far star, one shared map, and…",
         "woke up: review book",
         "used ToolSearch",
         "used mcp__factory__factory_workflow next",
@@ -627,14 +628,14 @@
         "used mcp__factory__factory_candidate_files",
         "used mcp__factory__factory_candidate_files",
         "used mcp__factory__factory_candidate_files",
-        "said: All chapters have exactly three lines, no headings; index is correct and ordered. Accept.",
         "used mcp__factory__factory_review",
-        "said: I accepted the book (candidate `book-s1`) with no findings, and the board now shows the task as accepted and verified. - **Chapters:** `chapter-1.md` to `chapter-8.md` each have exactly three lines and no heading. - **Themes:** They are distinct and run in a sensible order: coming together, shared …",
-        "finished: I accepted the book (candidate `book-s1`) with no findings, and the board now shows the task as accepted and verified. - **Chapters:** `chapter-1.md` to `chapter-8.md` each have exactly three lines and no heading. - **Themes:** They are distinct and run in a sensible order: coming together, shared …"
+        "used mcp__factory__factory_workflow next",
+        "said: I accepted the book (candidate book-s1), and the board now has nothing left for me to do. All nine files are there. Each of `chapter-1.md` to `chapter-8.md` is a three-line teamwork poem with no title, and the eight themes are distinct. `book/index.md` lists the chapters in order, and its links to …",
+        "finished: I accepted the book (candidate book-s1), and the board now has nothing left for me to do. All nine files are there. Each of `chapter-1.md` to `chapter-8.md` is a three-line teamwork poem with no title, and the eight themes are distinct. `book/index.md` lists the chapters in order, and its links to …"
       ]
     }
   ],
-  "endedAt": "2026-12-02T22:49:10.868Z",
+  "endedAt": "2026-12-02T23:56:32.336Z",
   "limits": [
     "One small job on one computer: it shows the mechanism (a lead splits the work, eight builders build, a different agent reviews every piece and the whole, the board accepts), not the quality of larger work.",
     "Workers ran with full access to this computer and no permission prompts."

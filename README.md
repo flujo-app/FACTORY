@@ -115,7 +115,7 @@ That line is optional. Nothing else to set up, and no change to herdr; outside h
 
 <table>
   <tr>
-    <td align="center" width="50%"><h1>1 request</h1>was enough for Claude Code to set up a team of ten (a lead, eight builders and a reviewer) and get a small book written, every chapter reviewed and the whole put together<br><sub><a href="evidence/local-team-1plus9-20261202.json">in a real run</a>, about two minutes from start to finish</sub></td>
+    <td align="center" width="50%"><h1>1 request</h1>was enough for Claude Code to set up a team of ten (a lead, eight builders and a reviewer) and get a small book written, every chapter reviewed and the whole put together<br><sub><a href="evidence/local-team-1plus9-20261202.json">in a real run</a>, under three minutes from start to finish</sub></td>
     <td align="center" width="50%"><h1>100</h1>agent sessions on 10 cloud machines<br><sub><a href="evidence/cloud-lite-run-20261014.json">in one real run</a>; it was a scale test, and no finished change is credited to the team</sub></td>
   </tr>
 </table>
