@@ -72,6 +72,12 @@ test('the built-in worker instructions teach the board for the worker\'s role an
   assert.match(reviewer, /factory_review/);
   assert.match(reviewer, /Never accept your own work/);
   assert.doesNotMatch(reviewer, /supervisor:/);
+  // A lead learns to tie child tasks to its own, to assign them all at once, and how to hand in the integrated result.
+  const lead = localWorkerPrompt({ agentId: 'lead', role: 'coordinator' });
+  assert.match(lead, /parentTask/);
+  assert.match(lead, /assign all of them now/);
+  assert.match(lead, /"integrate"/);
+  assert.match(lead, /factory_submit_workspace/);
 });
 
 test('worker output becomes short readable steps, for Claude Code and for Codex', () => {

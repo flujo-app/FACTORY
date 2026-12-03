@@ -273,7 +273,8 @@ try {
     assert.ok(Object.keys(models).length > 0, 'no session record names a model');
     for (const [agent, used] of Object.entries(models)) {
       const wanted = agent.endsWith('-a0') ? flags['--lead-model'] : flags['--worker-model'];
-      if (wanted) assert.deepEqual(used, [wanted], `${agent} was answered by ${used.join(', ')}`);
+      // An alias such as "haiku" answers as its full name, such as "claude-haiku-5-5".
+      if (wanted) assert.ok(used.length && used.every(model => model === wanted || model.includes(wanted)), `${agent} was answered by ${used.join(', ')}, not ${wanted}`);
     }
     const unrecognized = traces().filter(event => event.kind === 'claude.stderr' && /unrecognized_model/.test(String(event.body.text)));
     assert.equal(unrecognized.length, 0, 'Claude Code reported an unrecognized model');

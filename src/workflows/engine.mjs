@@ -252,11 +252,21 @@ export class FactoryWorkflow {
       contributions:candidate.contributions??[],
       instructions: 'Inspect frozen bytes against the original requirements. Return findings; do not silently repair the candidate.' };
   }
-  nextActions(actor) {
+  /** `tasks`: the board's task list when the caller has just read it, so it is not read a second time. */
+  nextActions(actor, tasks = null) {
     this.actor(actor);
-    return this.listTasks().flatMap(task => {
+    tasks ??= this.listTasks();
+    return tasks.flatMap(task => {
       if (task.paused || task.waitingFor.length) return [];
-      if (task.assignee === actor && ['ready','running','revision_required'].includes(task.status)) return [{ taskId: task.taskId, action: task.status === 'revision_required' ? 'revise' : task.status === 'running' ? 'continue' : 'claim', candidateId: task.candidate?.id ?? null }];
+      if (task.assignee === actor && ['ready','running','revision_required'].includes(task.status)) {
+        // A task split into child tasks waits for its team: nothing to do until every child is accepted, then integrate.
+        // The same holds for a parent sent back: when the lead hands out more child work, it is woken once that is done.
+        const children = tasks.filter(child => child.parentTask === task.taskId);
+        const done = children.every(child => ['accepted','delivered'].includes(child.status));
+        if (children.length && !done) return [];
+        const action = task.status === 'revision_required' ? 'revise' : children.length ? 'integrate' : task.status === 'running' ? 'continue' : 'claim';
+        return [{ taskId: task.taskId, action, candidateId: task.candidate?.id ?? null }];
+      }
       if (task.reviewerId === actor && task.status === 'review') return [{ taskId: task.taskId, action: 'review', candidateId: task.candidate.id }];
       return [];
     });

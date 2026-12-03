@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 // A real run of the front page's promise, on this computer: a supervisor connected only to FACTORY's MCP
-// server creates a team of a builder and a reviewer, assigns one task, starts both as real Claude Code or
-// Codex workers, and the task counts as done once the reviewer accepts the builder's work.
+// server creates a team, assigns the work, starts every member as a real Claude Code or Codex worker, and the
+// work counts as done once the team's reviewer has accepted it.
+//
+// --team pair (default): a builder and a reviewer, one task.
+// --team 1+9: ten agents. A lead splits a small book into eight chapters for eight builders, one reviewer checks
+// every chapter, the lead puts the book together and the reviewer checks the whole book.
 //
 // The supervisor is this script (default), or with --lead claude a real Claude Code that gets nothing but
 // the board and a plain request, as a person would type it.
 //
 // node scripts/local-team-smoke.mjs --directory <abs empty folder> --evidence <abs file>
-//   [--provider claude|codex] [--model <name>] [--lead claude] [--token-file <claude setup-token file>] [--minutes 15]
+//   [--team pair|1+9] [--provider claude|codex] [--model <name>] [--lead claude] [--token-file <claude setup-token file>] [--minutes 15]
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -20,9 +24,11 @@ import { workerActivity } from '../src/local-workers.mjs';
 const option = (name, fallback) => { const index = process.argv.indexOf(name); return index === -1 ? fallback : process.argv[index + 1]; };
 const directory = option('--directory'), evidence = option('--evidence');
 const provider = option('--provider', 'claude'), model = option('--model'), tokenFile = option('--token-file'), lead = option('--lead');
-const minutes = Number(option('--minutes', '15'));
+const team = option('--team', 'pair');
+const minutes = Number(option('--minutes', team === '1+9' ? '40' : '15'));
 if (!isAbsolute(directory ?? '') || !isAbsolute(evidence ?? '')) throw new Error('Use --directory <absolute folder> --evidence <absolute file>.');
 if (lead !== undefined && lead !== 'claude') throw new Error('--lead supports claude.');
+if (!['pair', '1+9'].includes(team)) throw new Error('--team is pair or 1+9.');
 mkdirSync(directory, { recursive: true });
 if (readdirSync(directory).length) throw new Error('Use an empty folder.');
 
@@ -36,7 +42,11 @@ const record = { schemaVersion: 1, kind: 'local-team-run', startedAt: new Date()
   workerProgram: `${provider} (${version(provider)})`, model: model ?? null, timeline: [] };
 const note = (event, details = {}) => { const entry = { at: new Date().toISOString(), event, ...details }; record.timeline.push(entry); console.log(entry.at, event, JSON.stringify(details)); };
 const sleep = ms => new Promise(done => setTimeout(done, ms));
-const request = `Use FACTORY to get this done: a file named note.md that holds one poem of three lines about working as a team, and nothing else. One builder writes it, one reviewer checks it${provider === 'codex' ? '; start the workers with Codex' : ''}. Wait until the reviewer has accepted it, then show me the poem.`;
+const withCodex = provider === 'codex' ? ' Start the workers with Codex.' : '';
+const request = team === '1+9'
+  ? `Use FACTORY to get this done: a small book about working as a team, in a folder named book: eight chapter files, book/chapter-1.md to book/chapter-8.md, each holding one poem of three lines, and book/index.md listing the eight chapters in order. Run it as a team of ten: one lead who splits the work and puts the book together, eight builders who each write one chapter, and one reviewer who checks every chapter and the finished book.${withCodex} Wait until the reviewer has accepted the finished book, then show me book/index.md.`
+  : `Use FACTORY to get this done: a file named note.md that holds one poem of three lines about working as a team, and nothing else. One builder writes it, one reviewer checks it${provider === 'codex' ? '; start the workers with Codex' : ''}. Wait until the reviewer has accepted it, then show me the poem.`;
+const builders = Array.from({ length: 8 }, (_, index) => `builder-${index + 1}`);
 
 let client;
 const connect = async () => {
@@ -53,13 +63,21 @@ const call = async (name, args = {}) => {
 async function scripted() {
   await connect();
   record.supervisorInstructions = client.getInstructions();
-  await call('factory_create', { mission: 'Write a short note for the team', agents: [{ id: 'builder', role: 'developer' }, { id: 'reviewer', role: 'verifier' }] });
-  const task = await call('factory_assign', { taskId: 'note', assignee: 'builder',
-    problem: 'Write a file named note.md in your folder that holds a three-line poem about working as a team. Then hand in note.md.',
-    acceptance: 'note.md is handed in and holds exactly one poem of three lines about teamwork, and nothing else.',
-    verificationPolicy: { mode: 'review-only', reason: 'Whether a poem fits is a judgment for the reviewer.' } });
+  const members = team === '1+9'
+    ? [{ id: 'lead', role: 'coordinator' }, ...builders.map(id => ({ id, role: 'developer', parentId: 'lead' })), { id: 'reviewer', role: 'verifier', parentId: 'lead' }]
+    : [{ id: 'builder', role: 'developer' }, { id: 'reviewer', role: 'verifier' }];
+  await call('factory_create', { mission: team === '1+9' ? 'Write a small book about working as a team' : 'Write a short note for the team', agents: members });
+  const task = await call('factory_assign', team === '1+9'
+    ? { taskId: 'book', assignee: 'lead',
+      problem: 'Write a small book about working as a team in a folder named book: eight chapters, book/chapter-1.md to book/chapter-8.md, each one poem of three lines, and book/index.md listing the eight chapters in order. Split it: give each of your eight builders one chapter as a child task of this one, then put the accepted chapters together with the index and hand in the whole book.',
+      acceptance: 'The book folder is handed in with chapter-1.md to chapter-8.md, each one three-line poem about teamwork, and index.md listing all eight chapters in order.',
+      verificationPolicy: { mode: 'review-only', reason: 'Whether the poems and the book fit is a judgment for the reviewer.' } }
+    : { taskId: 'note', assignee: 'builder',
+      problem: 'Write a file named note.md in your folder that holds a three-line poem about working as a team. Then hand in note.md.',
+      acceptance: 'note.md is handed in and holds exactly one poem of three lines about teamwork, and nothing else.',
+      verificationPolicy: { mode: 'review-only', reason: 'Whether a poem fits is a judgment for the reviewer.' } });
   note('assigned', { taskId: task.taskId, assignee: task.assignee, reviewer: task.reviewerId });
-  for (const agentId of ['builder', 'reviewer']) {
+  for (const agentId of members.map(member => member.id)) {
     const worker = await call('factory_start_worker', { agentId, provider, ...(model ? { model } : {}) });
     note('worker_started', { agentId, state: worker.state, pid: worker.pid, error: worker.error });
     if (!['running', 'waiting', 'exited'].includes(worker.state)) throw new Error(`${agentId} did not start: ${worker.error ?? worker.state}`);
@@ -111,17 +129,30 @@ try {
   const { tasks } = await call('factory_workflow', { action: 'list' });
   record.tasks = [];
   for (const task of tasks) {
-    const entry = { taskId: task.taskId, status: task.status, assignee: task.assignee, reviewerId: task.reviewerId, problem: task.problem, acceptance: task.acceptance,
+    const entry = { taskId: task.taskId, parentTask: task.parentTask ?? null, status: task.status, assignee: task.assignee, reviewerId: task.reviewerId, problem: task.problem, acceptance: task.acceptance,
       candidate: task.candidate && { id: task.candidate.id, round: task.candidate.round, summary: task.candidate.summary },
       review: task.review && { reviewerId: task.review.reviewerId, accepted: task.review.accepted, rationale: task.review.rationale, findings: task.review.findings } };
     if (task.candidate) {
       entry.handedIn = (await call('factory_candidate_files', { candidateId: task.candidate.id })).files;
-      if (entry.handedIn.some(file => file.path === 'note.md')) entry.noteText = (await call('factory_candidate_files', { candidateId: task.candidate.id, path: 'note.md' })).text;
+      // The handed-in poems and index, as text (small Markdown files only).
+      entry.texts = {};
+      for (const file of entry.handedIn.filter(item => /\.md$/.test(item.path) && (item.size ?? 0) <= 4000).slice(0, 12))
+        entry.texts[file.path] = (await call('factory_candidate_files', { candidateId: task.candidate.id, path: file.path })).text;
     }
     record.tasks.push(entry);
   }
-  record.accepted = record.tasks.length > 0 && record.tasks.every(task => task.status === 'accepted' && task.review?.accepted === true
-    && task.review.reviewerId === task.reviewerId && task.reviewerId !== task.assignee) && record.tasks.some(task => task.noteText);
+  const reviewed = task => task.status === 'accepted' && task.review?.accepted === true && task.review.reviewerId === task.reviewerId && task.reviewerId !== task.assignee;
+  if (team === '1+9') {
+    // The whole job is the task the others hang under, whatever the lead is called.
+    const root = record.tasks.find(task => !task.parentTask && record.tasks.some(child => child.parentTask === task.taskId))
+      ?? record.tasks.find(task => !task.parentTask);
+    const chapters = record.tasks.filter(task => task.parentTask === root?.taskId);
+    // The names are the supervisor's own choice when Claude Code leads: read them from the board.
+    record.team = { lead: root?.assignee ?? null, reviewer: root?.reviewerId ?? null, chapters: chapters.length,
+      buildersWhoHandedIn: [...new Set(chapters.filter(reviewed).map(task => task.assignee))].sort() };
+    record.accepted = Boolean(root) && reviewed(root) && chapters.length >= 8 && chapters.every(reviewed) && record.team.buildersWhoHandedIn.length === 8
+      && Object.keys(root.texts ?? {}).some(path => /index\.md$/.test(path));
+  } else record.accepted = record.tasks.length > 0 && record.tasks.every(reviewed) && record.tasks.some(task => task.texts?.['note.md']);
 } catch (error) {
   record.error = error.message;
   note('error', { message: error.message });
@@ -133,7 +164,10 @@ try {
       ({ agentId, role, provider: program, state, reason: reason ?? null, turns, exitCode, lastSteps }));
   } catch (error) { record.workersError = error.message; }
   record.endedAt = new Date().toISOString();
-  record.limits = ['One small task on one computer: it shows the mechanism (one agent builds, a different agent reviews, the board accepts), not the quality of larger work.',
+  record.team ??= { members: team };
+  record.limits = [team === '1+9'
+    ? 'One small job on one computer: it shows the mechanism (a lead splits the work, eight builders build, a different agent reviews every piece and the whole, the board accepts), not the quality of larger work.'
+    : 'One small task on one computer: it shows the mechanism (one agent builds, a different agent reviews, the board accepts), not the quality of larger work.',
     'Workers ran with full access to this computer and no permission prompts.'];
   writeFileSync(evidence, JSON.stringify(record, null, 2) + '\n');
   await client?.close();

@@ -30,7 +30,7 @@ const definitions = [
   ['factory_template_update', 'Update template settings against an expected revision.'],
   ['factory_template_delete', 'Delete a custom template or reset the generic override.'],
   ['factory_template_build', 'Build native FLUJO flow specifications using an installed model and observed tool inventory.'],
-  ['factory_create', 'Create the team: its mission and its agents. Give each agent an id and a role: developer builds, verifier reviews (one verifier per team), coordinator leads a sub-team. You are root, the supervisor.'],
+  ['factory_create', 'Create the team: its mission and its agents. Give each agent an id and a role: developer builds, verifier reviews (one verifier per team), coordinator leads a team of its own. An agent\'s parentId is root (the default) or a lead listed before it: for a lead with its own team, list the lead (role coordinator) first, then its developers and one verifier with parentId set to the lead. You are root, the supervisor.'],
   ['factory_add_agent', 'Add one agent to the team.'],
   ['factory_add_task', 'Add a plain task (no assigned worker or review). For reviewed work use factory_assign.'],
   ['factory_claim_task', 'Claim a plain task for an agent and receive a private lease. A task assigned with factory_assign is claimed by its own worker.'],
@@ -56,7 +56,7 @@ const schemas = {
   factory_create: { required: ['mission'], properties: { mission: { type: 'string' }, budgetCents: { type: 'integer', minimum: 0 },
     agents: { type: 'array', items: { type: 'object', required: ['id'], properties: { id: { type: 'string' },
       role: { type: 'string', enum: ['developer', 'verifier', 'watcher', 'coordinator'] },
-      parentId: { type: 'string' }, budgetCents: { type: 'integer', minimum: 0 }, purpose: { type: 'string' } } } },
+      parentId: { type: 'string', description: 'root (the default) or a lead listed before this agent.' }, budgetCents: { type: 'integer', minimum: 0 }, purpose: { type: 'string' } } } },
     maxCells: { type: 'integer', minimum: 1 }, maxDepth: { type: 'integer', minimum: 1 },
     growthMode: { type: 'string', enum: ['budget-only'] } } },
   factory_add_agent: { required: ['id'], properties: { id: { type: 'string' }, parentId: { type: 'string' },
@@ -131,10 +131,11 @@ const methods = {
 const instructions = boundActor === 'root' ? [
   `FACTORY runs a team of AI agents from one board (${resolve(database)}). You are the supervisor, root: you plan and watch, the agents do the work, and work counts only once a second agent has reviewed it.`,
   'To run a team:',
-  '1. factory_create: the mission and the agents. Give each one an id and a role: developer builds, verifier reviews (exactly one verifier per team).',
-  "2. factory_assign: one task per piece of work, with the problem, what counts as done (acceptance) and a verificationPolicy: {mode:'review-only', reason} when the reviewer's judgment is the check, or {mode:'objective'} with gates (commands that must pass). The team's verifier becomes the reviewer.",
-  '3. factory_start_worker: start each agent, the reviewer too (it waits until something is handed in). Each runs as its own Claude Code or Codex on this computer, with full access and no permission prompts.',
-  "4. Watch with factory_wait (it returns when something changes), factory_workers (what each worker did last) and factory_candidate_files (the handed-in files). A task is done when its status is accepted; a worker ends on its own when nothing assigned to it is left open.",
+  '1. factory_create: the mission and the agents. Give each one an id and a role: developer builds, verifier reviews (exactly one verifier per team). For a team with a lead, add the lead with role coordinator and give its developers and its one verifier parentId set to the lead, all in the same call.',
+  "2. factory_assign: one task per piece of work, with the problem, what counts as done (acceptance) and a verificationPolicy: {mode:'review-only', reason} when the reviewer's judgment is the check, or {mode:'objective'} with gates (commands that must pass). The team's verifier becomes the reviewer. With a lead, assign the whole job to the lead: it splits it for its team.",
+  '3. factory_start_worker: start each agent, the lead, the reviewer and every team member too, all at once (each waits until it has something to do). Each runs as its own Claude Code or Codex on this computer, with full access and no permission prompts.',
+  "4. Watch with factory_wait (it returns when something changes), factory_workers (what each worker did last) and factory_candidate_files (the handed-in files). A task is done when its status is accepted; a worker ends on its own when nothing assigned to it, or to its lead, is left open. If a worker ended while its team still has open tasks, start it again.",
+  "For an objective task, once it is handed in, run factory_verification {action:'run', candidateId, gateId} for each of its gates: it is accepted only when the reviewer accepts and every gate passes, and a failing gate sends the work back to its builder. A gate sees only a fresh copy of the handed-in files (never node_modules), so say in the task which files the builder must hand in for the check, its tests too. A gate's command runs without a shell: use command '$node' for Node (for example args ['--test','page.test.mjs']), since npm and npx are not programs of their own on Windows.",
   '5. factory_stop_worker stops a worker.',
 ].join('\n') : `You are ${boundActor}, one agent of a FACTORY team. These tools are your job board and already know who you are: everything you claim, hand in or review goes under the name ${boundActor}. Start with factory_workflow {action:"next"}.`;
 const packageVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;

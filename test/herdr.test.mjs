@@ -76,6 +76,10 @@ test('herdr: the job an agent shows is what it builds, fixes or reviews, else wh
   ];
   assert.deepEqual(workerJob(tasks, 'builder'), { taskId: 'page', status: 'running', phrase: 'building page', title: 'page: Write the page' });
   assert.equal(workerJob(tasks.filter(task => task.taskId !== 'page'), 'builder').phrase, 'reviewing menu');
+  // Work it handed in and that waits for review is shown as such, not as "waiting for work".
+  assert.equal(workerJob([{ taskId: 'page', assignee: 'builder', reviewerId: 'reviewer', status: 'review' }], 'builder').phrase, 'handed in page');
+  assert.equal(workerJob([{ taskId: 'page', assignee: 'builder', reviewerId: 'reviewer', status: 'verification' }], 'builder').phrase, 'handed in page');
+  assert.equal(workerJob([{ taskId: 'page', assignee: 'builder', reviewerId: 'reviewer', status: 'review' }], 'reviewer').phrase, 'reviewing page');
   assert.equal(workerJob([{ ...tasks[2], status: 'revision_required' }], 'builder').phrase, 'fixing page');
   assert.equal(workerJob([tasks[0]], 'builder').phrase, 'next: later');
   assert.equal(workerJob(tasks, 'reviewer'), null);

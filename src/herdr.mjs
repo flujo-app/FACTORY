@@ -41,9 +41,11 @@ const label = value => String(value).replace(/[\u0000-\u001f\u007f-\u009f]+/g, '
 export function workerJob(tasks, agentId) {
   const open = (tasks ?? []).filter(task => !task.paused);
   const find = (status, field = 'assignee') => open.find(task => task[field] === agentId && task.status === status);
-  const task = find('running') ?? find('revision_required') ?? find('review', 'reviewerId') ?? find('ready');
+  // What it does now first; work it handed in and that waits for its review last, so it does not read "waiting for work".
+  const reviewing = find('review', 'reviewerId');
+  const task = find('running') ?? find('revision_required') ?? reviewing ?? find('ready') ?? find('review') ?? find('verification');
   if (!task) return null;
-  const doing = { running: 'building', revision_required: 'fixing', review: 'reviewing', ready: 'next:' }[task.status];
+  const doing = task === reviewing ? 'reviewing' : { running: 'building', revision_required: 'fixing', ready: 'next:', review: 'handed in', verification: 'handed in' }[task.status];
   const problem = typeof task.problem === 'string' ? task.problem.split(/\r?\n/).find(line => line.trim()) : undefined;
   return { taskId: task.taskId, status: task.status, phrase: label(`${doing} ${task.taskId}`), title: label(problem ? `${task.taskId}: ${problem}` : task.taskId) };
 }

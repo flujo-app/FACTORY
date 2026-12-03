@@ -1,9 +1,10 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, createWriteStream, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, createWriteStream, existsSync, fsyncSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { FactoryCloudLiteFleet } from './fleet.mjs';
+import { replaceFile } from './replace-file.mjs';
 import { validateCloudLitePlan } from './protocol.mjs';
 import { packFactorySdk } from './bundle.mjs';
 
@@ -85,7 +86,7 @@ function writePrivate(file, text) {
   const temporary = `${file}.${randomBytes(8).toString('hex')}.next`;
   const fd = openSync(temporary, 'wx', 0o600);
   try { writeFileSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
-  renameSync(temporary, file);
+  replaceFile(temporary, file);
 }
 
 /** The HTTP exec answer is framed: 0x01 before standard output, 0x02 before errors, 0x03 and the exit code at the end. */

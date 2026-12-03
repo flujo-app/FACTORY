@@ -48,7 +48,7 @@ export class FactoryWorkflow {
   revise(taskId: string, actor: string): WorkflowTask;
   pauseTask(taskId: string, paused: boolean, actor?: string): WorkflowTask;
   reviewPacket(candidateId: string): {problem: string; acceptance: string; baseline: string; gates: VerificationGate[]; candidate: Candidate; instructions: string; contributions: {taskId:string;candidateRef:ArtifactRef}[]};
-  nextActions(actor: string): {taskId: string; action: 'claim' | 'continue' | 'review' | 'revise'; candidateId: string | null}[];
+  nextActions(actor: string, tasks?: WorkflowTask[] | null): {taskId: string; action: 'claim' | 'continue' | 'integrate' | 'review' | 'revise'; candidateId: string | null}[];
   events(options?: EventFilter): EventPage;
   subscribe(options?: SubscriptionOptions): AsyncGenerator<EventPage>;
   curateKnowledge(input: KnowledgeInput, actor: string): KnowledgeRecord;
@@ -99,11 +99,11 @@ export function launchWorkflowComparison(manifest: ComparisonManifest, options: 
 export function summarizeWorkflowComparison(manifest: ComparisonManifest, records: {arm: string; taskId: string; outcome: 'accepted' | 'failed' | 'interrupted' | 'pending'; evidenceRef?: ArtifactRef; evaluatorRevision?: string; inputDigest?: string; [key: string]: unknown}[]): {comparisonId: string; manifestDigest: string; results: Record<string,unknown>};
 
 export interface WorkspaceManifest {schemaVersion:1;kind:'workspace-snapshot';directories:string[];omitted:string[];files:{path:string;size:number;mode:number;chunks:{ref:ArtifactRef;size:number}[]}[]}
-export function captureWorkspace(store:FactoryArtifactStore,cwd:string,options?:{paths?:string[];exclude?:string[];baseline?:string}):{source:WorkspaceSourceIdentity;artifact:Artifact;artifacts:Artifact[];objects:{ref:ArtifactRef;size:number}[]};
+export function captureWorkspace(store:FactoryArtifactStore,cwd:string,options?:{paths?:string[];exclude?:string[];rootExclude?:string[];baseline?:string}):{source:WorkspaceSourceIdentity;artifact:Artifact;artifacts:Artifact[];objects:{ref:ArtifactRef;size:number}[]};
 export function materializeWorkspace(store:FactoryArtifactStore,ref:ArtifactRef,cwd:string):WorkspaceManifest;
 export function verifyWorkspaceArtifacts(store:FactoryArtifactStore,ref:ArtifactRef):WorkspaceManifest;
 export function readWorkspaceFile(store:FactoryArtifactStore,ref:ArtifactRef,path:string,options?:{offset?:number;length?:number}):{snapshot:ArtifactRef;path:string;offset:number;size:number;nextOffset:number;done:boolean;text:string;base64:string};
-export function submitWorkspaceCandidate(options:{client:Pick<WorkflowClient,'task'|'upload'|'call'>;cwd:string;directory:string;taskId:string;submissionId:string;paths:string[];summary:string;resolvedFindings?:string[]}):Promise<Candidate>;
+export function submitWorkspaceCandidate(options:{client:Pick<WorkflowClient,'task'|'upload'|'call'>;cwd:string;directory:string;boardPaths?:string[];taskId:string;submissionId:string;paths:string[];summary:string;resolvedFindings?:string[]}):Promise<Candidate>;
 export interface EvidenceSession {agentId:string;threadId:string;stopId?:string;evidence?:{root:string;path:string}}
 export interface EvidenceRoot {name:string;path:string;paths?:string[];exclude?:string[]}
 export interface EvidenceCheckpoint {schemaVersion:1;runId:string;machineId:string;sequence:number;final:boolean;roots:{name:string;ref:ArtifactRef}[];sessions:EvidenceSession[];capturedAt:string}

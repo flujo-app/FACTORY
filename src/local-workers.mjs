@@ -1,8 +1,9 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { liteWorkerCommand, requireReadyAgent, workerIdentity } from './lite-worker.mjs';
+import { replaceFile } from './cloud-lite/replace-file.mjs';
 
 const RUNNER = fileURLToPath(new URL('./local-worker-runner.mjs', import.meta.url));
 export const LOCAL_WORKER_PROVIDERS = ['claude', 'codex'];
@@ -14,12 +15,12 @@ export const LOCAL_WORKER_PROVIDERS = ['claude', 'codex'];
 export function localWorkerPrompt({ agentId, role, instructions }) {
   const job = {
     verifier: 'You are the reviewer. When something is handed in for you to review, read it with factory_workflow {action:"packet"} and factory_candidate_files, check it against the task\'s acceptance text, and record your verdict with factory_review (accepted, rationale, and a finding for each unmet requirement). Never accept your own work, and do not fix the work yourself: describe what is missing.',
-    coordinator: 'You lead your own part of the team. Split your assigned task into child tasks with factory_assign (your team\'s reviewer is chosen for you), integrate their accepted results, and hand in the integrated result yourself.',
+    coordinator: 'You lead your own part of the team. Claim your assigned task with factory_workflow {action:"claim", taskId}, then split it into child tasks with factory_assign, one per team member (your team\'s reviewer is chosen for you). Give every child task parentTask set to your task\'s id, and assign all of them now: use dependencies when one must wait for another. Then end your turn. You are woken with "integrate" once every child task is accepted: read their accepted files with factory_candidate_files, put them together in this folder, and hand in your task with factory_submit_workspace (the paths, a new submissionId, a short summary). If the review asks for changes, fix them yourself or assign more child tasks, and hand in again listing each finding you fixed in resolvedFindings.',
   }[role] ?? 'You build. Claim your assigned task with factory_workflow {action:"claim", taskId}, do the work in this folder, then hand it in with factory_submit_workspace (the paths you made or changed, a new submissionId, a short summary). If the review asks for changes, make them and hand in again with a new submissionId, listing each finding you fixed in resolvedFindings.';
   return [
     `You are ${agentId}, one agent of a FACTORY team. The factory_* tools are your job board, and they already know who you are: everything you claim, hand in or review goes under the name ${agentId}.`,
     job,
-    'Start with factory_workflow {action:"next"} to see what is yours to do now, and do all of it. When nothing is left for you to do right now, end your turn: do not wait or poll. You are woken up when the board has something new for you, and your run ends when nothing assigned to you is left open.',
+    'Start with factory_workflow {action:"next"} to see what is yours to do now, and do all of it. When nothing is left for you to do right now, end your turn: do not wait or poll. You are woken up when the board has something new for you, and your run ends when nothing assigned to you (or to your team\'s lead) is left open.',
     'Keep secrets and keys out of everything you hand in.',
     ...(instructions ? ['Instructions from the supervisor:', instructions] : []),
   ].join('\n\n');
@@ -30,7 +31,7 @@ const alive = pid => {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
 };
 const readJson = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
-const writeJson = (file, value) => { writeFileSync(file + '.next', JSON.stringify(value), { mode: 0o600 }); renameSync(file + '.next', file); };
+const writeJson = (file, value) => { writeFileSync(file + '.next', JSON.stringify(value), { mode: 0o600 }); replaceFile(file + '.next', file); };
 const clip = (text, size = 300) => { const flat = String(text).replace(/\s+/g, ' ').trim(); return flat.length > size ? flat.slice(0, size - 1) + '…' : flat; };
 
 /** Turns the JSON lines of `claude -p --output-format stream-json` or `codex exec --json` into short readable steps. */
@@ -98,7 +99,7 @@ export class LocalWorkers {
     return paneId ? { ...worker, herdrPane: paneId } : worker;
   }
 
-  async #start({ agentId, provider = 'claude', instructions, prompt, cwd = process.cwd(), model, modelProvider, providerKey, providerIndex, maxTurns = 30, pollMs = 3000, waitMs = 10000 } = {}) {
+  async #start({ agentId, provider = 'claude', instructions, prompt, cwd = process.cwd(), model, modelProvider, providerKey, providerIndex, maxTurns = 30, pollMs = 3000, waitMs = 10000, nudgeMs } = {}) {
     if (!Number.isSafeInteger(maxTurns) || maxTurns < 1 || !Number.isSafeInteger(pollMs) || pollMs < 50) throw new TypeError('maxTurns and pollMs must be positive whole numbers.');
     if (!LOCAL_WORKER_PROVIDERS.includes(provider)) throw new TypeError('provider must be claude or codex');
     if (instructions !== undefined && (typeof instructions !== 'string' || !instructions.trim())) throw new TypeError('instructions must be text');
@@ -118,7 +119,7 @@ export class LocalWorkers {
     record.runnerPid = runner.pid;
     writeJson(files.record, record);
     runner.stdin.end(JSON.stringify({ command: run.command, args: run.args ?? [], promptIndex: (run.args ?? []).indexOf(text), prompt: text, cwd: run.cwd, env: run.env ?? this.env,
-      database: this.database, agentId, maxTurns, pollMs }));
+      database: this.database, agentId, maxTurns, pollMs, ...(nudgeMs ? { nudgeMs } : {}) }));
     runner.unref?.();
     const deadline = this.clock() + waitMs;
     for (;;) {
@@ -146,11 +147,16 @@ export class LocalWorkers {
       exitCode: state.exitCode ?? null, turns: state.turns ?? 0, ...(state.reason ? { reason: state.reason } : {}), ...(state.error ? { error: state.error } : {}) };
   }
 
-  /** Every worker started from this board, with the last few things each did. */
+  /**
+   * Every worker started from this board, with the last few things each did. Only worker records count: any other
+   * file in the folder (such as the herdr pane list release 0.15.0 kept there as herdr.json) is left out.
+   */
   list({ agentId, lines = 8 } = {}) {
     if (!existsSync(this.directory)) return [];
+    if (agentId) workerIdentity(agentId);
     const ids = agentId ? [agentId] : readdirSync(this.directory).filter(name => name.endsWith('.json') && !name.endsWith('.state.json')).map(name => name.slice(0, -5));
-    return ids.map(id => this.get(id)).filter(Boolean).map(worker => ({ ...worker, lastSteps: workerActivity(tail(worker.log)).slice(-Math.max(1, Math.min(lines, 50))) }));
+    const record = id => { try { const worker = this.get(id); return worker?.agentId === id ? worker : null; } catch { return null; } };
+    return ids.map(record).filter(Boolean).map(worker => ({ ...worker, lastSteps: workerActivity(tail(worker.log)).slice(-Math.max(1, Math.min(lines, 50))) }));
   }
 
   /** Stops a worker and everything it started. A worker that already ended is left as it is. */

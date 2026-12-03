@@ -29,14 +29,20 @@ export function readWorkspaceManifest(store, ref) {
   return manifest;
 }
 
-/** Generic, bounded-memory immutable inputs. No Git executable, repository or commit is required. */
-export function captureWorkspace(store, cwd, { paths = ['.'], exclude = ['.git', 'node_modules'], baseline = 'initial', cache = new Map() } = {}) {
+/**
+ * Generic, bounded-memory immutable inputs. No Git executable, repository or commit is required. A name in `exclude`
+ * without a slash is left out at any depth (every `node_modules`); `rootExclude` paths are left out only where they
+ * are, counted from the workspace's root (the board's own files next to the work, but not a deliverable's folder of
+ * the same name further down).
+ */
+export function captureWorkspace(store, cwd, { paths = ['.'], exclude = ['.git', 'node_modules'], rootExclude = [], baseline = 'initial', cache = new Map() } = {}) {
   if (!isAbsolute(cwd ?? '') || !Array.isArray(paths) || !paths.length || typeof baseline !== 'string' || !baseline) throw new TypeError('Select an absolute workspace, paths and baseline identity.');
   const root = realpathSync(cwd), files = [], directories = [], omitted = [], seen = new Set();
   if(store.directory===root)throw new Error('Keep artifact storage outside the captured workspace.');
   const privatePath=relative(root,store.directory).split(sep).join('/');
   if(privatePath && !privatePath.startsWith('../') && !isAbsolute(privatePath))exclude=[...exclude,privatePath];
-  const ignored = name => exclude.some(value => name === value || name.startsWith(value + '/') || !value.includes('/') && name.split('/').includes(value));
+  const ignored = name => exclude.some(value => name === value || name.startsWith(value + '/') || !value.includes('/') && name.split('/').includes(value))
+    || rootExclude.some(value => name === value || name.startsWith(value + '/'));
   function visit(path) {
     const name = relative(root, path).split(sep).join('/');
     if (name && ignored(name)) { omitted.push(name); return; }

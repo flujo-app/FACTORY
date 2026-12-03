@@ -30,20 +30,23 @@ export class Factory {
       if (!Number.isSafeInteger(maxCells) || maxCells < agents.length + 1) throw new TypeError('maxCells must include the root and every agent');
       if (!Number.isSafeInteger(maxDepth) || maxDepth < 1) throw new TypeError('maxDepth must be positive');
     }
-    const ids = new Set();
-    let allocated = 0;
+    // An agent's parent is root or an agent listed before it (a lead with its own team). Each parent's
+    // budget covers what its children are given.
+    const budgets = new Map([['root', budgetCents]]), allocated = new Map();
     for (const agent of agents) {
       if (!agent || typeof agent !== 'object' || Array.isArray(agent)
         || typeof agent.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(agent.id)
-        || agent.id === 'root' || ids.has(agent.id)) throw new TypeError('agent ids must be unique and valid');
-      if (agent.parentId !== undefined && agent.parentId !== 'root') throw new TypeError('createSwarm agents must have root as parent; use addAgent for nested cells');
+        || agent.id === 'root' || budgets.has(agent.id)) throw new TypeError('agent ids must be unique and valid');
+      const parentId = agent.parentId ?? 'root';
+      if (!budgets.has(parentId)) throw new TypeError('an agent\'s parentId must be root or an agent listed before it');
       if (agent.role !== undefined && !['developer', 'verifier', 'watcher', 'coordinator'].includes(agent.role)) throw new TypeError('invalid agent role');
       if (agent.purpose !== undefined && (typeof agent.purpose !== 'string' || !agent.purpose.trim())) throw new TypeError('agent purpose must be nonempty');
       const allocation = agent.budgetCents ?? 0;
       if (!Number.isSafeInteger(allocation) || allocation < 0) throw new TypeError('agent budgetCents must be a nonnegative integer');
-      allocated += allocation;
-      if (!Number.isSafeInteger(allocated) || allocated > budgetCents) throw new TypeError('agent allocations exceed swarm budget');
-      ids.add(agent.id);
+      const given = (allocated.get(parentId) ?? 0) + allocation;
+      if (!Number.isSafeInteger(given) || given > budgets.get(parentId)) throw new TypeError(parentId === 'root' ? 'agent allocations exceed swarm budget' : `agent allocations exceed the budget of ${parentId}`);
+      allocated.set(parentId, given);
+      budgets.set(agent.id, allocation);
     }
     return this.#withControl(control => control.initializeSwarm(
       growthMode === 'budget-only' ? { mission, budgetCents, growthMode }
