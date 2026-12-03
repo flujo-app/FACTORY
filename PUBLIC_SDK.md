@@ -146,8 +146,11 @@ job: "a builder writes the landing page, a reviewer checks it.") The agent then 
    done when its status is `accepted`: the reviewer accepted it, and every gate passed. For an
    objective task the supervisor runs each gate once the work is handed in:
    `factory_verification {action:'run', candidateId, gateId}`. It runs on a clean copy of the
-   handed-in files and nothing else, so hand in everything the check needs (for `npm test`, the tests
-   and `package.json` too); a failing gate sends the work back to its builder.
+   handed-in files and nothing else (never `node_modules`), so hand in everything the check needs. A
+   gate's command runs without a shell: write `$node` for Node itself, as in
+   `{id:'tests', command:'$node', args:['--test','page.test.mjs'], adapter:'exit-code', scope:'development'}`
+   with `page.test.mjs` handed in too (`npm` and `npx` are not programs of their own on Windows). A
+   failing gate sends the work back to its builder.
 5. `factory_stop_worker` to stop a worker early.
 
 Each worker is one agent of the team, started in the background as `claude -p` or
@@ -302,8 +305,9 @@ following when the worker is started again. A pane stays the agent's only while 
 the agent's name; otherwise (for example a pane id that names one of your own panes after a herdr
 restart) the agent gets a new pane, and FACTORY never types into a pane where another program runs. On
 Linux and macOS, if the follower ended, the next start runs it again in the same pane. On Windows herdr
-cannot tell the follower from its shell, so FACTORY never types into a pane twice there: close the pane
-and the next start opens a new one. Workers started at the same moment share one tab. Claude Code hands
+cannot tell the follower from its shell, so there it runs again only in a fresh shell (after a herdr
+restart, or when its first start failed); if you quit it with q, close the pane and the next start
+opens a new one. Workers started at the same moment share one tab. Claude Code hands
 herdr's settings on to FACTORY's MCP server. If your agent does not (Codex passes its MCP servers only a
 few settings), run `factory-herdr team team.sqlite` in a herdr pane once the workers are started, and
 again after more are: it opens the panes for every worker started from that board. Pass `herdr: false` to `workers.start` to skip the pane. The pane list is kept

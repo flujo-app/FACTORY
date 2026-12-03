@@ -12,7 +12,7 @@ import { herdrPane } from './herdr.mjs';
 export const FOLLOW_SOURCE = 'factory:follow';
 export const FOLLOW_AGENT = 'factory';
 
-/** Runs one herdr command and reads its JSON answer. Never throws: `{ ok, result, error, code }`. */
+/** Runs one herdr command and reads its JSON answer. Never throws: `{ ok, result, error, code, timedOut }`. */
 export function herdrCall(env, args, { spawnImpl = spawn, timeoutMs = 5000 } = {}) {
   const pane = herdrPane(env);
   if (!pane) return Promise.resolve({ ok: false, error: 'not inside herdr' });
@@ -21,7 +21,8 @@ export function herdrCall(env, args, { spawnImpl = spawn, timeoutMs = 5000 } = {
     const finish = value => { if (!finished) { finished = true; clearTimeout(timer); done(value); } };
     try { child = spawnImpl(pane.bin, args, { env: { ...env, ...pane.environment }, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }); }
     catch (error) { done({ ok: false, error: error.message }); return; }
-    const timer = setTimeout(() => { try { child.kill(); } catch {} finish({ ok: false, error: 'herdr did not answer in time' }); }, timeoutMs);
+    // No answer in time: herdr may still have done it (`timedOut`), unlike a call it refused.
+    const timer = setTimeout(() => { try { child.kill(); } catch {} finish({ ok: false, error: 'herdr did not answer in time', timedOut: true }); }, timeoutMs);
     timer.unref?.();
     child.stdout?.on('data', chunk => { out += chunk; });
     child.once('error', error => finish({ ok: false, error: error.message }));
@@ -80,8 +81,12 @@ const words = value => Array.isArray(value) ? value.flatMap(words) : value && ty
 
 /** The shell running in a pane, from herdr's process information: only while the shell itself is in the foreground. */
 export async function paneShell(env, paneId, options) {
+  return (await shellOf(env, paneId, options))?.name ?? null;
+}
+async function shellOf(env, paneId, options) {
   const info = await herdrCall(env, ['pane', 'process-info', '--pane', paneId], options);
-  return info.ok ? processesOf(info.result).shell?.name ?? null : null;
+  const shell = info.ok ? processesOf(info.result).shell : null;
+  return shell ? { name: shell.name ?? null, pid: shell.pid } : null;
 }
 
 /**
@@ -97,7 +102,7 @@ async function paneUse(env, paneId, { marker, agentId }, options) {
   if (processes.some(item => { const text = words(item).join(' '); return text.includes(marker) && text.includes(agentId); })) return { use: 'following' };
   // As herdr itself decides it: the shell is idle when the foreground group is the shell's own and only it is listed.
   const idle = shell && (group === null || group === shellPid) && processes.every(item => item.pid === shellPid);
-  return idle ? { use: 'shell', shell: shell.name } : { use: 'busy' };
+  return idle ? { use: 'shell', shell: shell.name, shellPid } : { use: 'busy' };
 }
 
 /**
@@ -164,9 +169,10 @@ async function withLock(file, waitMs, work) {
  * The first agent of a group gets the tab's first pane; each later one splits the group's largest pane along its
  * longer side, so the panes stay an even grid. Each pane is named after its agent, and `layoutFile` remembers the
  * panes and each one's share of the tab. An agent keeps its pane while herdr shows it under the agent's name; when only
- * a shell runs there now, its follower is started again (not on Windows, where herdr cannot tell the follower from the
- * shell). A pane where another program runs is never typed into. Opens run one at a time per layout file. Returns the
- * pane id, or null when herdr is not reachable or the pane is in use. Never throws.
+ * a shell runs there now, its follower is started again (on Windows, where herdr cannot tell the follower from the
+ * shell, only in a shell it never ran in: after a failed first start or a herdr restart). A pane where another program
+ * runs is never typed into. Opens run one at a time per layout file. Returns the pane id, or null when herdr is not
+ * reachable or slow, or the agent's pane runs another program. Never throws.
  */
 export function openAgentPane({ env = process.env, layoutFile, lockWaitMs = 180_000, ...rest }) {
   if (!herdrPane(env)) return Promise.resolve(null);
@@ -180,18 +186,21 @@ async function openPane({ env, layoutFile, group, groupLabel, agentId, cwd, argv
   const saved = readJson(layoutFile);
   // Pane ids start over in every herdr session: a list from another session names panes that are not ours.
   const layout = saved && (!saved.socket || saved.socket === socket) ? saved : {};
-  layout.socket = socket; layout.groups ??= {}; layout.panes ??= {}; layout.started ??= {};
+  layout.socket = socket; layout.groups ??= {}; layout.panes ??= {}; layout.opened ??= {}; layout.started ??= {}; layout.shells ??= {};
   const save = () => { try { writeJson(layoutFile, layout); } catch {} };
   const marker = String(argv[1] ?? argv[0]).split(/[\\/]/).pop();
-  const fresh = paneId => clock() - (layout.started[paneId] ?? -Infinity) <= STARTING_MS;
+  const recent = time => clock() - (time ?? -Infinity) <= STARTING_MS;
   /**
    * A pane is an agent's only while herdr shows it under the agent's name, or FACTORY opened it moments ago. After a
    * herdr restart the same id can name someone's own pane: that is never used, split or typed into.
    */
-  const ours = (paneId, info, owner) => info.state === 'alive' && (info.label === owner || fresh(paneId));
+  const ours = (paneId, info, owner) => info.state === 'alive' && (info.label === owner || recent(layout.opened[paneId]));
+  // `started` records a follower typed into the pane (or a start herdr did not answer, which may have gone through),
+  // and `shells` the shell it surely went into: none for an unanswered start, so on Windows it is typed once more (a
+  // running follower ignores typed lines).
   const start = async (paneId, shell) => {
-    const ran = await herdrCall(env, ['pane', 'run', paneId, shellCommand(argv, shell, platform)], options);
-    if (ran.ok) layout.started[paneId] = clock();
+    const ran = await herdrCall(env, ['pane', 'run', paneId, shellCommand(argv, shell?.name ?? null, platform)], options);
+    if (ran.ok || ran.timedOut) { layout.started[paneId] = clock(); layout.shells[paneId] = ran.ok ? shell?.pid ?? null : null; }
     return ran.ok;
   };
 
@@ -199,22 +208,33 @@ async function openPane({ env, layoutFile, group, groupLabel, agentId, cwd, argv
   const ownInfo = await paneInfo(env, own, options);
   if (ownInfo.state === 'unknown') return null; // herdr is slow: the next open looks again
   if (ours(own, ownInfo, agentId)) {
-    if (fresh(own)) return own; // its follower may still be loading
+    if (recent(layout.started[own])) return own; // its follower may still be loading
     const now = await paneUse(env, own, { marker, agentId }, options);
-    if (now.use === 'following' || now.use === 'unknown') return own;
-    // On Windows herdr lists only the shell while the follower (or any program it does not know) runs, so a pane
-    // there is never typed into a second time.
-    if (now.use === 'shell' && platform === 'win32') return own;
-    // Only the shell is left: its follower ended, or herdr restarted. It runs there again.
-    if (now.use === 'shell') { const started = await start(own, now.shell); save(); return started ? own : null; }
-    return null; // another program runs there now: nothing is typed into it
+    if (now.use === 'following') return own;
+    if (now.use === 'unknown') return layout.started[own] ? own : null;
+    if (now.use === 'busy') return null; // another program runs there now: nothing is typed into it
+    // Only the shell is in the foreground. On Windows herdr shows just that while the follower (or any program it
+    // does not know) runs, so there the follower is started again only in a shell it never ran in: a pane whose
+    // first start failed, or one herdr restored with a fresh shell. Elsewhere the follower ended, and runs again.
+    if (platform === 'win32' && layout.started[own] && layout.shells[own] === now.shellPid) return own;
+    const started = await start(own, { name: now.shell, pid: now.shellPid });
+    save();
+    return started ? own : null;
   }
 
   const kept = layout.groups[group] ?? {};
   const shares = kept.shares ?? {};
   const owners = new Map(Object.entries(layout.panes).map(([agent, paneId]) => [paneId, agent]));
-  const living = [];
-  for (const paneId of kept.panes ?? []) if (paneId !== own && ours(paneId, await paneInfo(env, paneId, options), owners.get(paneId))) living.push(paneId);
+  // Panes herdr did not answer for stay in the group (with their share) but are not split; with none confirmed,
+  // the next open looks again rather than opening a second tab for the group.
+  const living = [], pending = [];
+  for (const paneId of kept.panes ?? []) {
+    if (paneId === own) continue;
+    const info = await paneInfo(env, paneId, options);
+    if (info.state === 'unknown') pending.push(paneId);
+    else if (ours(paneId, info, owners.get(paneId))) living.push(paneId);
+  }
+  if (!living.length && pending.length) return null;
   const shareOf = paneId => shares[paneId] ?? { w: 1, h: 1 };
   let paneId, share;
   if (living.length) {
@@ -236,13 +256,13 @@ async function openPane({ env, layoutFile, group, groupLabel, agentId, cwd, argv
   // The pane is named after its agent at once, so it stays the agent's even if starting its follower fails:
   // the next open starts it there.
   for (let tries = 0; tries < 2 && !(await herdrCall(env, ['pane', 'rename', paneId, agentId], options)).ok; tries++);
-  layout.started[paneId] = clock();
-  const panes = [...living, paneId];
+  layout.opened[paneId] = clock();
+  const panes = [...living, ...pending, paneId];
   layout.groups[group] = { label: groupLabel ?? group, panes, shares: Object.fromEntries(panes.map(id => [id, id === paneId ? share : shareOf(id)])) };
   layout.panes[agentId] = paneId;
   save();
   let shell = null;
-  for (let tries = 0; tries < 15 && !shell; tries++) { shell = await paneShell(env, paneId, options); if (!shell) await sleep(200); }
+  for (let tries = 0; tries < 15 && !shell; tries++) { shell = await shellOf(env, paneId, options); if (!shell) await sleep(200); }
   const started = await start(paneId, shell);
   save();
   return started ? paneId : null;

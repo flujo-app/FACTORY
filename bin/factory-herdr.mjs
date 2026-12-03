@@ -8,8 +8,9 @@ import { LocalWorkers } from '../src/local-workers.mjs';
 const usage = `Usage: factory-herdr <command>   (run it inside a herdr pane: https://herdr.dev)
 
   team <board.sqlite>          opens a pane for every worker started from this board (by your agent or
-                               factory.workers.start), in a "FACTORY team" tab. Workers started later from
-                               inside herdr get their pane by themselves.
+                               factory.workers.start), in a "FACTORY team" tab. Workers that Claude Code
+                               starts from inside herdr get their pane by themselves; with Codex, run this
+                               again after it starts more.
   fleet <fleet folder> [--every <seconds>] [--observe docker|cloud|sprites] [--sprites-token <file>]
         [--flujo-cloud <folder>]
                                shows every agent of a Docker or cloud fleet, one pane each, one tab per
@@ -50,11 +51,11 @@ else if (command === 'worker') {
   else {
     const database = resolve(words[0]);
     const workers = new LocalWorkers(database).list({ lines: 1 });
-    if (!workers.length) process.stdout.write('No worker was started from this board yet. Workers started later from inside herdr get their pane by themselves.\n');
+    if (!workers.length) process.stdout.write('No worker was started from this board yet. Workers that Claude Code starts from inside herdr get their pane by themselves; with Codex, run this again once it has started them.\n');
     for (const worker of workers) {
       if (!worker.agentId) continue;
       const paneId = await showWorkerInHerdr({ database, agentId: worker.agentId, cwd: worker.cwd });
-      process.stdout.write(`${worker.agentId} (${worker.state}): ${paneId ? `pane ${paneId}` : 'no pane (herdr did not answer)'}\n`);
+      process.stdout.write(`${worker.agentId} (${worker.state}): ${paneId ? `pane ${paneId}` : 'no pane yet (herdr did not answer, or the agent\'s pane runs another program now: close that pane to get a new one)'}\n`);
     }
   }
 } else if (command === 'fleet') {

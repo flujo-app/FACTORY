@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -71,22 +71,55 @@ test('objective gates: a failing gate sends the work back to its builder', async
   assert.ok((await f.builder('factory_workflow', { action: 'next' })).actions.length > 0, 'the builder has work again');
 });
 
-test('objective gates: a hand-in never carries the board\'s own folders, and a gate sees only the handed-in files', async t => {
+test('objective gates: a hand-in never carries the board\'s own files, and a gate sees only the handed-in files', async t => {
   const f = await team(t, 'factory-objective-gates-own-folders-');
-  // The gate passes only when the page is the one and only file it was given.
-  const alone = { id: 'only-the-page', command: '$node', args: ['-e', "if(require('fs').readdirSync('.').join()!=='index.html')process.exit(1)"], adapter: 'exit-code', scope: 'development' };
+  // The gate passes only when it was given exactly the work: the page, and the work's own folder that happens to
+  // share its name with one of the board's.
+  const exactly = 'index.html,src,src/workflow-runs,src/workflow-runs/list.js';
+  const alone = { id: 'only-the-work', command: '$node', args: ['-e', `const p=require('path');const all=require('fs').readdirSync('.',{recursive:true}).map(x=>x.split(p.sep).join('/')).sort().join();if(all!=='${exactly}'){console.error(all);process.exit(1)}`], adapter: 'exit-code', scope: 'development' };
   await f.root('factory_assign', { taskId: 'page', assignee: 'builder', problem: 'Write the page', acceptance: 'It says hello', verificationPolicy: { mode: 'objective' }, gates: [gate, alone] });
-  // Old gate runs and other hand-ins sit in the shared folder; naming them hands in nothing of theirs.
+  // The shared folder holds the board, old gate runs, other hand-ins and worker logs next to the work.
   mkdirSync(join(f.dir, 'workflow-runs', 'old-run', 'candidate'), { recursive: true });
   writeFileSync(join(f.dir, 'workflow-runs', 'old-run', 'candidate', 'index.html'), '<p>old</p>');
   mkdirSync(join(f.dir, 'candidate-captures', 'someone'), { recursive: true });
   writeFileSync(join(f.dir, 'candidate-captures', 'someone', 'note.json'), '{}');
+  mkdirSync(join(f.dir, 'team.sqlite.workers'), { recursive: true });
+  writeFileSync(join(f.dir, 'team.sqlite.workers', 'builder.log'), 'log');
+  mkdirSync(join(f.dir, 'src', 'workflow-runs'), { recursive: true });
+  writeFileSync(join(f.dir, 'src', 'workflow-runs', 'list.js'), 'export const runs = [];');
   writeFileSync(join(f.dir, 'index.html'), '<p>hello</p>');
-  await f.builder('factory_submit_workspace', { taskId: 'page', submissionId: 'page-1', paths: ['index.html', 'workflow-runs', 'candidate-captures'], summary: 'The page.' });
+  // The whole folder is handed in, while the board is open in three processes.
+  await f.builder('factory_submit_workspace', { taskId: 'page', submissionId: 'page-1', paths: ['.'], summary: 'The page.' });
   await f.reviewer('factory_review', { candidateId: 'page-1', accepted: true, rationale: 'Reads well.' });
-  for (const gateId of ['says-hello', 'only-the-page']) {
+  for (const gateId of ['says-hello', 'only-the-work']) {
     const run = await f.root('factory_verification', { action: 'run', candidateId: 'page-1', gateId });
     assert.equal(run.result.outcome, 'passed', `${gateId}: ${run.result.reason}`);
   }
   assert.equal((await f.root('factory_workflow', { action: 'get', taskId: 'page' })).status, 'accepted');
+});
+
+test('objective gates: a check that is refused, or only started, leaves no copy of the handed-in files behind', async t => {
+  const f = await team(t, 'factory-objective-gates-refused-');
+  const live = { ...gate, id: 'live-check', scope: 'live' };
+  await f.root('factory_assign', { taskId: 'page', assignee: 'builder', problem: 'Write the page', acceptance: 'It says hello', verificationPolicy: { mode: 'objective' }, gates: [gate, live] });
+  assert.equal(await handIn(f, '<p>hello</p>', 'page-1'), 'verification');
+  const runs = join(f.dir, 'workflow-runs');
+  // The supervisor may not run a live check: refused, and no copy is left in the shared folder.
+  await assert.rejects(f.root('factory_verification', { action: 'run', candidateId: 'page-1', gateId: 'live-check' }), /authorization/);
+  assert.ok(!existsSync(join(runs, gateRunId('page-1', 'live-check'), 'candidate')), 'no copy is left after a refusal');
+  // A leftover copy someone changed is never trusted: the next attempt copies the handed-in files afresh.
+  const id = gateRunId('page-1', 'says-hello');
+  mkdirSync(join(runs, id, 'candidate'), { recursive: true });
+  writeFileSync(join(runs, id, 'candidate', 'index.html'), '<p>changed</p>');
+  mkdirSync(join(runs, id, 'candidate.123.456'), { recursive: true });
+  let state = await f.root('factory_verification', { action: 'start', candidateId: 'page-1', gateId: 'says-hello' });
+  for (let i = 0; i < 300 && state.status !== 'completed'; i++) {
+    await new Promise(done => setTimeout(done, 100));
+    state = await f.root('factory_verification', { action: 'reconcile', candidateId: 'page-1', gateId: 'says-hello' });
+  }
+  assert.deepEqual([state.status, state.result.outcome], ['completed', 'passed']);
+  assert.deepEqual(readdirSync(join(runs, id)).filter(name => name.startsWith('candidate') || ['s', 'h', 'hooks'].includes(name)), [], 'every copy is gone once the result is in');
+  // Asking to start it again picks up the result and makes no new copy.
+  assert.equal((await f.root('factory_verification', { action: 'start', candidateId: 'page-1', gateId: 'says-hello' })).status, 'completed');
+  assert.ok(!existsSync(join(runs, id, 'candidate')));
 });
