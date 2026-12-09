@@ -46,9 +46,12 @@ def main():
     p.add_argument('--budget-usd', type=float, default=25.0)
     p.add_argument('--max-model-len', type=int, default=0, help='server context length (default: the setting\'s own)')
     p.add_argument('--out', default=str(HERE / 'results'))
+    p.add_argument('--weights', default='', help="Qwen's FP8 (default), 'bf16' for Qwen's BF16, or a folder "
+                   'in the weights volume (quant/nvfp4-experts) or the test volume (community/<name>)')
     p.add_argument('rest', nargs=argparse.REMAINDER)
     a = p.parse_args()
     rest = a.rest[1:] if a.rest[:1] == ['--'] else a.rest
+    weights = qb.weights_option(a.weights)
     cfg = dict(SETTINGS[a.setting])
     if a.max_model_len:
         args = list(cfg['args'])
@@ -69,7 +72,7 @@ def main():
     with qb.app.run():
         bench = qb.Bench()
         log(f'{a.name}: starting vLLM ({a.setting}) and the client')
-        started = bench.client_start.remote(a.name, cfg['args'], cfg.get('env', {}), files, argv)
+        started = bench.client_start.remote(a.name, cfg['args'], cfg.get('env', {}), files, argv, weights=weights)
         log(f'{a.name}: {json.dumps(started)[:600]}')
         polled = {}
         if started.get('client') == 'running':
@@ -93,7 +96,8 @@ def main():
             pass
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    record = {'name': a.name, 'setting': a.setting, 'config': cfg, 'client_args': rest, 'start': started,
+    record = {'name': a.name, 'setting': a.setting, 'weights': qb.weights_label(weights), 'config': cfg, 'client_args': rest,
+              'start': started,
               'final': polled}
     (out / f'{time.strftime("%Y%m%d-%H%M%S")}-{a.name}.json').write_text(json.dumps(record, indent=1))
     log('done')

@@ -103,6 +103,8 @@ def main():
     p.add_argument('--levels', default='')
     p.add_argument('--budget-usd', type=float, default=40.0, help='stop before starting a setting past this')
     p.add_argument('--out', default=str(HERE / 'results'))
+    p.add_argument('--weights', default='', help="Qwen's FP8 (default), 'bf16' for Qwen's BF16, or a folder "
+                   'in the weights volume (quant/nvfp4-experts) or the test volume (community/<name>)')
     a = p.parse_args()
     if a.list or not a.names:
         print('\n'.join(f'{k}: {v}' for k, v in CONFIGS.items()))
@@ -118,6 +120,7 @@ def main():
         sys.exit(f'unknown settings: {unknown}')
     out_dir = pathlib.Path(a.out)
     out_dir.mkdir(parents=True, exist_ok=True)
+    weights = qb.weights_option(a.weights)
     began = time.monotonic()
 
     def cost():
@@ -138,22 +141,23 @@ def main():
             log(f'{name}: starting vLLM')
             t = time.monotonic()
             try:
-                started = bench.start.remote(name, cfg['args'], cfg.get('env', {}))
+                started = bench.start.remote(name, cfg['args'], cfg.get('env', {}), bf16=weights)
             except Exception as error:  # noqa: BLE001 - one bad setting must not end the sweep
                 started = {'ok': False, 'error': f'{type(error).__name__}: {error}'}
             log(f'{name}: start {"ok" if started.get("ok") else "FAILED"} in {time.monotonic() - t:.0f}s '
                 f'({started.get("startup_s")}s vLLM)')
-            record = {'name': name, 'config': cfg, 'levels': levels, 'start': started}
+            record = {'name': name, 'weights': qb.weights_label(weights), 'config': cfg, 'levels': levels, 'start': started}
             if started.get('ok'):
                 try:
-                    record['run'] = bench.run.remote(name, cfg['args'], cfg.get('env', {}), levels=levels,
-                                                     repeats=a.repeats)
+                    record['run'] = bench.run.remote(name, cfg['args'], cfg.get('env', {}), bf16=weights,
+                                                     levels=levels, repeats=a.repeats)
                 except Exception as error:  # noqa: BLE001
                     record['run'] = {'error': f'{type(error).__name__}: {error}'}
             else:
                 print(started.get('log_tail', '')[-4000:], flush=True)
             stamp = time.strftime('%Y%m%d-%H%M%S')
-            (out_dir / f'{stamp}-{name}.json').write_text(json.dumps(record, indent=1))
+            tag = '' if weights is False else '-' + qb.weights_label(weights).split('/')[-1]
+            (out_dir / f'{stamp}-{name}{tag}.json').write_text(json.dumps(record, indent=1))
             result = (record.get('run') or {}).get('result') or {}
             line = {lv['concurrency']: lv['pooled_tok_s'] for lv in result.get('levels', [])}
             md = (record.get('run') or {}).get('metrics_delta') or {}

@@ -1,0 +1,438 @@
+{
+ "name": "mtp1+seq1024+fp16sr+autotune+bt32k+rust",
+ "weights": "fp8",
+ "config": {
+  "args": [
+   "--tensor-parallel-size",
+   "1",
+   "--max-model-len",
+   "16384",
+   "--gpu-memory-utilization",
+   "0.90",
+   "--kv-cache-dtype",
+   "nvfp4",
+   "--attention-config.indexer_kv_dtype",
+   "fp8",
+   "--no-enable-prefix-caching",
+   "--language-model-only",
+   "--max-num-seqs",
+   "1024",
+   "--max-num-batched-tokens",
+   "32768",
+   "--async-scheduling",
+   "--speculative-config",
+   "{\"method\": \"mtp\", \"num_speculative_tokens\": 1, \"index_share_for_mtp_iteration\": true}",
+   "--mamba-ssm-cache-dtype",
+   "float16",
+   "--enable-mamba-cache-stochastic-rounding",
+   "--mamba-cache-philox-rounds",
+   "5"
+  ],
+  "levels": [
+   256,
+   512,
+   768,
+   1024
+  ],
+  "env": {
+   "VLLM_USE_RUST_FRONTEND": "1"
+  }
+ },
+ "levels": [
+  1,
+  256,
+  512,
+  768,
+  1024
+ ],
+ "start": {
+  "ok": true,
+  "startup_s": 225.1,
+  "cmd": [
+   "vllm",
+   "serve",
+   "/__modal/volumes/vo-rjFp4HCYdUARa7PWa48Lcx/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/96ea0a8503cae69ab63ba4710bce595e50d2998e",
+   "--served-model-name",
+   "qwen4-35b-a3b",
+   "--host",
+   "127.0.0.1",
+   "--port",
+   "8000",
+   "--trust-remote-code",
+   "--seed",
+   "1234",
+   "--tensor-parallel-size",
+   "1",
+   "--max-model-len",
+   "16384",
+   "--gpu-memory-utilization",
+   "0.90",
+   "--kv-cache-dtype",
+   "nvfp4",
+   "--attention-config.indexer_kv_dtype",
+   "fp8",
+   "--no-enable-prefix-caching",
+   "--language-model-only",
+   "--max-num-seqs",
+   "1024",
+   "--max-num-batched-tokens",
+   "32768",
+   "--async-scheduling",
+   "--speculative-config",
+   "{\"method\": \"mtp\", \"num_speculative_tokens\": 1, \"index_share_for_mtp_iteration\": true}",
+   "--mamba-ssm-cache-dtype",
+   "float16",
+   "--enable-mamba-cache-stochastic-rounding",
+   "--mamba-cache-philox-rounds",
+   "5"
+  ]
+ },
+ "run": {
+  "name": "mtp1+seq1024+fp16sr+autotune+bt32k+rust",
+  "args": [
+   "--tensor-parallel-size",
+   "1",
+   "--max-model-len",
+   "16384",
+   "--gpu-memory-utilization",
+   "0.90",
+   "--kv-cache-dtype",
+   "nvfp4",
+   "--attention-config.indexer_kv_dtype",
+   "fp8",
+   "--no-enable-prefix-caching",
+   "--language-model-only",
+   "--max-num-seqs",
+   "1024",
+   "--max-num-batched-tokens",
+   "32768",
+   "--async-scheduling",
+   "--speculative-config",
+   "{\"method\": \"mtp\", \"num_speculative_tokens\": 1, \"index_share_for_mtp_iteration\": true}",
+   "--mamba-ssm-cache-dtype",
+   "float16",
+   "--enable-mamba-cache-stochastic-rounding",
+   "--mamba-cache-philox-rounds",
+   "5"
+  ],
+  "env": {
+   "VLLM_USE_RUST_FRONTEND": "1"
+  },
+  "bf16": false,
+  "started": {
+   "ok": true,
+   "reused": true
+  },
+  "bench_s": 164.1,
+  "result": {
+   "base": "http://127.0.0.1:8000",
+   "input_len": 512,
+   "output_len": 512,
+   "temperature": 0.0,
+   "levels": [
+    {
+     "concurrency": 1,
+     "runs": [
+      {
+       "concurrency": 1,
+       "ok": 1,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 1,
+       "wall_s": 1.096,
+       "output_tokens": 512,
+       "agg_tok_s": 467.0,
+       "steady_tok_s": 481.7,
+       "ttft_p50_s": 0.033,
+       "ttft_p90_s": 0.033,
+       "stream_tok_s_p50": 480.7,
+       "stream_tok_s_p10": 480.7
+      },
+      {
+       "concurrency": 1,
+       "ok": 1,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 1,
+       "wall_s": 1.072,
+       "output_tokens": 512,
+       "agg_tok_s": 477.7,
+       "steady_tok_s": 493.2,
+       "ttft_p50_s": 0.034,
+       "ttft_p90_s": 0.034,
+       "stream_tok_s_p50": 492.2,
+       "stream_tok_s_p10": 492.2
+      },
+      {
+       "concurrency": 1,
+       "ok": 1,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 1,
+       "wall_s": 1.062,
+       "output_tokens": 512,
+       "agg_tok_s": 482.0,
+       "steady_tok_s": 497.8,
+       "ttft_p50_s": 0.034,
+       "ttft_p90_s": 0.034,
+       "stream_tok_s_p50": 496.8,
+       "stream_tok_s_p10": 496.8
+      }
+     ],
+     "agg_tok_s_min": 467.0,
+     "agg_tok_s_max": 482.0,
+     "pooled_tok_s": 475.5,
+     "median_tok_s": 477.7
+    },
+    {
+     "concurrency": 256,
+     "runs": [
+      {
+       "concurrency": 256,
+       "ok": 256,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 256,
+       "wall_s": 6.132,
+       "output_tokens": 131072,
+       "agg_tok_s": 21374.2,
+       "steady_tok_s": 27106.4,
+       "ttft_p50_s": 0.992,
+       "ttft_p90_s": 1.179,
+       "stream_tok_s_p50": 100.9,
+       "stream_tok_s_p10": 93.0
+      },
+      {
+       "concurrency": 256,
+       "ok": 256,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 256,
+       "wall_s": 6.093,
+       "output_tokens": 131072,
+       "agg_tok_s": 21513.0,
+       "steady_tok_s": 27027.5,
+       "ttft_p50_s": 0.723,
+       "ttft_p90_s": 1.155,
+       "stream_tok_s_p50": 101.0,
+       "stream_tok_s_p10": 93.2
+      },
+      {
+       "concurrency": 256,
+       "ok": 256,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 256,
+       "wall_s": 6.08,
+       "output_tokens": 131072,
+       "agg_tok_s": 21559.2,
+       "steady_tok_s": 27082.6,
+       "ttft_p50_s": 0.72,
+       "ttft_p90_s": 1.157,
+       "stream_tok_s_p50": 101.5,
+       "stream_tok_s_p10": 93.4
+      }
+     ],
+     "agg_tok_s_min": 21374.2,
+     "agg_tok_s_max": 21559.2,
+     "pooled_tok_s": 21481.3,
+     "median_tok_s": 21513.0
+    },
+    {
+     "concurrency": 512,
+     "runs": [
+      {
+       "concurrency": 512,
+       "ok": 512,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 512,
+       "wall_s": 9.807,
+       "output_tokens": 262144,
+       "agg_tok_s": 26730.9,
+       "steady_tok_s": 35329.1,
+       "ttft_p50_s": 1.575,
+       "ttft_p90_s": 2.326,
+       "stream_tok_s_p50": 62.9,
+       "stream_tok_s_p10": 57.1
+      },
+      {
+       "concurrency": 512,
+       "ok": 512,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 512,
+       "wall_s": 9.829,
+       "output_tokens": 262144,
+       "agg_tok_s": 26669.5,
+       "steady_tok_s": 35255.6,
+       "ttft_p50_s": 1.579,
+       "ttft_p90_s": 2.305,
+       "stream_tok_s_p50": 63.1,
+       "stream_tok_s_p10": 57.2
+      },
+      {
+       "concurrency": 512,
+       "ok": 512,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 512,
+       "wall_s": 9.845,
+       "output_tokens": 262144,
+       "agg_tok_s": 26625.8,
+       "steady_tok_s": 35144.5,
+       "ttft_p50_s": 1.576,
+       "ttft_p90_s": 2.304,
+       "stream_tok_s_p50": 62.8,
+       "stream_tok_s_p10": 56.9
+      }
+     ],
+     "agg_tok_s_min": 26625.8,
+     "agg_tok_s_max": 26730.9,
+     "pooled_tok_s": 26675.9,
+     "median_tok_s": 26669.5
+    },
+    {
+     "concurrency": 768,
+     "runs": [
+      {
+       "concurrency": 768,
+       "ok": 768,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 768,
+       "wall_s": 13.766,
+       "output_tokens": 393216,
+       "agg_tok_s": 28565.2,
+       "steady_tok_s": 38292.7,
+       "ttft_p50_s": 2.178,
+       "ttft_p90_s": 3.33,
+       "stream_tok_s_p50": 44.8,
+       "stream_tok_s_p10": 40.4
+      },
+      {
+       "concurrency": 768,
+       "ok": 768,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 768,
+       "wall_s": 13.768,
+       "output_tokens": 393216,
+       "agg_tok_s": 28560.6,
+       "steady_tok_s": 38318.1,
+       "ttft_p50_s": 2.178,
+       "ttft_p90_s": 3.332,
+       "stream_tok_s_p50": 44.9,
+       "stream_tok_s_p10": 40.4
+      },
+      {
+       "concurrency": 768,
+       "ok": 768,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 768,
+       "wall_s": 13.802,
+       "output_tokens": 393216,
+       "agg_tok_s": 28490.8,
+       "steady_tok_s": 38308.7,
+       "ttft_p50_s": 2.183,
+       "ttft_p90_s": 3.336,
+       "stream_tok_s_p50": 44.7,
+       "stream_tok_s_p10": 40.3
+      }
+     ],
+     "agg_tok_s_min": 28490.8,
+     "agg_tok_s_max": 28565.2,
+     "pooled_tok_s": 28538.0,
+     "median_tok_s": 28560.6
+    },
+    {
+     "concurrency": 1024,
+     "runs": [
+      {
+       "concurrency": 1024,
+       "ok": 1024,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 1024,
+       "wall_s": 17.523,
+       "output_tokens": 524288,
+       "agg_tok_s": 29919.3,
+       "steady_tok_s": 40578.0,
+       "ttft_p50_s": 2.756,
+       "ttft_p90_s": 4.514,
+       "stream_tok_s_p50": 35.2,
+       "stream_tok_s_p10": 31.6
+      },
+      {
+       "concurrency": 1024,
+       "ok": 1024,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 1024,
+       "wall_s": 17.564,
+       "output_tokens": 524288,
+       "agg_tok_s": 29850.9,
+       "steady_tok_s": 40539.6,
+       "ttft_p50_s": 2.788,
+       "ttft_p90_s": 4.553,
+       "stream_tok_s_p50": 35.2,
+       "stream_tok_s_p10": 31.6
+      },
+      {
+       "concurrency": 1024,
+       "ok": 1024,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 1024,
+       "wall_s": 17.62,
+       "output_tokens": 524288,
+       "agg_tok_s": 29754.7,
+       "steady_tok_s": 40471.9,
+       "ttft_p50_s": 2.807,
+       "ttft_p90_s": 4.611,
+       "stream_tok_s_p50": 35.1,
+       "stream_tok_s_p10": 31.6
+      }
+     ],
+     "agg_tok_s_min": 29754.7,
+     "agg_tok_s_max": 29919.3,
+     "pooled_tok_s": 29841.7,
+     "median_tok_s": 29850.9
+    }
+   ],
+   "prompt_build_s": 0.5
+  },
+  "quality": {
+   "modes": {
+    "direct": {
+     "pass": 72,
+     "of": 72,
+     "fails": [],
+     "mean_tokens": 4.3
+    },
+    "thinking": {
+     "pass": 72,
+     "of": 72,
+     "fails": [],
+     "mean_tokens": 28.0
+    }
+   }
+  },
+  "metrics_delta": {
+   "vllm:kv_cache_usage_perc": 0.0,
+   "vllm:num_preemptions_total": 0.0,
+   "vllm:prompt_tokens_cached_by_source_total": 0.0,
+   "vllm:spec_decode_num_drafts_total": 2341799.0,
+   "vllm:spec_decode_num_draft_tokens_total": 2341799.0,
+   "vllm:spec_decode_num_accepted_tokens_total": 1783273.0,
+   "vllm:spec_decode_num_accepted_tokens_per_pos_total": 1783273.0,
+   "vllm:prompt_tokens_total": 4720640.0,
+   "vllm:prompt_tokens_by_source_total": 4720640.0,
+   "vllm:prompt_tokens_cached_total": 0.0,
+   "vllm:generation_tokens_total": 4130432.0
+  },
+  "loadgen_stderr_tail": "warm C=1: 216.9 tok/s, errors 0\nC=1 run 1: 467.0 tok/s agg, 481.7 steady, ttft p50 0.033s, stream p50 480.7, exact 1/1, errors 0\nC=1 run 2: 477.7 tok/s agg, 493.2 steady, ttft p50 0.034s, stream p50 492.2, exact 1/1, errors 0\nC=1 run 3: 482.0 tok/s agg, 497.8 steady, ttft p50 0.034s, stream p50 496.8, exact 1/1, errors 0\nwarm C=256: 13004.6 tok/s, errors 0\nC=256 run 1: 21374.2 tok/s agg, 27106.4 steady, ttft p50 0.992s, stream p50 100.9, exact 256/256, errors 0\nC=256 run 2: 21513.0 tok/s agg, 27027.5 steady, ttft p50 0.723s, stream p50 101.0, exact 256/256, errors 0\nC=256 run 3: 21559.2 tok/s agg, 27082.6 steady, ttft p50 0.72s, stream p50 101.5, exact 256/256, errors 0\nwarm C=512: 16188.1 tok/s, errors 0\nC=512 run 1: 26730.9 tok/s agg, 35329.1 steady, ttft p50 1.575s, stream p50 62.9, exact 512/512, errors 0\nC=512 run 2: 26669.5 tok/s agg, 35255.6 steady, ttft p50 1.579s, stream p50 63.1, exact 512/512, errors 0\nC=512 run 3: 26625.8 tok/s agg, 35144.5 steady, ttft p50 1.576s, stream p50 62.8, exact 512/512, errors 0\nwarm C=768: 16679.8 tok/s, errors 0\nC=768 run 1: 28565.2 tok/s agg, 38292.7 steady, ttft p50 2.178s, stream p50 44.8, exact 768/768, errors 0\nC=768 run 2: 28560.6 tok/s agg, 38318.1 steady, ttft p50 2.178s, stream p50 44.9, exact 768/768, errors 0\nC=768 run 3: 28490.8 tok/s agg, 38308.7 steady, ttft p50 2.183s, stream p50 44.7, exact 768/768, errors 0\nwarm C=1024: 0.0 tok/s, errors 0\nC=1024 run 1: 29919.3 tok/s agg, 40578.0 steady, ttft p50 2.756s, stream p50 35.2, exact 1024/1024, errors 0\nC=1024 run 2: 29850.9 tok/s agg, 40539.6 steady, ttft p50 2.788s, stream p50 35.2, exact 1024/1024, errors 0\nC=1024 run 3: 29754.7 tok/s agg, 40471.9 steady, ttft p50 2.807s, stream p50 35.1, exact 1024/1024, errors 0\n",
+  "gpu": "NVIDIA B300 SXM6 AC, 247601 MiB, 275040 MiB, 629.49 W, 2032 MHz"
+ }
+}
