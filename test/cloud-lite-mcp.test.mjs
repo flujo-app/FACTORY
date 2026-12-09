@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateCloudLitePlan, secret } from '../src/cloud-lite/protocol.mjs';
 import { validateMcpServers, validateMcpSecrets, resolveMcpServers, MCP_SERVER_LIMIT } from '../src/cloud-lite/mcp-servers.mjs';
-import { nativeAgentConfig } from '../src/cloud-lite/runtime.mjs';
+import { boardServer, nativeAgentConfig } from '../src/cloud-lite/runtime.mjs';
+import { boardToolList } from '../src/cloud-lite/mcp.mjs';
+import { workflowTools } from '../src/workflows/tools.mjs';
 import { ClaudeSessionDriver } from '../src/cloud-lite/claude-driver.mjs';
 import { ClaudeSubscriptionBroker, FactoryCloudLiteFleet } from '../src/cloud-lite/fleet.mjs';
 import { tempDir } from './support/temp-dir.mjs';
@@ -182,4 +184,22 @@ test('a fleet checks MCP keys before it creates anything and stages them only as
   const plainCalls = [];
   await fleetFor(plainCalls).deploy(base(), { image });
   assert.equal('mcpSecrets' in JSON.parse(Buffer.from(plainCalls.find(call => call.args[0] === 'secrets').input.trim().split('=').slice(1).join('='), 'base64').toString()), false);
+});
+
+test('a baseline fleet lists only the board tools it can use, with the statuses and message shape spelled out', () => {
+  const names = list => list.map(tool => tool.name);
+  const baseline = names(boardToolList('baseline'));
+  for (const tool of [...names(workflowTools), 'factory_submit_workspace']) assert.equal(baseline.includes(tool), false, tool);
+  for (const tool of ['factory_identity', 'factory_status', 'factory_claim', 'factory_task_update', 'factory_message', 'factory_inbox', 'factory_checkpoint']) assert.ok(baseline.includes(tool), tool);
+  for (const profile of ['verified-v1', undefined]) {
+    assert.ok(names(boardToolList(profile)).includes('factory_assign'), String(profile));
+    assert.ok(names(boardToolList(profile)).includes('factory_submit_workspace'), String(profile));
+  }
+  const schema = name => boardToolList('baseline').find(tool => tool.name === name).inputSchema;
+  assert.deepEqual(schema('factory_task_update').properties.status.enum, ['claimed', 'running', 'review', 'ready', 'merged', 'closed', 'failed', 'held', 'released']);
+  assert.deepEqual(schema('factory_message').required, ['recipient', 'message']);
+  // Every agent's board server is told its fleet's profile.
+  const server = (workflow) => boardServer({ proxy: 'proxy.mjs', url: 'http://board', token: 'agent-board-token', plan: validateCloudLitePlan(base({ workerProgram: 'codex', ...(workflow ? { workflow, agentsPerMachine: 3 } : {}) })), command: 'node' });
+  assert.deepEqual(server(), { command: 'node', args: ['proxy.mjs'], env: { FACTORY_BOARD_URL: 'http://board', FACTORY_BOARD_TOKEN: 'agent-board-token', FACTORY_WORKFLOW_PROFILE: 'baseline' } });
+  assert.equal(server('verified-v1').env.FACTORY_WORKFLOW_PROFILE, 'verified-v1');
 });

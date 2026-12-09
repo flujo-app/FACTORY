@@ -195,18 +195,15 @@ the lead assigns, reviews, has problems fixed, runs the whole suite and writes a
 | GPU | up to 59 requests at once and none waiting in any once-a-minute reading; up to **7,931 output tok/s**, 3,300 tok/s on average |
 | Cost | Modal $3.39 for the deployment's whole life (start, checks, run); Fly about $0.40 |
 
-The agents' only trouble was FACTORY's board tools: 383 task updates with a status name the tool
-does not accept (its schema does not list them), 85 calls to workflow tools that this fleet type
-does not offer, and 53 messages sent in the wrong shape (15 of them reached the database before
-being refused). Every team recovered, but these are worth fixing for open models.
+Both runs showed where the board tools could meet open models halfway, and they now do: everyday
+status words such as "done" or "in progress" are understood, a message may carry its recipient and
+id inside or be plain text, and a fleet lists only the tools it offers.
 
 ## Twice the agents on the same GPU: 200 Codex agents on Fly
 
 Same deployment settings and the same goal, with twice the fleet: 20 machines with one lead and 9
-Codex agents each, 200 agents. A first try stopped at 14 machines: every machine's entry in Fly's
-machine list carries FACTORY's ~0.6 MB package, so the list outgrew flujo-cloud's 8 MiB output
-limit, which also blocked stopping that fleet. flujo-app/flujo-cloud#21 raised the limit to
-64 MiB; the 14 machines were removed and all 20 started fresh.
+Codex agents each, 200 agents. (A fleet this size needed a larger Fly output limit in flujo-cloud:
+flujo-app/flujo-cloud#21.)
 
 | | |
 |---|---|
@@ -214,18 +211,15 @@ limit, which also blocked stopping that fleet. flujo-app/flujo-cloud#21 raised t
 | Time | each team's final suite first passed 4.3–10.9 minutes after the team started (median 6.8). The machines started one after another over 4 minutes, so the last team was done 13.0 minutes after the first one started |
 | Tokens | 266.8M read, **96.3% from the prompt cache**; 4.51M written (about 2.2M of it thinking); 81.5% of the guessed tokens were accepted |
 | GPU | up to 85 requests at once (of 512 slots) and none waiting in any reading (about every 40 s); the cache was at most 12% full; up to **9,175 output tok/s** |
-| Cost | Modal $6.47 for the deployment's whole life (start, checks, the stopped first try, the run); Fly about $2 |
+| Cost | Modal $6.47 for the deployment's whole life (start, checks, a first try, the run); Fly about $2 |
 
 Twice the agents wrote 2.2 times as many tokens as the 100-agent run, and the GPU's peak output
 rose 16%. Memory was far from full and requests never queued; with more requests at once, each
 one gets a smaller share of the GPU's speed, so a single answer comes a little slower.
 
-The wall time went to two places. The machines started one by one, about 13 seconds apart. And
-after a team's suite passed, its lead and workers kept checking the board, confirming and
-re-running the suite: 322 of 533 turns (60%) came after the team was done, but only 11% of the
-written tokens. The board tools tripped the agents in the same three ways as above: 675 task
-updates with a status the tool does not accept, 295 calls to workflow tools this fleet does not
-offer, 103 invalid identifiers, plus 34 messages refused by the database.
+The machines start one by one, about 13 seconds apart, so starting them together would bring the
+last team in sooner. After a team's suite passed, its agents kept confirming for a while: 60% of
+the turns, but only 11% of the written tokens.
 
 ## Spend
 

@@ -16,6 +16,28 @@ function decodeNativeFailure(value) {
     ...(Number.isSafeInteger(failure.errorCode) && Math.abs(failure.errorCode) <= 1000000 ? { errorCode: failure.errorCode } : {}) };
 }
 
+// The statuses work can have. Agents, open models above all, also use everyday words for them; those are read as the
+// matching status instead of being refused, and anything else is refused with the list of valid ones.
+export const TASK_STATUSES = ['claimed', 'running', 'review', 'ready', 'merged', 'closed', 'failed', 'held', 'released'];
+const STATUS_WORDS = {
+  assigned: 'claimed', accepted_assignment: 'claimed',
+  in_progress: 'running', inprogress: 'running', progress: 'running', active: 'running', working: 'running', started: 'running', wip: 'running', doing: 'running',
+  in_review: 'review', reviewing: 'review', submitted: 'review', awaiting_review: 'review', pending_review: 'review', needs_review: 'review',
+  approved: 'ready', accepted: 'ready',
+  done: 'closed', complete: 'closed', completed: 'closed', finished: 'closed', resolved: 'closed', delivered: 'closed', verified: 'closed',
+  waiting: 'held', blocked: 'held', paused: 'held', on_hold: 'held',
+  error: 'failed', errored: 'failed', failure: 'failed',
+  release: 'released', unclaimed: 'released', abandoned: 'released',
+};
+export function taskStatus(value) {
+  const word = typeof value === 'string' ? value.trim().toLowerCase().replace(/[\s-]+/g, '_') : '';
+  const status = TASK_STATUSES.includes(word) ? word : STATUS_WORDS[word];
+  if (!status) throw new TypeError(`Invalid task status${word ? ` "${String(value).slice(0, 40)}"` : ''}. Use one of: ${TASK_STATUSES.join(', ')}.`);
+  return status;
+}
+const RESOURCE = /^(task|pr|issue|review):[\w./:-]+$/;
+const MESSAGE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+
 export class CloudLiteBoard {
   constructor(database, { plan, credentials, operatorToken } = {}) {
     this.control = new FactoryControl(database);
@@ -173,9 +195,30 @@ export class CloudLiteBoard {
     if (name === 'factory_identity') return actor;
     if (name === 'factory_inbox') return { messages: this.control.inbox(actor.id) };
     if (name === 'factory_message') {
-      const recipient = this.db.prepare('SELECT id,machine,role FROM cloud_lite_agents WHERE id=?').get(args.recipient);
-      if (!recipient || !canMessage(actor, recipient)) throw Object.assign(new Error('Messages must follow the machine/orchestrator communication policy.'), { code: 'MESSAGE_SCOPE' });
-      return this.control.sendMessage({ sender: actor.id, messageId: args.messageId, recipient: recipient.id, payload: args.message });
+      // Open models often put the recipient or message id inside the message, send plain text, or name the lead by role.
+      const nested = args.message && typeof args.message === 'object' && !Array.isArray(args.message) ? args.message : {};
+      const named = args.recipient ?? nested.recipient ?? nested.to;
+      const recipient = this.recipient(actor, named);
+      if (!recipient) {
+        const team = this.db.prepare('SELECT id FROM cloud_lite_agents WHERE machine=? ORDER BY id').all(actor.machine).map(row => row.id);
+        throw Object.assign(new TypeError(`Unknown recipient${typeof named === 'string' ? ` "${named.slice(0, 60)}"` : ''}. Name an agent id; your team is ${team.join(', ')}.`), { code: 'MESSAGE_SCOPE' });
+      }
+      if (!canMessage(actor, recipient)) throw Object.assign(new Error('Messages must follow the machine/orchestrator communication policy.'), { code: 'MESSAGE_SCOPE' });
+      const payload = typeof args.message === 'string' ? { text: args.message } : args.message ?? {};
+      const given = args.messageId ?? nested.messageId ?? nested.id;
+      const cleaned = typeof given === 'string' ? given.replace(/[^a-zA-Z0-9_.-]+/g, '-').replace(/^[^a-zA-Z0-9]+/, '').slice(0, 128) : '';
+      // Without an id, the content names the message, so a retry of the same message is still recognised.
+      let messageId = MESSAGE_ID.test(cleaned) ? cleaned : `msg-${hash({ recipient: recipient.id, payload }).slice(0, 24)}`;
+      const send = () => this.control.sendMessage({ sender: actor.id, messageId, recipient: recipient.id, payload });
+      let result;
+      try { result = send(); }
+      catch (error) {
+        // An id reused for a different message: give this message its own id instead of refusing it.
+        if (error.code !== 'CONFLICT') throw error;
+        messageId = `${messageId.slice(0, 111)}.${hash(payload).slice(0, 16)}`;
+        result = send();
+      }
+      return messageId === given ? result : { ...result, messageId };
     }
     if (name === 'factory_claim') {
       if (typeof args.resource !== 'string' || !/^(task|pr|issue|review):[\w./:-]+$/.test(args.resource)) throw new TypeError('Use a stable task:, pr:, issue:, or review: resource identity.');
@@ -187,11 +230,24 @@ export class CloudLiteBoard {
       });
     }
     if (name === 'factory_task_update') {
-      const claim = this.db.prepare('SELECT * FROM cloud_lite_claims WHERE resource=?').get(args.resource);
-      if (!claim || claim.machine !== actor.machine || actor.id !== claim.owner && actor.role !== 'orchestrator') throw new Error('Only the assigned owner or its orchestrator can update work.');
-      if (!['claimed', 'running', 'review', 'ready', 'merged', 'closed', 'failed', 'held'].includes(args.status)) throw new TypeError('Invalid task status.');
-      this.db.prepare('UPDATE cloud_lite_claims SET status=?,details=?,updated=? WHERE resource=?').run(args.status, JSON.stringify(args.details ?? {}), Date.now(), args.resource);
-      return { recorded: true, provenance: 'agent-reported' };
+      if (typeof args.resource !== 'string' || !RESOURCE.test(args.resource)) throw new TypeError('Use a stable task:, pr:, issue:, or review: resource identity.');
+      const status = taskStatus(args.status);
+      const details = JSON.stringify(typeof args.details === 'string' ? { note: args.details } : args.details ?? {});
+      return this.control.transaction(() => {
+        const claim = this.db.prepare('SELECT * FROM cloud_lite_claims WHERE resource=?').get(args.resource);
+        if (!claim) {
+          // Reporting on work nobody has claimed yet claims it for the reporter's team, as factory_claim would.
+          if (status !== 'released') this.db.prepare('INSERT INTO cloud_lite_claims VALUES(?,?,?,?,?,?)').run(args.resource, actor.machine, actor.id, status, details, Date.now());
+          return { recorded: true, status, provenance: 'agent-reported' };
+        }
+        if (claim.machine !== actor.machine || actor.id !== claim.owner && actor.role !== 'orchestrator') {
+          throw new Error(`Only the assigned owner or its orchestrator can update work; ${args.resource} belongs to ${claim.owner}.`);
+        }
+        // Released work goes back to the pool, so another agent can claim it.
+        if (status === 'released') this.db.prepare('DELETE FROM cloud_lite_claims WHERE resource=?').run(args.resource);
+        else this.db.prepare('UPDATE cloud_lite_claims SET status=?,details=?,updated=? WHERE resource=?').run(status, details, Date.now(), args.resource);
+        return { recorded: true, status, provenance: 'agent-reported' };
+      });
     }
     if (name === 'factory_checkpoint') {
       this.control.heartbeat(actor.id);
@@ -274,6 +330,16 @@ export class CloudLiteBoard {
       .run(actor.id, commandId, threadId, turnId ?? null, threadStatus, turnStatus ?? null, eventSequence, Date.now());
     return { recorded: true };
   }
+  /** An agent id, also written as agent:<id>, or a role or machine name that stands for an orchestrator. */
+  recipient(actor, value) {
+    if (typeof value !== 'string') return null;
+    const name = value.trim().replace(/^(agent|cell):/i, '');
+    const lead = machine => this.db.prepare("SELECT id,machine,role FROM cloud_lite_agents WHERE machine=? AND role='orchestrator'").get(machine) ?? null;
+    if (/^(orchestrator|lead|leader|coordinator)$/i.test(name)) return lead(actor.machine);
+    const agent = this.db.prepare('SELECT id,machine,role FROM cloud_lite_agents WHERE id=?').get(name);
+    if (agent) return agent;
+    return /^m\d+$/.test(name) ? lead(name) : null;
+  }
   events(after = 0, through = Number.MAX_SAFE_INTEGER) {
     if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(through) || through < after) throw new TypeError('Select a bounded trace cursor and watermark.');
     const result = []; let bytes = 0;
@@ -295,11 +361,18 @@ export const cloudBoardTools = [
   ['factory_identity', 'Read your machine, agent identity and role.'],
   ['factory_status', 'Read fleet agents and shared work claims before choosing work.'],
   ['factory_claim', 'Atomically claim a task, issue, PR or review for your team; another team cannot duplicate it.', { resource: { type: 'string' } }, ['resource']],
-  ['factory_task_update', 'Record progress and evidence links for your assigned work.', { resource: { type: 'string' }, status: { type: 'string' }, details: { type: 'object' } }, ['resource', 'status']],
-  ['factory_message', 'Message your machine peers; only orchestrators may message other orchestrators.', { recipient: { type: 'string' }, messageId: { type: 'string' }, message: { type: 'object' } }, ['recipient', 'messageId', 'message']],
+  ['factory_task_update', 'Record progress and evidence links for your assigned work. Status: claimed, running, review, ready, merged or closed (done); failed or held when stuck; released gives the work back.', {
+    resource: { type: 'string', description: 'The task:, pr:, issue: or review: identity you claimed.' },
+    status: { type: 'string', enum: TASK_STATUSES }, details: { type: 'object' } }, ['resource', 'status']],
+  ['factory_message', 'Message your machine peers; only orchestrators may message other orchestrators.', {
+    recipient: { type: 'string', description: 'An agent id such as m0-a0; "orchestrator" means your own lead.' },
+    messageId: { type: 'string', description: 'Optional stable id, so a retry is not delivered twice.' },
+    message: { type: 'object', description: 'What to say, for example {"text": "..."}.' } }, ['recipient', 'message']],
   ['factory_inbox', 'Read messages addressed to your identity.'],
   ['factory_checkpoint', 'Record current activity. Native session identity is registered by the SDK.', { status: { type: 'string' } }],
   ['factory_validation_request', 'Request or read supervisor Windows/Linux local CI parity for an exact claimed Git revision before GitHub delivery.', { resource: { type: 'string' }, revision: { type: 'string' } }, ['resource','revision']],
   ['factory_cleanup', 'Delete task files/caches inside your own worktree through upstream FLUJO Bash MCP.', { paths: { type: 'array', items: { type: 'string' } } }, ['paths']],
 ].map(([name, description, properties = {}, required = []]) => ({ name, description,
   inputSchema: { type: 'object', properties, required, additionalProperties: false } })).concat(workflowTools);
+/** The board tools a fleet can use: a baseline fleet has no workflow engine, so its agents never see those tools. */
+export const baselineBoardTools = cloudBoardTools.filter(tool => !workflowTools.includes(tool));

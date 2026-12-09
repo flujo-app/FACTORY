@@ -1,16 +1,21 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { cloudBoardTools } from './board.mjs';
+import { baselineBoardTools, cloudBoardTools } from './board.mjs';
 import { cleanupCloudLitePaths } from './cleanup.mjs';
 import { candidateTool, submitWorkspaceCandidate } from '../workflows/candidate.mjs';
 import { createWorkflowClient } from '../workflows/client.mjs';
 import { resolve } from 'node:path';
 import { redact } from './protocol.mjs';
 
-export async function startCloudBoardMcp({ url = process.env.FACTORY_BOARD_URL, token = process.env.FACTORY_BOARD_TOKEN } = {}) {
+/** The tools an agent sees. A runtime that names no workflow profile (an older one) keeps the full list. */
+export function boardToolList(workflow) {
+  return workflow === 'baseline' ? [...baselineBoardTools] : [...cloudBoardTools, candidateTool];
+}
+
+export async function startCloudBoardMcp({ url = process.env.FACTORY_BOARD_URL, token = process.env.FACTORY_BOARD_TOKEN, workflow = process.env.FACTORY_WORKFLOW_PROFILE } = {}) {
   const server = new Server({ name: 'factory-board', version: '0.3.0' }, { capabilities: { tools: {} } });
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...cloudBoardTools,candidateTool] }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: boardToolList(workflow) }));
   server.setRequestHandler(CallToolRequestSchema, async request => {
     try {
       if(request.params.name===candidateTool.name){
