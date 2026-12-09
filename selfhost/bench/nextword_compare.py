@@ -36,7 +36,7 @@ def load(spec):
 
 
 # The records of 2026-12-09 predate the fingerprint; they all answered these prompts
-# (nextword_corpus.py on FACTORY 5cbb17e, Windows checkout).
+# (nextword_corpus.py on FACTORY 5cbb17e).
 FIRST_CORPUS = '44b848eee140b41668d9cfdfd161f0123702da5ccddf6fa67a5e184221f86aa1'
 
 

@@ -1,6 +1,6 @@
 {
  "date": "2026-12-09",
- "method": "selfhost/bench/nextword.py + nextword_compare.py; setting agents-base (no MTP, FP32 DeltaNet state unless named); 256 prompts from nextword_corpus.py on FACTORY at 5cbb17e (Windows checkout, CRLF); greedy, 320 tokens, top-20 log-probs",
+ "method": "selfhost/bench/nextword.py + nextword_compare.py; setting agents-base (no MTP, FP32 DeltaNet state unless named); 256 prompts from nextword_corpus.py on FACTORY at 5cbb17e; greedy, 320 tokens, top-20 log-probs",
  "records": {
   "bf16": "qwen4-bench-results volume kld/kld-bf16.json.gz",
   "fp8": "qwen4-bench-results volume kld/kld-fp32.json.gz",
