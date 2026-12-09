@@ -20,7 +20,7 @@ function fixture({ deployError, describeError, holdDescribe, workspace = 'fixtur
     if (args.at(-1)?.endsWith('deploy.py')) {
       const request = JSON.parse(options.input);
       appName = request.appName;
-      assert.match(appName, /^factory-(qwen|nemotron)-[a-f0-9]{12}$/);
+      assert.match(appName, /^factory-(qwen4|qwen|nemotron)-[a-f0-9]{12}$/);
       if (request.action === 'describe') {
         if (holdDescribe) return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true }));
         if (describeError) return { code: 1, stdout: JSON.stringify({ error: describeError }) };
@@ -73,11 +73,14 @@ function fixture({ deployError, describeError, holdDescribe, workspace = 'fixtur
 
 test('bundled profiles carry list-price estimates per running replica', () => {
   const profiles = Object.fromEntries(selfHostedProfiles().map(profile => [profile.id, profile]));
-  assert.deepEqual(Object.keys(profiles), ['nemotron', 'qwen']);
-  assert.equal(profiles.qwen.gpu, 'H100'); assert.equal(profiles.qwen.usdPerHour, 4.84); assert.equal(profiles.qwen.model, 'qwen3.8-27b');
-  assert.equal(profiles.nemotron.gpu, 'B300'); assert.equal(profiles.nemotron.usdPerHour, 8.43); assert.equal(profiles.nemotron.variant, 'mtp1');
+  assert.deepEqual(Object.keys(profiles), ['nemotron', 'qwen', 'qwen4']);
+  assert.equal(profiles.qwen.gpu, 'H100'); assert.equal(profiles.qwen.usdPerHour, 5.18); assert.equal(profiles.qwen.model, 'qwen3.8-27b');
+  assert.equal(profiles.nemotron.gpu, 'B300'); assert.equal(profiles.nemotron.usdPerHour, 10.33); assert.equal(profiles.nemotron.variant, 'mtp1');
   assert.ok(profiles.nemotron.variants.includes('fast'));
-  for (const profile of Object.values(profiles)) { assert.equal(profile.contextWindow, 262144); assert.equal(profile.autoCompactTokenLimit, 80000); }
+  for (const profile of [profiles.qwen, profiles.nemotron]) { assert.equal(profile.contextWindow, 262144); assert.equal(profile.autoCompactTokenLimit, 80000); }
+  assert.equal(profiles.qwen4.gpu, 'B300'); assert.equal(profiles.qwen4.usdPerHour, 10.33); assert.equal(profiles.qwen4.model, 'qwen4-35b-a3b');
+  assert.equal(profiles.qwen4.variant, 'mtp1-fp16'); assert.ok(profiles.qwen4.variants.includes('mtp1'));
+  assert.equal(profiles.qwen4.contextWindow, 524288); assert.equal(profiles.qwen4.autoCompactTokenLimit, 240000);
 });
 
 test('one retire right after a busy replica finishes: it waits for the stop and retries refused deletes', async () => {
@@ -228,7 +231,7 @@ test('factory-selfhost lists profiles and never prints the key', () => {
   const cli = fileURLToPath(new URL('../bin/factory-selfhost.mjs', import.meta.url));
   const listed = spawnSync(process.execPath, [cli, 'profiles'], { encoding: 'utf8' });
   assert.equal(listed.status, 0, listed.stderr);
-  assert.deepEqual(JSON.parse(listed.stdout).map(profile => profile.id), ['nemotron', 'qwen']);
+  assert.deepEqual(JSON.parse(listed.stdout).map(profile => profile.id), ['nemotron', 'qwen', 'qwen4']);
   const dir = fresh();
   assert.equal(JSON.parse(spawnSync(process.execPath, [cli, 'status', '--dir', dir], { encoding: 'utf8' }).stdout).phase, 'off');
   const key = spawnSync(process.execPath, [cli, 'key', '--dir', dir], { encoding: 'utf8' });

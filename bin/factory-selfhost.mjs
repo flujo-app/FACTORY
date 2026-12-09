@@ -12,7 +12,7 @@ private folder. Modal uses the active Modal profile and a Python with the modal 
 uses the key in RUNPOD_API_KEY and any Python 3.10+ (it builds the same server settings).
 
   profiles                         list model profiles with list-price estimates (Modal prices)
-  deploy   --dir <dir> [--cloud modal|runpod] [--profile qwen|nemotron] [--set key=value ...] [--no-verify]
+  deploy   --dir <dir> [--cloud modal|runpod] [--profile qwen|qwen4|nemotron] [--set key=value ...] [--no-verify]
                                    create the key, deploy, and verify the served model
   status   --dir <dir>             phase, model, GPU and price (no key or URL)
   refresh  --dir <dir>             RunPod: ask whether the pods still run (an idle pod stops itself)

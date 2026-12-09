@@ -15,11 +15,12 @@ see [runpod/README.md](runpod/README.md).
 
 | Profile | Model (served name) | GPU | Price while running | Context | Notes |
 |---|---|---|---|---|---|
-| `qwen` (default) | Qwen3.8-27B FP8 (`qwen3.8-27b`) | 1 × H100 80 GB | ~$4.84/h | 262,144 | vLLM 0.30.0; parsers `qwen3_xml` / `qwen3`; thinking on |
-| `nemotron` | Nemotron 3.5 Super VL 120B-A12B NVFP4 (`nemotron-3.5-super-vl`) | 1 × B300 288 GB | ~$8.43/h | 262,144 | vLLM 0.32.0 release image (pinned by digest); parsers `qwen3_coder` / `nemotron_v3`; text only |
+| `qwen` (default) | Qwen3.8-27B FP8 (`qwen3.8-27b`) | 1 × H100 80 GB | ~$5.18/h | 262,144 | vLLM 0.30.0; parsers `qwen3_xml` / `qwen3`; thinking on |
+| `nemotron` | Nemotron 3.5 Super VL 120B-A12B NVFP4 (`nemotron-3.5-super-vl`) | 1 × B300 288 GB | ~$10.33/h | 262,144 | vLLM 0.32.0 release image (pinned by digest); parsers `qwen3_coder` / `nemotron_v3`; text only |
+| `qwen4` | Qwen4-35B-A3B FP8 (`qwen4-35b-a3b`) | 1 × B300 288 GB | ~$10.33/h | 524,288 (up to 1,048,576) | vLLM's official Qwen4 image (pinned by digest); parsers `qwen4`; text only; agents compact at 240k |
 
 Prices are Modal list prices (GPU plus the reserved CPU and memory, `prices.json`, checked
-2026-11-01), per running replica. They are estimates, not invoices; storage, egress and image
+2026-12-08), per running replica. They are estimates, not invoices; storage, egress and image
 builds are extra. A replica with no requests stops after the profile's scale-down time (10 or
 8 minutes) and costs nothing while stopped. Each replica is its own web function with at most
 one GPU container (`replicas` 1–4), so the GPU count cannot grow by itself.
@@ -38,9 +39,22 @@ current stable release:
 All Nemotron variants use prefix caching for the hybrid model (`--mamba-cache-mode align`,
 `--enable-mamba-shared-prefix-checkpoint` with MTP) and load the language model only.
 
+The Qwen4 profile runs Qwen's own FP8 weights with an NVFP4 attention cache, and its variants are
+checked against the pinned Qwen4 image:
+
+| Variant | Adds | Use |
+|---|---|---|
+| `fast` | async scheduling | reference, no token guessing |
+| `mtp1` | `fast` + multi-token prediction, 1 draft token | full-precision DeltaNet state |
+| `mtp2` / `mtp3` | 2 or 3 draft tokens | a few agents that want the fastest single answers |
+| `mtp1-fp16` (default) | `mtp1` + FP16 DeltaNet state with stochastic rounding | 15–20% more throughput; all quality checks matched `mtp1` |
+
+For the most throughput on short requests add `{ max_num_seqs: 1024 }`. Longer conversations need
+no other setting than `{ max_model_len: 1048576 }` (and a higher `compact_tokens` for the workers).
+
 ## Measured (long agent conversations, 300-token answers, histories 11k–100k tokens)
 
-| Setup | Comfortable agents (turn ≤ 10 s, cache hits ≥ 85%) | Each agent | $ per agent-hour |
+| Setup | Comfortable agents (turn ≤ 10 s, cache hits ≥ 85%) | Each agent | $ per agent-hour (at the 2026-11 prices) |
 |---|---|---|---|
 | Qwen, 1 × H100 | 8 | 39 tok/s | 0.61 |
 | Nemotron `mtp1`, 1 × B300 | 64 (128 busy) | 57 tok/s (32 busy) | 0.13 (0.066 busy) |
@@ -54,6 +68,18 @@ queued. The GPU cache was at most 37% full and 84% of 464 million input tokens c
 prompt cache. The run wrote 12.5 million output tokens in 2 h 18 min for about $20 of GPU time.
 Cold starts: Qwen 4–5 min (first 7.5 min); Nemotron about 9.5 min (weights from the volume plus
 kernel compilation).
+
+Qwen4 on one B300, same kind of load test with histories up to 256k or 512k tokens (details,
+method and the short-request speed records in [bench/RESULTS.md](bench/RESULTS.md)):
+
+| Histories up to | Comfortable agents (turn ≤ 10 s) | Each agent | From the prompt cache | $ per agent-hour |
+|---|---|---|---|---|
+| 256k | 128 (160 at 10.5 s) | 53 tok/s (43) | 96% | 0.081 (0.065) |
+| 512k | 96 | 60 tok/s | 98% | 0.108 |
+
+A fresh 524k-token prompt is read in about 6 s and answered at ~490 tok/s; the next turn of that
+conversation starts in 0.2 s. With short requests (512 in, 512 out) one B300 writes 21,700 tok/s at
+256 requests at once and 30,200 tok/s at 1,024.
 
 ## Use it
 

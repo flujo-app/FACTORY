@@ -128,8 +128,8 @@ Your agents, your choice of brain. Your agent picks it when it starts a worker.
 
 | | 💳 Your subscription | 🖥️ Your own GPUs | 🔌 Any server |
 |---|---|---|---|
-| **Runs on** | Claude Code or Codex | Qwen or Nemotron on your Modal account, Nemotron on RunPod GPUs | Anything that speaks the OpenAI or Anthropic API |
-| **You pay** | The plan you already have | From about $4.84 an hour while it runs ([Modal list price](selfhost/README.md): the GPU with its reserved CPU and memory), nothing when idle | Whatever that server costs |
+| **Runs on** | Claude Code or Codex | Qwen, Qwen4 or Nemotron on your Modal account, Nemotron on RunPod GPUs | Anything that speaks the OpenAI or Anthropic API |
+| **You pay** | The plan you already have | From about $5.18 an hour while it runs ([Modal list price](selfhost/README.md): the GPU with its reserved CPU and memory), nothing when idle | Whatever that server costs |
 | **Your code goes to** | That AI company | Only your own Modal or RunPod account | That server |
 | **Setup** | Sign in once | Two commands | One small file |
 
@@ -145,6 +145,8 @@ factory-selfhost endpoint --dir ./private/model --out endpoint.json
 ```
 
 Then tell your agent to start the workers with `endpoint.json`. The key stays in an environment variable that the file names. `factory-selfhost retire --dir ./private/model` deletes it all. [More on self-hosting →](selfhost/README.md)
+
+For big teams, `--profile qwen4` puts Qwen4-35B-A3B on one B300 (about $10.33 an hour): it carries 128–160 agents with conversations up to 256k tokens, or 96 up to 512k, and peaks at 30,000 tokens a second. [Measured →](selfhost/bench/RESULTS.md)
 
 **On RunPod instead,** for example on RunPod credits: add `--cloud runpod` and your key in `RUNPOD_API_KEY`. It starts Nemotron on a B300 (or a B200 or H200 when none is free), and the pod switches itself off after 8 idle minutes. A stopped pod only costs its disk, about $22 a month, until you retire it. [How to start and stop it →](selfhost/runpod/README.md)
 

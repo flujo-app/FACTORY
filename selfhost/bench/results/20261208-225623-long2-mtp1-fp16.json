@@ -1,0 +1,209 @@
+{
+ "name": "long2-mtp1-fp16",
+ "setting": "agents-mtp1-fp16",
+ "config": {
+  "args": [
+   "--tensor-parallel-size",
+   "1",
+   "--max-model-len",
+   "1048576",
+   "--gpu-memory-utilization",
+   "0.90",
+   "--kv-cache-dtype",
+   "nvfp4",
+   "--attention-config.indexer_kv_dtype",
+   "fp8",
+   "--enable-prefix-caching",
+   "--language-model-only",
+   "--max-num-seqs",
+   "512",
+   "--max-num-batched-tokens",
+   "16384",
+   "--async-scheduling",
+   "--speculative-config",
+   "{\"method\": \"mtp\", \"num_speculative_tokens\": 1, \"index_share_for_mtp_iteration\": true}",
+   "--mamba-ssm-cache-dtype",
+   "float16",
+   "--enable-mamba-cache-stochastic-rounding",
+   "--mamba-cache-philox-rounds",
+   "5"
+  ]
+ },
+ "client_args": [
+  "--lengths",
+  "262144,524288,1000000",
+  "--parallel",
+  "4",
+  "--parallel-max-length",
+  "1000000",
+  "--seed",
+  "23"
+ ],
+ "start": {
+  "name": "long2-mtp1-fp16",
+  "started": {
+   "ok": true,
+   "startup_s": 270.1,
+   "cmd": [
+    "vllm",
+    "serve",
+    "/__modal/volumes/vo-rjFp4HCYdUARa7PWa48Lcx/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/96ea0a8503cae69ab63ba4710bce595e50d2998e",
+    "--served-model-name",
+    "qwen4-35b-a3b",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "8000",
+    "--trust-remote-code",
+    "--seed",
+    "1234",
+    "--tensor-parallel-size",
+    "1",
+    "--max-model-len",
+    "1048576",
+    "--gpu-memory-utilization",
+    "0.90",
+    "--kv-cache-dtype",
+    "nvfp4",
+    "--attention-config.indexer_kv_dtype",
+    "fp8",
+    "--enable-prefix-caching",
+    "--language-model-only",
+    "--max-num-seqs",
+    "512",
+    "--max-num-batched-tokens",
+    "16384",
+    "--async-scheduling",
+    "--speculative-config",
+    "{\"method\": \"mtp\", \"num_speculative_tokens\": 1, \"index_share_for_mtp_iteration\": true}",
+    "--mamba-ssm-cache-dtype",
+    "float16",
+    "--enable-mamba-cache-stochastic-rounding",
+    "--mamba-cache-philox-rounds",
+    "5"
+   ]
+  },
+  "client": "running"
+ },
+ "final": {
+  "state": "exited 0",
+  "tail": [
+   "label long2-mtp1-fp16",
+   "corpus 4.7M chars, 3.81 chars/token",
+   "LEVEL_JSON {\"target\": 262144, \"depth\": 0.21, \"found_code\": true, \"first\": {\"ttft_s\": 6.2, \"decode_tok_s\": 503.4, \"prompt_tokens\": 264655, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 6.99}, \"follow_up\": {\"ttft_s\": 0.12, \"decode_tok_s\": 452.0, \"prompt_tokens\": 265076, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 1.0}, \"answer_head\": \"The secret code is **CEDAR-3107**.\\n\\nThe note is located in the `encodings/cp1251.py` file, specifically within the `decoding_table` tuple definition.\\n\\n**Detaile\", \"parallel\": {\"n\": 4, \"ok\": 4, \"wall_s\": 10.1, \"found_code\": 4, \"ttft_p50_s\": 6.2, \"decode_tok_s_p50\": 103.8, \"output_tok_s_total\": 158.1, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 524288, \"depth\": 0.17, \"found_code\": true, \"first\": {\"ttft_s\": 6.15, \"decode_tok_s\": 488.9, \"prompt_tokens\": 523517, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 6.97}, \"follow_up\": {\"ttft_s\": 0.19, \"decode_tok_s\": 497.6, \"prompt_tokens\": 523936, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 1.0}, \"answer_head\": \"BIRCH-9599\\n\\nThe note appears in `asyncio/unix_events.py`, inside the `__init__` method of the `_UnixWritePipeTransport` class. It reads:\\n\\n```python\\n# NOTE: the \", \"parallel\": {\"n\": 4, \"ok\": 4, \"wall_s\": 30.4, \"found_code\": 4, \"ttft_p50_s\": 20.45, \"decode_tok_s_p50\": 41.0, \"output_tok_s_total\": 52.3, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 1000000, \"depth\": 0.45, \"found_code\": false, \"first\": {\"error\": \"HTTP 400: {\\\"error\\\":{\\\"message\\\":\\\"This model's maximum context length is 1048576 tokens. However, your prompt contains 1070881 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=1070881)\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"pa\"}, \"follow_up\": {\"error\": \"HTTP 400: {\\\"error\\\":{\\\"message\\\":\\\"This model's maximum context length is 1048576 tokens. However, your prompt contains 1070902 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=1070902)\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"pa\"}, \"answer_head\": \"\"}"
+  ],
+  "level_json": [
+   "LEVEL_JSON {\"target\": 262144, \"depth\": 0.21, \"found_code\": true, \"first\": {\"ttft_s\": 6.2, \"decode_tok_s\": 503.4, \"prompt_tokens\": 264655, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 6.99}, \"follow_up\": {\"ttft_s\": 0.12, \"decode_tok_s\": 452.0, \"prompt_tokens\": 265076, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 1.0}, \"answer_head\": \"The secret code is **CEDAR-3107**.\\n\\nThe note is located in the `encodings/cp1251.py` file, specifically within the `decoding_table` tuple definition.\\n\\n**Detaile\", \"parallel\": {\"n\": 4, \"ok\": 4, \"wall_s\": 10.1, \"found_code\": 4, \"ttft_p50_s\": 6.2, \"decode_tok_s_p50\": 103.8, \"output_tok_s_total\": 158.1, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 524288, \"depth\": 0.17, \"found_code\": true, \"first\": {\"ttft_s\": 6.15, \"decode_tok_s\": 488.9, \"prompt_tokens\": 523517, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 6.97}, \"follow_up\": {\"ttft_s\": 0.19, \"decode_tok_s\": 497.6, \"prompt_tokens\": 523936, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 1.0}, \"answer_head\": \"BIRCH-9599\\n\\nThe note appears in `asyncio/unix_events.py`, inside the `__init__` method of the `_UnixWritePipeTransport` class. It reads:\\n\\n```python\\n# NOTE: the \", \"parallel\": {\"n\": 4, \"ok\": 4, \"wall_s\": 30.4, \"found_code\": 4, \"ttft_p50_s\": 20.45, \"decode_tok_s_p50\": 41.0, \"output_tok_s_total\": 52.3, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 1000000, \"depth\": 0.45, \"found_code\": false, \"first\": {\"error\": \"HTTP 400: {\\\"error\\\":{\\\"message\\\":\\\"This model's maximum context length is 1048576 tokens. However, your prompt contains 1070881 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=1070881)\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"pa\"}, \"follow_up\": {\"error\": \"HTTP 400: {\\\"error\\\":{\\\"message\\\":\\\"This model's maximum context length is 1048576 tokens. However, your prompt contains 1070902 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=1070902)\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"pa\"}, \"answer_head\": \"\"}"
+  ],
+  "result": {
+   "lengths": [
+    {
+     "target": 262144,
+     "depth": 0.21,
+     "found_code": true,
+     "first": {
+      "ttft_s": 6.2,
+      "decode_tok_s": 503.4,
+      "prompt_tokens": 264655,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 6.99
+     },
+     "follow_up": {
+      "ttft_s": 0.12,
+      "decode_tok_s": 452.0,
+      "prompt_tokens": 265076,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 1.0
+     },
+     "answer_head": "The secret code is **CEDAR-3107**.\n\nThe note is located in the `encodings/cp1251.py` file, specifically within the `decoding_table` tuple definition.\n\n**Detaile",
+     "parallel": {
+      "n": 4,
+      "ok": 4,
+      "wall_s": 10.1,
+      "found_code": 4,
+      "ttft_p50_s": 6.2,
+      "decode_tok_s_p50": 103.8,
+      "output_tok_s_total": 158.1,
+      "errors": []
+     }
+    },
+    {
+     "target": 524288,
+     "depth": 0.17,
+     "found_code": true,
+     "first": {
+      "ttft_s": 6.15,
+      "decode_tok_s": 488.9,
+      "prompt_tokens": 523517,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 6.97
+     },
+     "follow_up": {
+      "ttft_s": 0.19,
+      "decode_tok_s": 497.6,
+      "prompt_tokens": 523936,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 1.0
+     },
+     "answer_head": "BIRCH-9599\n\nThe note appears in `asyncio/unix_events.py`, inside the `__init__` method of the `_UnixWritePipeTransport` class. It reads:\n\n```python\n# NOTE: the ",
+     "parallel": {
+      "n": 4,
+      "ok": 4,
+      "wall_s": 30.4,
+      "found_code": 4,
+      "ttft_p50_s": 20.45,
+      "decode_tok_s_p50": 41.0,
+      "output_tok_s_total": 52.3,
+      "errors": []
+     }
+    },
+    {
+     "target": 1000000,
+     "depth": 0.45,
+     "found_code": false,
+     "first": {
+      "error": "HTTP 400: {\"error\":{\"message\":\"This model's maximum context length is 1048576 tokens. However, your prompt contains 1070881 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=1070881)\",\"type\":\"BadRequestError\",\"pa"
+     },
+     "follow_up": {
+      "error": "HTTP 400: {\"error\":{\"message\":\"This model's maximum context length is 1048576 tokens. However, your prompt contains 1070902 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=1070902)\",\"type\":\"BadRequestError\",\"pa"
+     },
+     "answer_head": ""
+    }
+   ],
+   "settings": {
+    "model": "qwen4-35b-a3b",
+    "token_env": "VLLM_API_KEY",
+    "lengths": "262144,524288,1000000",
+    "parallel": 4,
+    "parallel_max_length": 1000000,
+    "max_tokens": 400,
+    "min_tokens": 300,
+    "seed": 23,
+    "out": "result.json",
+    "label": "long2-mtp1-fp16",
+    "corpus_json": "corpus.json"
+   }
+  },
+  "metrics_delta": {
+   "vllm:spec_decode_num_drafts_total": 2597.0,
+   "vllm:spec_decode_num_draft_tokens_total": 2597.0,
+   "vllm:spec_decode_num_accepted_tokens_total": 2189.0,
+   "vllm:spec_decode_num_accepted_tokens_per_pos_total": 2189.0,
+   "vllm:kv_cache_usage_perc": 0.0,
+   "vllm:num_preemptions_total": 0.0,
+   "vllm:prompt_tokens_total": 4791224.0,
+   "vllm:prompt_tokens_by_source_total": 4791224.0,
+   "vllm:prompt_tokens_cached_total": 787712.0,
+   "vllm:prompt_tokens_cached_by_source_total": 787712.0,
+   "vllm:generation_tokens_total": 4791.0
+  }
+ }
+}

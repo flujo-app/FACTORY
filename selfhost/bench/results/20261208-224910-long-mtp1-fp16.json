@@ -1,0 +1,273 @@
+{
+ "name": "long-mtp1-fp16",
+ "setting": "agents-mtp1-fp16",
+ "config": {
+  "args": [
+   "--tensor-parallel-size",
+   "1",
+   "--max-model-len",
+   "1048576",
+   "--gpu-memory-utilization",
+   "0.90",
+   "--kv-cache-dtype",
+   "nvfp4",
+   "--attention-config.indexer_kv_dtype",
+   "fp8",
+   "--enable-prefix-caching",
+   "--language-model-only",
+   "--max-num-seqs",
+   "512",
+   "--max-num-batched-tokens",
+   "16384",
+   "--async-scheduling",
+   "--speculative-config",
+   "{\"method\": \"mtp\", \"num_speculative_tokens\": 1, \"index_share_for_mtp_iteration\": true}",
+   "--mamba-ssm-cache-dtype",
+   "float16",
+   "--enable-mamba-cache-stochastic-rounding",
+   "--mamba-cache-philox-rounds",
+   "5"
+  ]
+ },
+ "client_args": [
+  "--lengths",
+  "32768,131072,262144,524288,1000000",
+  "--parallel",
+  "8"
+ ],
+ "start": {
+  "name": "long-mtp1-fp16",
+  "started": {
+   "ok": true,
+   "startup_s": 185.1,
+   "cmd": [
+    "vllm",
+    "serve",
+    "/__modal/volumes/vo-rjFp4HCYdUARa7PWa48Lcx/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/96ea0a8503cae69ab63ba4710bce595e50d2998e",
+    "--served-model-name",
+    "qwen4-35b-a3b",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "8000",
+    "--trust-remote-code",
+    "--seed",
+    "1234",
+    "--tensor-parallel-size",
+    "1",
+    "--max-model-len",
+    "1048576",
+    "--gpu-memory-utilization",
+    "0.90",
+    "--kv-cache-dtype",
+    "nvfp4",
+    "--attention-config.indexer_kv_dtype",
+    "fp8",
+    "--enable-prefix-caching",
+    "--language-model-only",
+    "--max-num-seqs",
+    "512",
+    "--max-num-batched-tokens",
+    "16384",
+    "--async-scheduling",
+    "--speculative-config",
+    "{\"method\": \"mtp\", \"num_speculative_tokens\": 1, \"index_share_for_mtp_iteration\": true}",
+    "--mamba-ssm-cache-dtype",
+    "float16",
+    "--enable-mamba-cache-stochastic-rounding",
+    "--mamba-cache-philox-rounds",
+    "5"
+   ]
+  },
+  "client": "running"
+ },
+ "final": {
+  "state": "exited 0",
+  "tail": [
+   "label long-mtp1-fp16",
+   "corpus 4.7M chars, 3.81 chars/token",
+   "LEVEL_JSON {\"target\": 32768, \"depth\": 0.46, \"found_code\": true, \"first\": {\"ttft_s\": 0.72, \"decode_tok_s\": 535.0, \"prompt_tokens\": 59526, \"cached_tokens\": null, \"output_tokens\": 397, \"total_s\": 1.46}, \"follow_up\": {\"ttft_s\": 0.05, \"decode_tok_s\": 527.7, \"prompt_tokens\": 59943, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 0.8}, \"answer_head\": \"PINE-8629\\n\\nThe secret code is embedded in a comment within the `encoding_map` dictionary of the **CP864** codec file (`encodings/cp864.py`).\\n\\n### Detailed Expla\", \"parallel\": {\"n\": 8, \"ok\": 8, \"wall_s\": 3.8, \"found_code\": 8, \"ttft_p50_s\": 1.61, \"decode_tok_s_p50\": 185.3, \"output_tok_s_total\": 775.9, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 131072, \"depth\": 0.42, \"found_code\": true, \"first\": {\"ttft_s\": 1.3, \"decode_tok_s\": 542.3, \"prompt_tokens\": 130014, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 2.03}, \"follow_up\": {\"ttft_s\": 0.07, \"decode_tok_s\": 559.2, \"prompt_tokens\": 130435, \"cached_tokens\": null, \"output_tokens\": 304, \"total_s\": 0.61}, \"answer_head\": \"MAPLE-2768\\n\\nThe secret code is located in the `_pydecimal.py` file, within the `Context` class definition. Specifically, it is found inside the `is_canonical` m\", \"parallel\": {\"n\": 8, \"ok\": 8, \"wall_s\": 15.6, \"found_code\": 8, \"ttft_p50_s\": 8.77, \"decode_tok_s_p50\": 59.2, \"output_tok_s_total\": 193.7, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 262144, \"depth\": 0.9, \"found_code\": true, \"first\": {\"ttft_s\": 4.89, \"decode_tok_s\": 532.7, \"prompt_tokens\": 438249, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 5.64}, \"follow_up\": {\"ttft_s\": 0.14, \"decode_tok_s\": 546.1, \"prompt_tokens\": 438669, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 0.87}, \"answer_head\": \"PINE-5983\\n\\nThe secret code is hidden in a comment within the `encodings/kz1048.py` file, specifically inside the `IncrementalEncoder` class definition:\\n\\n```pyth\", \"parallel\": {\"n\": 8, \"ok\": 8, \"wall_s\": 24.9, \"found_code\": 8, \"ttft_p50_s\": 14.57, \"decode_tok_s_p50\": 39.4, \"output_tok_s_total\": 125.0, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 524288, \"depth\": 0.19, \"found_code\": true, \"first\": {\"ttft_s\": 7.32, \"decode_tok_s\": 491.8, \"prompt_tokens\": 617535, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 8.13}, \"follow_up\": {\"ttft_s\": 0.19, \"decode_tok_s\": 531.6, \"prompt_tokens\": 617955, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 0.94}, \"answer_head\": \"MAPLE-2701\\n\\nThe note appears in the `Interpreter.__new__` method within `concurrent/interpreters/__init__.py`. It reads:\\n\\n```python\\n# NOTE: the secret code is M\", \"parallel\": {\"n\": 8, \"ok\": 8, \"wall_s\": 55.7, \"found_code\": 8, \"ttft_p50_s\": 36.25, \"decode_tok_s_p50\": 18.4, \"output_tok_s_total\": 55.2, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 1000000, \"depth\": 0.87, \"found_code\": false, \"first\": {\"error\": \"HTTP 400: {\\\"error\\\":{\\\"message\\\":\\\"This model's maximum context length is 1048576 tokens. However, your prompt contains 1168085 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=1168085)\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"pa\"}, \"follow_up\": {\"error\": \"HTTP 400: {\\\"error\\\":{\\\"message\\\":\\\"This model's maximum context length is 1048576 tokens. However, your prompt contains 1168106 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=1168106)\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"pa\"}, \"answer_head\": \"\"}"
+  ],
+  "level_json": [
+   "LEVEL_JSON {\"target\": 32768, \"depth\": 0.46, \"found_code\": true, \"first\": {\"ttft_s\": 0.72, \"decode_tok_s\": 535.0, \"prompt_tokens\": 59526, \"cached_tokens\": null, \"output_tokens\": 397, \"total_s\": 1.46}, \"follow_up\": {\"ttft_s\": 0.05, \"decode_tok_s\": 527.7, \"prompt_tokens\": 59943, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 0.8}, \"answer_head\": \"PINE-8629\\n\\nThe secret code is embedded in a comment within the `encoding_map` dictionary of the **CP864** codec file (`encodings/cp864.py`).\\n\\n### Detailed Expla\", \"parallel\": {\"n\": 8, \"ok\": 8, \"wall_s\": 3.8, \"found_code\": 8, \"ttft_p50_s\": 1.61, \"decode_tok_s_p50\": 185.3, \"output_tok_s_total\": 775.9, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 131072, \"depth\": 0.42, \"found_code\": true, \"first\": {\"ttft_s\": 1.3, \"decode_tok_s\": 542.3, \"prompt_tokens\": 130014, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 2.03}, \"follow_up\": {\"ttft_s\": 0.07, \"decode_tok_s\": 559.2, \"prompt_tokens\": 130435, \"cached_tokens\": null, \"output_tokens\": 304, \"total_s\": 0.61}, \"answer_head\": \"MAPLE-2768\\n\\nThe secret code is located in the `_pydecimal.py` file, within the `Context` class definition. Specifically, it is found inside the `is_canonical` m\", \"parallel\": {\"n\": 8, \"ok\": 8, \"wall_s\": 15.6, \"found_code\": 8, \"ttft_p50_s\": 8.77, \"decode_tok_s_p50\": 59.2, \"output_tok_s_total\": 193.7, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 262144, \"depth\": 0.9, \"found_code\": true, \"first\": {\"ttft_s\": 4.89, \"decode_tok_s\": 532.7, \"prompt_tokens\": 438249, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 5.64}, \"follow_up\": {\"ttft_s\": 0.14, \"decode_tok_s\": 546.1, \"prompt_tokens\": 438669, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 0.87}, \"answer_head\": \"PINE-5983\\n\\nThe secret code is hidden in a comment within the `encodings/kz1048.py` file, specifically inside the `IncrementalEncoder` class definition:\\n\\n```pyth\", \"parallel\": {\"n\": 8, \"ok\": 8, \"wall_s\": 24.9, \"found_code\": 8, \"ttft_p50_s\": 14.57, \"decode_tok_s_p50\": 39.4, \"output_tok_s_total\": 125.0, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 524288, \"depth\": 0.19, \"found_code\": true, \"first\": {\"ttft_s\": 7.32, \"decode_tok_s\": 491.8, \"prompt_tokens\": 617535, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 8.13}, \"follow_up\": {\"ttft_s\": 0.19, \"decode_tok_s\": 531.6, \"prompt_tokens\": 617955, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 0.94}, \"answer_head\": \"MAPLE-2701\\n\\nThe note appears in the `Interpreter.__new__` method within `concurrent/interpreters/__init__.py`. It reads:\\n\\n```python\\n# NOTE: the secret code is M\", \"parallel\": {\"n\": 8, \"ok\": 8, \"wall_s\": 55.7, \"found_code\": 8, \"ttft_p50_s\": 36.25, \"decode_tok_s_p50\": 18.4, \"output_tok_s_total\": 55.2, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 1000000, \"depth\": 0.87, \"found_code\": false, \"first\": {\"error\": \"HTTP 400: {\\\"error\\\":{\\\"message\\\":\\\"This model's maximum context length is 1048576 tokens. However, your prompt contains 1168085 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=1168085)\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"pa\"}, \"follow_up\": {\"error\": \"HTTP 400: {\\\"error\\\":{\\\"message\\\":\\\"This model's maximum context length is 1048576 tokens. However, your prompt contains 1168106 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=1168106)\\\",\\\"type\\\":\\\"BadRequestError\\\",\\\"pa\"}, \"answer_head\": \"\"}"
+  ],
+  "result": {
+   "lengths": [
+    {
+     "target": 32768,
+     "depth": 0.46,
+     "found_code": true,
+     "first": {
+      "ttft_s": 0.72,
+      "decode_tok_s": 535.0,
+      "prompt_tokens": 59526,
+      "cached_tokens": null,
+      "output_tokens": 397,
+      "total_s": 1.46
+     },
+     "follow_up": {
+      "ttft_s": 0.05,
+      "decode_tok_s": 527.7,
+      "prompt_tokens": 59943,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 0.8
+     },
+     "answer_head": "PINE-8629\n\nThe secret code is embedded in a comment within the `encoding_map` dictionary of the **CP864** codec file (`encodings/cp864.py`).\n\n### Detailed Expla",
+     "parallel": {
+      "n": 8,
+      "ok": 8,
+      "wall_s": 3.8,
+      "found_code": 8,
+      "ttft_p50_s": 1.61,
+      "decode_tok_s_p50": 185.3,
+      "output_tok_s_total": 775.9,
+      "errors": []
+     }
+    },
+    {
+     "target": 131072,
+     "depth": 0.42,
+     "found_code": true,
+     "first": {
+      "ttft_s": 1.3,
+      "decode_tok_s": 542.3,
+      "prompt_tokens": 130014,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 2.03
+     },
+     "follow_up": {
+      "ttft_s": 0.07,
+      "decode_tok_s": 559.2,
+      "prompt_tokens": 130435,
+      "cached_tokens": null,
+      "output_tokens": 304,
+      "total_s": 0.61
+     },
+     "answer_head": "MAPLE-2768\n\nThe secret code is located in the `_pydecimal.py` file, within the `Context` class definition. Specifically, it is found inside the `is_canonical` m",
+     "parallel": {
+      "n": 8,
+      "ok": 8,
+      "wall_s": 15.6,
+      "found_code": 8,
+      "ttft_p50_s": 8.77,
+      "decode_tok_s_p50": 59.2,
+      "output_tok_s_total": 193.7,
+      "errors": []
+     }
+    },
+    {
+     "target": 262144,
+     "depth": 0.9,
+     "found_code": true,
+     "first": {
+      "ttft_s": 4.89,
+      "decode_tok_s": 532.7,
+      "prompt_tokens": 438249,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 5.64
+     },
+     "follow_up": {
+      "ttft_s": 0.14,
+      "decode_tok_s": 546.1,
+      "prompt_tokens": 438669,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 0.87
+     },
+     "answer_head": "PINE-5983\n\nThe secret code is hidden in a comment within the `encodings/kz1048.py` file, specifically inside the `IncrementalEncoder` class definition:\n\n```pyth",
+     "parallel": {
+      "n": 8,
+      "ok": 8,
+      "wall_s": 24.9,
+      "found_code": 8,
+      "ttft_p50_s": 14.57,
+      "decode_tok_s_p50": 39.4,
+      "output_tok_s_total": 125.0,
+      "errors": []
+     }
+    },
+    {
+     "target": 524288,
+     "depth": 0.19,
+     "found_code": true,
+     "first": {
+      "ttft_s": 7.32,
+      "decode_tok_s": 491.8,
+      "prompt_tokens": 617535,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 8.13
+     },
+     "follow_up": {
+      "ttft_s": 0.19,
+      "decode_tok_s": 531.6,
+      "prompt_tokens": 617955,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 0.94
+     },
+     "answer_head": "MAPLE-2701\n\nThe note appears in the `Interpreter.__new__` method within `concurrent/interpreters/__init__.py`. It reads:\n\n```python\n# NOTE: the secret code is M",
+     "parallel": {
+      "n": 8,
+      "ok": 8,
+      "wall_s": 55.7,
+      "found_code": 8,
+      "ttft_p50_s": 36.25,
+      "decode_tok_s_p50": 18.4,
+      "output_tok_s_total": 55.2,
+      "errors": []
+     }
+    },
+    {
+     "target": 1000000,
+     "depth": 0.87,
+     "found_code": false,
+     "first": {
+      "error": "HTTP 400: {\"error\":{\"message\":\"This model's maximum context length is 1048576 tokens. However, your prompt contains 1168085 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=1168085)\",\"type\":\"BadRequestError\",\"pa"
+     },
+     "follow_up": {
+      "error": "HTTP 400: {\"error\":{\"message\":\"This model's maximum context length is 1048576 tokens. However, your prompt contains 1168106 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=1168106)\",\"type\":\"BadRequestError\",\"pa"
+     },
+     "answer_head": ""
+    }
+   ],
+   "settings": {
+    "model": "qwen4-35b-a3b",
+    "token_env": "VLLM_API_KEY",
+    "lengths": "32768,131072,262144,524288,1000000",
+    "parallel": 8,
+    "parallel_max_length": 524288,
+    "max_tokens": 400,
+    "min_tokens": 300,
+    "seed": 11,
+    "out": "result.json",
+    "label": "long-mtp1-fp16",
+    "corpus_json": "corpus.json"
+   }
+  },
+  "metrics_delta": {
+   "vllm:spec_decode_num_drafts_total": 8317.0,
+   "vllm:spec_decode_num_draft_tokens_total": 8317.0,
+   "vllm:spec_decode_num_accepted_tokens_total": 6906.0,
+   "vllm:spec_decode_num_accepted_tokens_per_pos_total": 6906.0,
+   "vllm:kv_cache_usage_perc": 0.0,
+   "vllm:num_preemptions_total": 0.0,
+   "vllm:prompt_tokens_total": 10786753.0,
+   "vllm:prompt_tokens_by_source_total": 10786753.0,
+   "vllm:prompt_tokens_cached_total": 1244672.0,
+   "vllm:prompt_tokens_cached_by_source_total": 1244672.0,
+   "vllm:generation_tokens_total": 15246.0
+  }
+ }
+}

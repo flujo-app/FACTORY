@@ -18,12 +18,13 @@ from settings import (MAX_REPLICAS, SETTINGS_ENV, client_hints, from_env, profil
 
 QWEN = 'factory-qwen-0123456789ab'
 NEMOTRON = 'factory-nemotron-0123456789ab'
+QWEN4 = 'factory-qwen4-0123456789ab'
 
 
 class Profiles(unittest.TestCase):
     def test_both_profiles_exist_and_fit_their_gpu(self):
-        self.assertEqual(profile_names(), ['nemotron', 'qwen'])
-        for name, app in (('qwen', QWEN), ('nemotron', NEMOTRON)):
+        self.assertEqual(profile_names(), ['nemotron', 'qwen', 'qwen4'])
+        for name, app in (('qwen', QWEN), ('nemotron', NEMOTRON), ('qwen4', QWEN4)):
             estimate = resolve(app, name).estimate_gib()
             self.assertTrue(estimate['fits'], (name, estimate))
 
@@ -38,8 +39,38 @@ class Profiles(unittest.TestCase):
         self.assertNotIn('--trust-remote-code', command)
         self.assertEqual(json.loads(command[command.index('--default-chat-template-kwargs') + 1]), {'enable_thinking': True})
         self.assertEqual(s.gpu, 'H100')
-        self.assertEqual(s.usd_per_hour(), 4.84)
+        self.assertEqual(s.usd_per_hour(), 5.18)
         self.assertEqual(client_hints('qwen'), {'compact_tokens': 80000, 'efforts': ['low', 'medium', 'xhigh']})
+
+    def test_qwen4_command_uses_its_image_parsers_nvfp4_cache_and_mtp(self):
+        s = resolve(QWEN4, 'qwen4')
+        command = s.vllm_command()
+        self.assertEqual(command[:3], ['vllm', 'serve', 'Qwen/Qwen4-35B-A3B-FP8'])
+        self.assertEqual(s.gpu, 'B300')
+        self.assertRegex(s.image, r'^vllm/vllm-openai@sha256:[a-f0-9]{64}$')
+        for pair in (('--tool-call-parser', 'qwen4'), ('--reasoning-parser', 'qwen4'), ('--kv-cache-dtype', 'nvfp4'),
+                     ('--attention-config.indexer_kv_dtype', 'fp8'), ('--served-model-name', 'qwen4-35b-a3b'),
+                     ('--max-model-len', '524288'), ('--max-num-seqs', '512'), ('--mamba-ssm-cache-dtype', 'float16')):
+            self.assertEqual(command[command.index(pair[0]) + 1], pair[1])
+        for flag in ('--trust-remote-code', '--language-model-only', '--async-scheduling', '--enable-prefix-caching',
+                     '--enable-mamba-cache-stochastic-rounding'):
+            self.assertIn(flag, command)
+        for flag in ('--revision', '--code-revision', '--tokenizer-revision'):
+            self.assertEqual(command[command.index(flag) + 1], s.revision, flag)
+        self.assertEqual(s.variant, 'mtp1-fp16')
+        self.assertEqual(json.loads(command[command.index('--speculative-config') + 1]),
+                         {'method': 'mtp', 'num_speculative_tokens': 1, 'index_share_for_mtp_iteration': True})
+        full = resolve(QWEN4, 'qwen4', {'variant': 'mtp1'}).vllm_command()
+        self.assertNotIn('--mamba-ssm-cache-dtype', full)
+        self.assertIn('--speculative-config', full)
+        self.assertNotIn('--speculative-config', resolve(QWEN4, 'qwen4', {'variant': 'fast'}).vllm_command())
+        million = resolve(QWEN4, 'qwen4', {'max_model_len': 1_048_576})
+        self.assertTrue(million.estimate_gib()['fits'])
+        self.assertIn('1048576', million.vllm_command())
+        with self.assertRaises(ValueError):
+            resolve(QWEN4, 'qwen4', {'max_model_len': 1_048_577})
+        self.assertEqual(s.usd_per_hour(), 10.33)
+        self.assertEqual(client_hints('qwen4'), {'compact_tokens': 240000, 'efforts': ['low', 'high', 'xhigh']})
 
     def test_nemotron_command_uses_the_release_image_mtp_and_hybrid_prefix_caching(self):
         s = resolve(NEMOTRON, 'nemotron')
@@ -59,7 +90,7 @@ class Profiles(unittest.TestCase):
         self.assertEqual(json.loads(command[command.index('--speculative-config') + 1]), {'method': 'mtp', 'num_speculative_tokens': 1})
         self.assertEqual(s.env, {'OMP_NUM_THREADS': '1'})
         self.assertEqual(s.input_modalities, ('text',))
-        self.assertEqual(s.usd_per_hour(), 8.43)
+        self.assertEqual(s.usd_per_hour(), 10.33)
 
     def test_variants_change_only_the_speed_flags(self):
         fast = resolve(NEMOTRON, 'nemotron', {'variant': 'fast'}).vllm_command()

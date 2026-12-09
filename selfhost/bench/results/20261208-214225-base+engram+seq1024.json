@@ -1,0 +1,736 @@
+{
+ "name": "base+engram+seq1024",
+ "config": {
+  "args": [
+   "--tensor-parallel-size",
+   "1",
+   "--max-model-len",
+   "16384",
+   "--gpu-memory-utilization",
+   "0.90",
+   "--kv-cache-dtype",
+   "nvfp4",
+   "--attention-config.indexer_kv_dtype",
+   "fp8",
+   "--no-enable-prefix-caching",
+   "--language-model-only",
+   "--max-num-seqs",
+   "1024",
+   "--max-num-batched-tokens",
+   "8192",
+   "--async-scheduling",
+   "--disable-flashinfer-autotune",
+   "--engram-config",
+   "{\"cpu_offload\": false}"
+  ],
+  "levels": [
+   256,
+   512,
+   768,
+   1024
+  ]
+ },
+ "levels": [
+  256,
+  512,
+  768,
+  1024
+ ],
+ "start": {
+  "ok": true,
+  "startup_s": 340.1,
+  "cmd": [
+   "vllm",
+   "serve",
+   "/__modal/volumes/vo-rjFp4HCYdUARa7PWa48Lcx/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/96ea0a8503cae69ab63ba4710bce595e50d2998e",
+   "--served-model-name",
+   "qwen4-35b-a3b",
+   "--host",
+   "127.0.0.1",
+   "--port",
+   "8000",
+   "--trust-remote-code",
+   "--seed",
+   "1234",
+   "--tensor-parallel-size",
+   "1",
+   "--max-model-len",
+   "16384",
+   "--gpu-memory-utilization",
+   "0.90",
+   "--kv-cache-dtype",
+   "nvfp4",
+   "--attention-config.indexer_kv_dtype",
+   "fp8",
+   "--no-enable-prefix-caching",
+   "--language-model-only",
+   "--max-num-seqs",
+   "1024",
+   "--max-num-batched-tokens",
+   "8192",
+   "--async-scheduling",
+   "--disable-flashinfer-autotune",
+   "--engram-config",
+   "{\"cpu_offload\": false}"
+  ]
+ },
+ "run": {
+  "name": "base+engram+seq1024",
+  "args": [
+   "--tensor-parallel-size",
+   "1",
+   "--max-model-len",
+   "16384",
+   "--gpu-memory-utilization",
+   "0.90",
+   "--kv-cache-dtype",
+   "nvfp4",
+   "--attention-config.indexer_kv_dtype",
+   "fp8",
+   "--no-enable-prefix-caching",
+   "--language-model-only",
+   "--max-num-seqs",
+   "1024",
+   "--max-num-batched-tokens",
+   "8192",
+   "--async-scheduling",
+   "--disable-flashinfer-autotune",
+   "--engram-config",
+   "{\"cpu_offload\": false}"
+  ],
+  "env": {},
+  "bf16": false,
+  "started": {
+   "ok": true,
+   "reused": true
+  },
+  "bench_s": 239.4,
+  "result": {
+   "base": "http://127.0.0.1:8000",
+   "input_len": 512,
+   "output_len": 512,
+   "temperature": 0.0,
+   "levels": [
+    {
+     "concurrency": 256,
+     "runs": [
+      {
+       "concurrency": 256,
+       "ok": 256,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 256,
+       "wall_s": 9.274,
+       "output_tokens": 131072,
+       "agg_tok_s": 14133.8,
+       "steady_tok_s": 16270.5,
+       "ttft_p50_s": 0.771,
+       "ttft_p90_s": 1.223,
+       "stream_tok_s_p50": 60.5,
+       "stream_tok_s_p10": 57.8
+      },
+      {
+       "concurrency": 256,
+       "ok": 256,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 256,
+       "wall_s": 9.295,
+       "output_tokens": 131072,
+       "agg_tok_s": 14101.5,
+       "steady_tok_s": 16234.5,
+       "ttft_p50_s": 0.774,
+       "ttft_p90_s": 1.227,
+       "stream_tok_s_p50": 60.4,
+       "stream_tok_s_p10": 57.7
+      },
+      {
+       "concurrency": 256,
+       "ok": 256,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 256,
+       "wall_s": 9.307,
+       "output_tokens": 131072,
+       "agg_tok_s": 14083.3,
+       "steady_tok_s": 16216.0,
+       "ttft_p50_s": 0.774,
+       "ttft_p90_s": 1.229,
+       "stream_tok_s_p50": 60.3,
+       "stream_tok_s_p10": 57.6
+      }
+     ],
+     "agg_tok_s_min": 14083.3,
+     "agg_tok_s_max": 14133.8,
+     "pooled_tok_s": 14105.9,
+     "median_tok_s": 14101.5
+    },
+    {
+     "concurrency": 512,
+     "runs": [
+      {
+       "concurrency": 512,
+       "ok": 512,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 512,
+       "wall_s": 15.789,
+       "output_tokens": 262144,
+       "agg_tok_s": 16602.5,
+       "steady_tok_s": 19523.9,
+       "ttft_p50_s": 1.433,
+       "ttft_p90_s": 2.48,
+       "stream_tok_s_p50": 36.0,
+       "stream_tok_s_p10": 34.3
+      },
+      {
+       "concurrency": 512,
+       "ok": 512,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 512,
+       "wall_s": 15.798,
+       "output_tokens": 262144,
+       "agg_tok_s": 16593.0,
+       "steady_tok_s": 19525.5,
+       "ttft_p50_s": 1.438,
+       "ttft_p90_s": 2.49,
+       "stream_tok_s_p50": 36.0,
+       "stream_tok_s_p10": 34.3
+      },
+      {
+       "concurrency": 512,
+       "ok": 512,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 512,
+       "wall_s": 15.817,
+       "output_tokens": 262144,
+       "agg_tok_s": 16573.1,
+       "steady_tok_s": 19527.0,
+       "ttft_p50_s": 1.447,
+       "ttft_p90_s": 2.501,
+       "stream_tok_s_p50": 36.0,
+       "stream_tok_s_p10": 34.3
+      }
+     ],
+     "agg_tok_s_min": 16573.1,
+     "agg_tok_s_max": 16602.5,
+     "pooled_tok_s": 16590.0,
+     "median_tok_s": 16593.0
+    },
+    {
+     "concurrency": 768,
+     "runs": [
+      {
+       "concurrency": 768,
+       "ok": 768,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 768,
+       "wall_s": 20.5,
+       "output_tokens": 393216,
+       "agg_tok_s": 19181.1,
+       "steady_tok_s": 23387.7,
+       "ttft_p50_s": 2.142,
+       "ttft_p90_s": 3.951,
+       "stream_tok_s_p50": 28.3,
+       "stream_tok_s_p10": 26.9
+      },
+      {
+       "concurrency": 768,
+       "ok": 768,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 768,
+       "wall_s": 20.543,
+       "output_tokens": 393216,
+       "agg_tok_s": 19140.9,
+       "steady_tok_s": 23384.8,
+       "ttft_p50_s": 2.167,
+       "ttft_p90_s": 3.975,
+       "stream_tok_s_p50": 28.3,
+       "stream_tok_s_p10": 26.8
+      },
+      {
+       "concurrency": 768,
+       "ok": 768,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 768,
+       "wall_s": 20.543,
+       "output_tokens": 393216,
+       "agg_tok_s": 19141.0,
+       "steady_tok_s": 23366.0,
+       "ttft_p50_s": 2.162,
+       "ttft_p90_s": 3.972,
+       "stream_tok_s_p50": 28.3,
+       "stream_tok_s_p10": 26.8
+      }
+     ],
+     "agg_tok_s_min": 19140.9,
+     "agg_tok_s_max": 19181.1,
+     "pooled_tok_s": 19154.5,
+     "median_tok_s": 19141.0
+    },
+    {
+     "concurrency": 1024,
+     "runs": [
+      {
+       "concurrency": 1024,
+       "ok": 1024,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 1024,
+       "wall_s": 26.777,
+       "output_tokens": 524288,
+       "agg_tok_s": 19579.4,
+       "steady_tok_s": 23906.3,
+       "ttft_p50_s": 2.91,
+       "ttft_p90_s": 5.473,
+       "stream_tok_s_p50": 21.9,
+       "stream_tok_s_p10": 20.8
+      },
+      {
+       "concurrency": 1024,
+       "ok": 1024,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 1024,
+       "wall_s": 26.878,
+       "output_tokens": 524288,
+       "agg_tok_s": 19506.1,
+       "steady_tok_s": 23863.7,
+       "ttft_p50_s": 2.982,
+       "ttft_p90_s": 5.546,
+       "stream_tok_s_p50": 21.8,
+       "stream_tok_s_p10": 20.8
+      },
+      {
+       "concurrency": 1024,
+       "ok": 1024,
+       "errors": 0,
+       "error_sample": [],
+       "exact_output": 1024,
+       "wall_s": 26.823,
+       "output_tokens": 524288,
+       "agg_tok_s": 19546.2,
+       "steady_tok_s": 23911.2,
+       "ttft_p50_s": 2.981,
+       "ttft_p90_s": 5.54,
+       "stream_tok_s_p50": 21.9,
+       "stream_tok_s_p10": 20.8
+      }
+     ],
+     "agg_tok_s_min": 19506.1,
+     "agg_tok_s_max": 19579.4,
+     "pooled_tok_s": 19544.0,
+     "median_tok_s": 19546.2
+    }
+   ],
+   "prompt_build_s": 0.2
+  },
+  "quality": {
+   "modes": {
+    "direct": {
+     "pass": 69,
+     "of": 72,
+     "fails": [
+      {
+       "case": "pow",
+       "rep": 0,
+       "got": "1,048,576"
+      },
+      {
+       "case": "pow",
+       "rep": 1,
+       "got": "1,048,576"
+      },
+      {
+       "case": "pow",
+       "rep": 2,
+       "got": "1,048,576"
+      }
+     ]
+    },
+    "thinking": {
+     "pass": 0,
+     "of": 72,
+     "fails": [
+      {
+       "case": "mul",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "mul",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "mul",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "add",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "add",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "add",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "pow",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "pow",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "pow",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "mul2",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "mul2",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "mul2",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "sqrt",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "sqrt",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "sqrt",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "sub",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "sub",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "sub",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "gauss",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "gauss",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "gauss",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "pct",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "pct",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "pct",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "speed",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "speed",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "speed",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "fact",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "fact",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "fact",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "gcd",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "gcd",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "gcd",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "prime",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "prime",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "prime",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "capital",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "capital",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "capital",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "gold",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "gold",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "gold",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "reverse",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "reverse",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "reverse",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "rcount",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "rcount",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "rcount",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "needle",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "needle",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "needle",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "table",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "table",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "table",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "py1",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "py1",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "py1",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "py2",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "py2",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "py2",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "hex",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "hex",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "hex",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "leap",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "leap",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "leap",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "bin",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "bin",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "bin",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "alg",
+       "rep": 0,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "alg",
+       "rep": 1,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      },
+      {
+       "case": "alg",
+       "rep": 2,
+       "got": "UNFINISHED (no end of reasoning within the token limit)"
+      }
+     ]
+    }
+   }
+  },
+  "metrics_delta": {
+   "vllm:kv_cache_usage_perc": 0.0,
+   "vllm:num_preemptions_total": 0.0,
+   "vllm:prompt_tokens_total": 4718592.0,
+   "vllm:prompt_tokens_by_source_total": 4718592.0,
+   "vllm:prompt_tokens_cached_total": 0.0,
+   "vllm:prompt_tokens_cached_by_source_total": 0.0,
+   "vllm:generation_tokens_total": 4128768.0
+  },
+  "loadgen_stderr_tail": "warm C=256: 9602.2 tok/s, errors 0\nC=256 run 1: 14133.8 tok/s agg, 16270.5 steady, ttft p50 0.771s, stream p50 60.5, exact 256/256, errors 0\nC=256 run 2: 14101.5 tok/s agg, 16234.5 steady, ttft p50 0.774s, stream p50 60.4, exact 256/256, errors 0\nC=256 run 3: 14083.3 tok/s agg, 16216.0 steady, ttft p50 0.774s, stream p50 60.3, exact 256/256, errors 0\nwarm C=512: 11374.8 tok/s, errors 0\nC=512 run 1: 16602.5 tok/s agg, 19523.9 steady, ttft p50 1.433s, stream p50 36.0, exact 512/512, errors 0\nC=512 run 2: 16593.0 tok/s agg, 19525.5 steady, ttft p50 1.438s, stream p50 36.0, exact 512/512, errors 0\nC=512 run 3: 16573.1 tok/s agg, 19527.0 steady, ttft p50 1.447s, stream p50 36.0, exact 512/512, errors 0\nwarm C=768: 12610.7 tok/s, errors 0\nC=768 run 1: 19181.1 tok/s agg, 23387.7 steady, ttft p50 2.142s, stream p50 28.3, exact 768/768, errors 0\nC=768 run 2: 19140.9 tok/s agg, 23384.8 steady, ttft p50 2.167s, stream p50 28.3, exact 768/768, errors 0\nC=768 run 3: 19141.0 tok/s agg, 23366.0 steady, ttft p50 2.162s, stream p50 28.3, exact 768/768, errors 0\nwarm C=1024: 0.0 tok/s, errors 0\nC=1024 run 1: 19579.4 tok/s agg, 23906.3 steady, ttft p50 2.91s, stream p50 21.9, exact 1024/1024, errors 0\nC=1024 run 2: 19506.1 tok/s agg, 23863.7 steady, ttft p50 2.982s, stream p50 21.8, exact 1024/1024, errors 0\nC=1024 run 3: 19546.2 tok/s agg, 23911.2 steady, ttft p50 2.981s, stream p50 21.9, exact 1024/1024, errors 0\n",
+  "gpu": "NVIDIA B300 SXM6 AC, 243295 MiB, 275040 MiB, 682.45 W, 2032 MHz"
+ }
+}
