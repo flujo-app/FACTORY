@@ -1,8 +1,8 @@
 """Record what the model would have said next, word by word, for a fixed set of prompts.
 
     python selfhost/bench/nextword_corpus.py . corpus.json
-    python selfhost/bench/agents.py --name nw-fp8 --setting agents-base --corpus-json corpus.json
-        --script selfhost/bench/nextword.py [--weights bf16 | community/<name>]
+    python selfhost/bench/agents.py --name nw-fp8 --setting agents-base --corpus-json corpus.json --script selfhost/bench/nextword.py
+    (add --weights bf16 or --weights community/<name> for other weights)
     python selfhost/bench/nextword_compare.py nw-bf16.json.gz:A nw-fp8.json.gz:A
 
 Runs inside the GPU container against the local vLLM (started by selfhost/bench/agents.py).
@@ -11,7 +11,8 @@ tokens and their log-probabilities at every step. Two passes: pass A sends every
 corpus order, pass B in a shuffled order with fewer at once, so the batches differ. A vs B in the
 same setting is the everyday noise of a busy server; comparing settings is done by nextword_compare.py.
 
-The full record goes to /results/kld/<label>.json.gz (the results volume); result.json keeps a summary.
+The full record goes to /results/kld/<label>.json.gz (the results volume; a reused label gets a time
+stamp instead of replacing the earlier record); result.json keeps a summary and the file name.
 The record names the model folder vLLM served and a fingerprint of the prompts, so a comparison can
 refuse records that answered different prompts. Log-probabilities are stored to 5 decimals.
 """
@@ -89,12 +90,15 @@ async def main():
                                           'tokens': sum(len(x['steps']) for x in done['answers'])}), flush=True)
     target = pathlib.Path('/results/kld')
     target.mkdir(parents=True, exist_ok=True)
-    with gzip.open(target / f'{a.label}.json.gz', 'wt', encoding='utf-8') as f:
+    name = f'{a.label}.json.gz'
+    if (target / name).exists():
+        name = f'{a.label}-{time.strftime("%Y%m%d-%H%M%S")}.json.gz'
+    with gzip.open(target / name, 'wt', encoding='utf-8') as f:
         json.dump(record, f)
     same = sum(1 for x, y in zip(record['passes']['A']['answers'], record['passes']['B']['answers'])
                if x['steps'] and y['steps'] and not x.get('error') and not y.get('error')
                and [s[0] for s in x['steps']] == [s[0] for s in y['steps']])
-    summary = {'label': a.label, 'n': len(prompts), 'identical_A_B': same, 'file': f'kld/{a.label}.json.gz',
+    summary = {'label': a.label, 'n': len(prompts), 'identical_A_B': same, 'file': f'kld/{name}',
                'model_root': record['model_root'], 'corpus_sha256': fingerprint,
                'errors': {k: sum(1 for x in v['answers'] if x.get('error') or not x['steps'])
                           for k, v in record['passes'].items()},
