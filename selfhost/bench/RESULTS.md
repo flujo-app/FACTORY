@@ -24,7 +24,9 @@ Measured on 2026-12-08 on one Modal B300 (288 GB), with Qwen's own FP8 weights
   in the text was found every time (52 of 52), up to the full 1M tokens.
 - **Real agents:** 100 Codex agents on 10 Fly machines built 10 small libraries against one
   deployed B300 in 10 minutes; all 2,851 of their tests pass, 96% of what they read came from the
-  cache, and no once-a-minute reading found a request waiting for the GPU.
+  cache, and no once-a-minute reading found a request waiting for the GPU. Then **200 agents on 20
+  machines, same GPU: all 5,625 tests pass**, every team finished within 11 minutes of starting
+  (median 6.8), up to 85 requests at once with none waiting, and output peaked at 9,175 tok/s.
 - **Agents with long conversations:** one B300 carries **128–160 agents with histories up to
   256k tokens**, or **96 agents up to 512k**, each answering at 43–60 tok/s with every turn done
   in under ~10 s; 96–98% of every prompt comes from the cache. That is about $0.07–0.11 per
@@ -191,16 +193,44 @@ the lead assigns, reviews, has problems fixed, runs the whole suite and writes a
 | Time | 10.3 minutes from the first turn to the last answer (machines up in 2 minutes) |
 | Tokens | 96.3M read, **95.8% from the prompt cache**; 2.03M written (0.98M of it thinking) |
 | GPU | up to 59 requests at once and none waiting in any once-a-minute reading; up to **7,931 output tok/s**, 3,300 tok/s on average |
-| Cost | Modal about $3 for the deployment's whole life (start, checks, run); Fly about $0.40 |
+| Cost | Modal $3.39 for the deployment's whole life (start, checks, run); Fly about $0.40 |
 
 The agents' only trouble was FACTORY's board tools: 383 task updates with a status name the tool
 does not accept (its schema does not list them), 85 calls to workflow tools that this fleet type
 does not offer, and 53 messages sent in the wrong shape (15 of them reached the database before
 being refused). Every team recovered, but these are worth fixing for open models.
 
+## Twice the agents on the same GPU: 200 Codex agents on Fly
+
+Same deployment settings and the same goal, with twice the fleet: 20 machines with one lead and 9
+Codex agents each, 200 agents. A first try stopped at 14 machines: every machine's entry in Fly's
+machine list carries FACTORY's ~0.6 MB package, so the list outgrew flujo-cloud's 8 MiB output
+limit, which also blocked stopping that fleet. flujo-app/flujo-cloud#21 raised the limit to
+64 MiB; the 14 machines were removed and all 20 started fresh.
+
+| | |
+|---|---|
+| Result | **20 of 20 teams finished; all 5,625 tests pass** (249–347 per team). Checked afterwards by running each team's whole suite on its own machine: every team has 9 modules, 9 test files and a report |
+| Time | each team's final suite first passed 4.3–10.9 minutes after the team started (median 6.8). The machines started one after another over 4 minutes, so the last team was done 13.0 minutes after the first one started |
+| Tokens | 266.8M read, **96.3% from the prompt cache**; 4.51M written (about 2.2M of it thinking); 81.5% of the guessed tokens were accepted |
+| GPU | up to 85 requests at once (of 512 slots) and none waiting in any reading (about every 40 s); the cache was at most 12% full; up to **9,175 output tok/s** |
+| Cost | Modal $6.47 for the deployment's whole life (start, checks, the stopped first try, the run); Fly about $2 |
+
+Twice the agents wrote 2.2 times as many tokens as the 100-agent run, and the GPU's peak output
+rose 16%. Memory was far from full and requests never queued; with more requests at once, each
+one gets a smaller share of the GPU's speed, so a single answer comes a little slower.
+
+The wall time went to two places. The machines started one by one, about 13 seconds apart. And
+after a team's suite passed, its lead and workers kept checking the board, confirming and
+re-running the suite: 322 of 533 turns (60%) came after the team was done, but only 11% of the
+written tokens. The board tools tripped the agents in the same three ways as above: 675 task
+updates with a status the tool does not accept, 295 calls to workflow tools this fleet does not
+offer, 103 invalid identifiers, plus 34 messages refused by the database.
+
 ## Spend
 
-Modal: $33.83 of the $100 budget (bench $30.83 for all speed, long-context and agent tests, the
-FACTORY deployment $3.00). Fly: about $0.40 of the $50 (list price, 10 machines for ~12 minutes).
+Modal: $40.69 of the $100 budget (bench $30.83 for all speed, long-context and agent tests; the
+FACTORY deployment for 100 agents $3.39, for 200 agents $6.47). Fly: about $2.50 of the $50 (list
+price; 10 machines for ~12 minutes, then 14 and 20 machines for ~11 and ~24 minutes).
 The bench keeps three Modal volumes (weights, compiled kernels, results), so a rerun starts in
 about 2.5 minutes.
