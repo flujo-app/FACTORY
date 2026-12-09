@@ -291,8 +291,12 @@ layers), so it was stopped after 4 layers and not finished.
 
 ## Spend
 
-Modal: $40.69 of the $100 budget (bench $30.83 for all speed, long-context and agent tests; the
-FACTORY deployment for 100 agents $3.39, for 200 agents $6.47). Fly: about $2.50 of the $50 (list
+Modal: $63.17 of the $100 budget (bench $49.22 for all speed, long-context, quality and agent
+tests; the FACTORY deployment for 100 agents $3.39, for 200 agents $6.47). The 4-bit tests of
+2026-12-09 took $22.49 of it: Qwen's BF16 weights as the reference, the two third-party builds,
+the quality check and the speed runs ($18.39 of bench time), fetching the builds ($0.16) and the
+first layers of our own 4-bit build before it was stopped ($3.94). Modal's report may still add
+the last minutes. Fly: about $2.50 of the $50 (list
 price; 10 machines for ~12 minutes, then 14 and 20 machines for ~11 and ~24 minutes).
 The bench keeps three Modal volumes (weights, compiled kernels, results), so a rerun starts in
 about 2.5 minutes.

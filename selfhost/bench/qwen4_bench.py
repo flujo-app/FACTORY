@@ -121,6 +121,24 @@ def read_source(patterns: list, grep: str = '', limit: int = 60000):
     return out
 
 
+def weights_option(value: str):
+    """--weights as typed: '' or 'fp8' is Qwen's FP8 (False), 'bf16' Qwen's BF16 (True), and a folder
+    (it has a '/': `community/<name>` or a path in the weights volume) is passed on as is."""
+    value = (value or '').strip()
+    if value.lower() in ('', 'fp8'):
+        return False
+    if value.lower() == 'bf16':
+        return True
+    if '/' in value and not value.endswith('/'):
+        return value
+    raise SystemExit(f"--weights {value!r}: use fp8, bf16, community/<name> or a folder in the weights volume")
+
+
+def weights_label(weights) -> str:
+    """How a record names the weights: fp8, bf16 or the folder."""
+    return 'bf16' if weights is True else ('fp8' if weights is False else weights)
+
+
 def _model_path(bf16) -> str:
     """Qwen's FP8 weights (False), Qwen's BF16 weights (True), or a folder (a str): `community/<name>` in
     the third-party test volume, any other relative path in the weights volume."""

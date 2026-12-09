@@ -2,8 +2,10 @@
 
 Coding-agent shaped work: explain a file, find a bug, write tests, continue a document.
 Usage: python nextword_corpus.py <repo root> <out corpus.json>
-The 2026-12-09 runs used FACTORY at commit 5cbb17e as checked out on Windows, with CRLF line endings
-(the prompts change with the files and their line endings).
+The prompts change with the tracked files and their line endings. The 2026-12-09 records used
+FACTORY at commit 5cbb17e checked out on Windows (CRLF); to rebuild exactly those prompts:
+    git -c core.autocrlf=true worktree add <dir> 5cbb17e && python nextword_corpus.py <dir> corpus.json
+and check the fingerprint nextword_compare.FIRST_CORPUS.
 """
 import json
 import pathlib

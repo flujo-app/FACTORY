@@ -12,10 +12,13 @@ corpus order, pass B in a shuffled order with fewer at once, so the batches diff
 same setting is the everyday noise of a busy server; comparing settings is done by nextword_compare.py.
 
 The full record goes to /results/kld/<label>.json.gz (the results volume); result.json keeps a summary.
+The record names the model folder vLLM served and a fingerprint of the prompts, so a comparison can
+refuse records that answered different prompts. Log-probabilities are stored to 5 decimals.
 """
 import argparse
 import asyncio
 import gzip
+import hashlib
 import json
 import pathlib
 import random
@@ -53,6 +56,16 @@ async def run_pass(url, model, prompts, order, concurrency, max_tokens):
             'answers': sorted(answers, key=lambda a: a['i'])}
 
 
+async def served_model(url):
+    """The folder vLLM loaded (its /v1/models 'root'), so a record says which weights answered."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+            async with session.get(f'{url}/v1/models') as r:
+                return (await r.json())['data'][0].get('root')
+    except Exception as error:  # noqa: BLE001 - the record is still useful without it
+        return f'unknown ({type(error).__name__})'
+
+
 async def main():
     p = argparse.ArgumentParser()
     p.add_argument('--url', required=True)
@@ -65,7 +78,9 @@ async def main():
     prompts = json.loads(pathlib.Path(a.corpus_json).read_text(encoding='utf-8'))['prompts']
     shuffled = list(range(len(prompts)))
     random.Random(7).shuffle(shuffled)
-    record = {'label': a.label, 'n': len(prompts), 'max_tokens': a.max_tokens, 'passes': {}}
+    fingerprint = hashlib.sha256(json.dumps(prompts, ensure_ascii=False).encode('utf-8')).hexdigest()
+    record = {'label': a.label, 'n': len(prompts), 'max_tokens': a.max_tokens, 'corpus_sha256': fingerprint,
+              'model_root': await served_model(a.url), 'passes': {}}
     for name, order, concurrency in (('A', list(range(len(prompts))), len(prompts)), ('B', shuffled, 48)):
         record['passes'][name] = await run_pass(a.url, a.model, prompts, order, concurrency, a.max_tokens)
         done = record['passes'][name]
@@ -77,8 +92,12 @@ async def main():
     with gzip.open(target / f'{a.label}.json.gz', 'wt', encoding='utf-8') as f:
         json.dump(record, f)
     same = sum(1 for x, y in zip(record['passes']['A']['answers'], record['passes']['B']['answers'])
-               if [s[0] for s in x['steps']] == [s[0] for s in y['steps']])
+               if x['steps'] and y['steps'] and not x.get('error') and not y.get('error')
+               and [s[0] for s in x['steps']] == [s[0] for s in y['steps']])
     summary = {'label': a.label, 'n': len(prompts), 'identical_A_B': same, 'file': f'kld/{a.label}.json.gz',
+               'model_root': record['model_root'], 'corpus_sha256': fingerprint,
+               'errors': {k: sum(1 for x in v['answers'] if x.get('error') or not x['steps'])
+                          for k, v in record['passes'].items()},
                'seconds': {k: v['seconds'] for k, v in record['passes'].items()}}
     pathlib.Path(a.out).write_text(json.dumps(summary))
     print('LEVEL_JSON ' + json.dumps(summary), flush=True)

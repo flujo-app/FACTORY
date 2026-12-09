@@ -51,6 +51,7 @@ def main():
     p.add_argument('rest', nargs=argparse.REMAINDER)
     a = p.parse_args()
     rest = a.rest[1:] if a.rest[:1] == ['--'] else a.rest
+    weights = qb.weights_option(a.weights)
     cfg = dict(SETTINGS[a.setting])
     if a.max_model_len:
         args = list(cfg['args'])
@@ -71,7 +72,6 @@ def main():
     with qb.app.run():
         bench = qb.Bench()
         log(f'{a.name}: starting vLLM ({a.setting}) and the client')
-        weights = True if a.weights == 'bf16' else (a.weights or False)
         started = bench.client_start.remote(a.name, cfg['args'], cfg.get('env', {}), files, argv, weights=weights)
         log(f'{a.name}: {json.dumps(started)[:600]}')
         polled = {}
@@ -96,7 +96,7 @@ def main():
             pass
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    record = {'name': a.name, 'setting': a.setting, 'weights': a.weights or 'fp8', 'config': cfg, 'client_args': rest,
+    record = {'name': a.name, 'setting': a.setting, 'weights': qb.weights_label(weights), 'config': cfg, 'client_args': rest,
               'start': started,
               'final': polled}
     (out / f'{time.strftime("%Y%m%d-%H%M%S")}-{a.name}.json').write_text(json.dumps(record, indent=1))

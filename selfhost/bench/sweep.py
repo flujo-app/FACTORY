@@ -120,7 +120,7 @@ def main():
         sys.exit(f'unknown settings: {unknown}')
     out_dir = pathlib.Path(a.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    weights = True if a.weights == 'bf16' else (a.weights or False)
+    weights = qb.weights_option(a.weights)
     began = time.monotonic()
 
     def cost():
@@ -146,7 +146,7 @@ def main():
                 started = {'ok': False, 'error': f'{type(error).__name__}: {error}'}
             log(f'{name}: start {"ok" if started.get("ok") else "FAILED"} in {time.monotonic() - t:.0f}s '
                 f'({started.get("startup_s")}s vLLM)')
-            record = {'name': name, 'weights': a.weights or 'fp8', 'config': cfg, 'levels': levels, 'start': started}
+            record = {'name': name, 'weights': qb.weights_label(weights), 'config': cfg, 'levels': levels, 'start': started}
             if started.get('ok'):
                 try:
                     record['run'] = bench.run.remote(name, cfg['args'], cfg.get('env', {}), bf16=weights,
@@ -156,7 +156,7 @@ def main():
             else:
                 print(started.get('log_tail', '')[-4000:], flush=True)
             stamp = time.strftime('%Y%m%d-%H%M%S')
-            tag = '-' + a.weights.split('/')[-1] if a.weights else ''
+            tag = '' if weights is False else '-' + qb.weights_label(weights).split('/')[-1]
             (out_dir / f'{stamp}-{name}{tag}.json').write_text(json.dumps(record, indent=1))
             result = (record.get('run') or {}).get('result') or {}
             line = {lv['concurrency']: lv['pooled_tok_s'] for lv in result.get('levels', [])}
