@@ -48,9 +48,13 @@ app = modal.App('qwen4-bench')
 weights = modal.Volume.from_name('qwen4-bench-hf', create_if_missing=True)
 compile_cache = modal.Volume.from_name('qwen4-bench-vllm', create_if_missing=True)
 results = modal.Volume.from_name('qwen4-bench-results', create_if_missing=True)
+# Third-party builds, for tests on these rented GPUs only: their weights and config, with the
+# tokenizer and code files copied from Qwen's own release. Never used by selfhost/modal deployments.
+COMMUNITY = '/root/community'
+community = modal.Volume.from_name('qwen4-community-test', create_if_missing=True)
 # FlashInfer's own kernel folder already holds files in the image, so it cannot be a volume;
 # its JIT kernels are rebuilt once per container (about a minute).
-VOLUMES = {HF: weights, '/root/.cache/vllm': compile_cache, RESULTS: results}
+VOLUMES = {HF: weights, '/root/.cache/vllm': compile_cache, RESULTS: results, COMMUNITY: community}
 
 
 @app.function(image=image, cpu=8, memory=16384, volumes={HF: weights}, timeout=60 * 60)
@@ -117,7 +121,15 @@ def read_source(patterns: list, grep: str = '', limit: int = 60000):
     return out
 
 
-def _model_path(bf16: bool) -> str:
+def _model_path(bf16) -> str:
+    """Qwen's FP8 weights (False), Qwen's BF16 weights (True), or a folder (a str): `community/<name>` in
+    the third-party test volume, any other relative path in the weights volume."""
+    if isinstance(bf16, str):
+        if bf16.startswith('/'):
+            return bf16
+        if bf16.startswith('community/'):
+            return f'{COMMUNITY}/{bf16.split("/", 1)[1]}'
+        return f'{HF}/{bf16}'
     from huggingface_hub import snapshot_download
     model, revision = (MODEL_BF16, REVISION_BF16) if bf16 else (MODEL, REVISION)
     return snapshot_download(model, revision=revision, local_files_only=True)
@@ -300,11 +312,11 @@ class Bench:
 
     @modal.method()
     def client_start(self, name: str, args: list, env: dict, files: dict, argv: list,
-                     ready_minutes: float = 27) -> dict:
+                     ready_minutes: float = 27, weights=False) -> dict:
         """Start a client script (sent as text in `files`) in the background against this
         container's vLLM; poll it with client_poll. Calls stay short, so the per-call limit
         never cuts a long test; the container lives on while it is polled."""
-        started = self._ensure(name, args, env or {}, False, ready_minutes)
+        started = self._ensure(name, args, env or {}, weights, ready_minutes)
         if not started['ok']:
             self._save(name + '-start', {'name': name, 'args': args, 'env': env, 'started': started})
             results.commit()

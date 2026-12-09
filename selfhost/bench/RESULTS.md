@@ -23,14 +23,17 @@ Measured on 2026-12-08 on one Modal B300 (288 GB), with Qwen's own FP8 weights
   conversation starts in 0.2 s, because its history comes from the cache. A code hidden anywhere
   in the text was found every time (52 of 52), up to the full 1M tokens.
 - **Real agents:** 100 Codex agents on 10 Fly machines built 10 small libraries against one
-  deployed B300 in 10 minutes; all 2,851 of their tests pass, 96% of what they read came from the
-  cache, and no once-a-minute reading found a request waiting for the GPU. Then **200 agents on 20
-  machines, same GPU: all 5,625 tests pass**, every team finished within 11 minutes of starting
-  (median 6.8), up to 85 requests at once with none waiting, and output peaked at 9,175 tok/s.
+  deployed B300 in 10 minutes; 96% of what they read came from the cache, and no once-a-minute
+  reading found a request waiting for the GPU. Then **200 agents on 20 machines, same GPU: all 20
+  teams done 13 minutes after the first one started** (each team 4.3–10.9 minutes, median 6.8),
+  up to 85 requests at once with none waiting, and output peaked at 9,175 tok/s.
 - **Agents with long conversations:** one B300 carries **128–160 agents with histories up to
   256k tokens**, or **96 agents up to 512k**, each answering at 43–60 tok/s with every turn done
   in under ~10 s; 96–98% of every prompt comes from the cache. That is about $0.07–0.11 per
   agent-hour.
+- **4-bit weights:** two third-party NVFP4 builds of the model reach up to 36,958 tok/s, about a
+  fifth more, but move its word choices three to four times as far from Qwen's original as
+  Qwen's own FP8 does; FACTORY stays on FP8 (details below).
 
 ## Why this model is so fast
 
@@ -220,6 +223,71 @@ one gets a smaller share of the GPU's speed, so a single answer comes a little s
 The machines start one by one, about 13 seconds apart, so starting them together would bring the
 last team in sooner. After a team's suite passed, its agents kept confirming for a while: 60% of
 the turns, but only 11% of the written tokens.
+
+## 4-bit weights (NVFP4): faster, but further from Qwen's own model
+
+On 2026-12-09, kenwaylabs published two 4-bit (NVFP4) builds of Qwen4-35B-A3B: one with almost
+everything in 4 bits, and one that keeps attention in 8 bits. They are third-party uploads, not
+Qwen's, so they were tested only on rented Modal GPUs, from a separate test volume
+(`qwen4-community-test`), at pinned revisions (`82bf5257…` and `629eca16…`). Only their weights
+and `config.json` came from kenwaylabs; tokenizer and code files are Qwen's own (they were
+byte-identical anyway). The FACTORY deployment profile never loads them.
+
+`sweep.py` and `agents.py` take `--weights community/<name>` (or `bf16` for Qwen's original
+16-bit weights) for such tests.
+
+**Speed** (best setting `mtp1+seq1024+fp16sr+autotune+bt32k+rust`, same method as above, output
+tokens per second, whole GPU):
+
+| Weights | 1 request | 256 at once | 512 | 768 | 1,024 |
+|---|---|---|---|---|---|
+| Qwen FP8, record run (2026-12-08) | | 21,672 | 27,084 | 28,970 | 30,244 |
+| Qwen FP8, fresh machine 1 (2026-12-09) | 476 | 21,481 | 26,676 | 28,538 | 29,842 |
+| Qwen FP8, fresh machine 2 (2026-12-09) | 472 | 21,444 | 26,891 | 24,388¹ | 30,130 |
+| kenwaylabs NVFP4-FP8-Attn | 526 | 25,689 | 32,009 | 34,231 | 35,690 |
+| kenwaylabs NVFP4 | 599 | 27,124 | 33,216 | 35,229 | **36,958** |
+
+Against Qwen's FP8 the all-4-bit build is about 26% faster for a single request and 23% faster at
+1,024 at once (36,958 against 29,842–30,244); the build with 8-bit attention 11% and 19%. All runs
+answered the 144 fixed questions correctly, and the extra guessed token was accepted equally often
+(1.76–1.78 tokens per step).
+
+¹ One of the three repeats was slow (18,599); the other two gave 28,852 and 28,912. A third FP8
+machine the same afternoon ran far below the others (21,029 at 1,024 and 229 for one request,
+with its repeats 6% apart and the GPU drawing a quarter less power); it is left out as a bad
+machine, and its result file stays in `results/` (`20261209-172403-…`).
+
+**Quality.** 144 right answers say little about small shifts, so a finer check was added
+(`nextword.py`, `nextword_compare.py`, `nextword_corpus.py`): 256 coding-agent prompts built from
+this repository's own files (explain a file, find a bug, write tests, continue a document); each
+setting answers them word by word without randomness and records its 20 most likely next words
+at every step. Two settings are then walked side by side while they still agree, measuring how
+far their next-word chances differ (mean KL divergence over the words both top-20 lists share,
+plus one bucket for the rest, so a lower bound) and how often the top word differs. Each setting
+runs twice, all at once in order and shuffled 48 at a time, so "same weights, other batching"
+shows the everyday noise of a busy server. Reference: Qwen's original BF16 weights.
+
+| Weights (setting `agents-base`, no MTP) | Shift from BF16 (mean KL) | Top word differs, per 1,000 | Same weights, other batching (KL · differs per 1,000) |
+|---|---|---|---|
+| Qwen BF16 (reference) | – | – | 0.013 · 31 |
+| Qwen FP8 (what we serve) | 0.041–0.043 | 58–66 | 0.017 · 38 |
+| Qwen FP8, FP16 state (the `qwen4` profile's `mtp1-fp16`) | 0.041–0.045 | 60–66 | 0.026 · 52 |
+| kenwaylabs NVFP4-FP8-Attn | 0.116–0.117 | 100–103 | 0.037 · 50 |
+| kenwaylabs NVFP4 | 0.180–0.183 | 128 | 0.081 · 82 |
+
+- Qwen's FP8 moves the model about three times as far as batching noise does. The 4-bit builds
+  move it about **3× (FP8 attention) and 4× (all 4-bit) as far as Qwen's FP8**, and change the
+  top word 1.6 to 2 times as often. 4-bit attention also makes the build less steady under
+  different batching.
+- The FP16 state that the deployment profile uses for long conversations costs nothing
+  measurable: FP8 with FP32 state against FP8 with FP16 state differs by 0.011–0.021, inside
+  that setting's own batching noise.
+
+So the 4-bit builds buy about a fifth more peak speed with a clearly larger quality shift. FACTORY
+stays on Qwen's FP8. A build that puts only the experts in 4 bits (attention and everything else
+untouched, as RadixArk's recipe does) should land between the two; making one with NVIDIA
+ModelOpt from Qwen's BF16 weights takes about 3 hours on a B300 (4–5 minutes per layer, 40
+layers), so it was stopped after 4 layers and not finished.
 
 ## Spend
 
