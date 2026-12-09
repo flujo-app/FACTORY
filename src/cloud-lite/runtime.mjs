@@ -282,7 +282,7 @@ export async function runCloudLiteMachine(config) {
     }
     const sessionFile = `/data/factory/${agent.id}.session.json`;
     const { sandbox, config: configOverride } = nativeAgentConfig({ plan, slot, directory, mcpSecrets,
-      board: { command: process.execPath, args: [proxy], env: { FACTORY_BOARD_URL: boardUrl, FACTORY_BOARD_TOKEN: agent.token } } });
+      board: boardServer({ proxy, url: boardUrl, token: agent.token, plan }) });
     const instructions = slot?.instructions ?? plan.agentInstructions ?? `You are ${agent.id}, ${agent.role}, on machine ${machine}. Your orchestrator is ${rootId}. Team: ${bootstrap.agents.map(x => x.id).join(', ')}.\nUse FACTORY identity/status/claim/message/inbox/checkpoint tools. Claim a stable task:<name> before work (issue:/pr: are available for repository work). One team owns each item. Orchestrators coordinate across teams; workers communicate within their team.\n${agent.role === 'orchestrator' ? 'Actively decompose and complete the original goal. Delegate useful work, resolve dependencies, and integrate the outputs into one coherent final deliverable. Keep unmet acceptance requirements open.' : 'Produce or independently review your assigned deliverable and report evidence and remaining requirements.'}\nRetain native tools. Respect task-specific instructions and validation/publication policy. Work can be research, analysis, documents, data, operations or software; do not invent a repository or software checks for unrelated tasks. Save deliverables under your workspace or /data/results. Record progress and evidence. Credentials must never enter deliverables, messages or traces.\nThe original user goal follows unchanged.`;
     let result; let recovering = existsSync(sessionFile); let unavailableSession;
     if (recovering) {
@@ -482,6 +482,11 @@ export function codexEnvironment({ plan, home, githubToken, deployKey, providerK
  * Sandbox and per-thread configuration override for one native agent session. The plan's extra MCP
  * servers come after the board, with their keys filled in; the board's name stays reserved.
  */
+/** Each agent's board server. It learns the fleet's workflow profile, so a baseline fleet lists only the tools it can use. */
+export function boardServer({ proxy, url, token, plan, command = process.execPath }) {
+  return { command, args: [proxy], env: { FACTORY_BOARD_URL: url, FACTORY_BOARD_TOKEN: token, FACTORY_WORKFLOW_PROFILE: plan.workflow ?? 'baseline' } };
+}
+
 export function nativeAgentConfig({ plan, slot, directory, board, mcpSecrets }) {
   const sandbox = plan.sandbox ?? 'danger-full-access';
   const servers = { ...resolveMcpServers(plan.mcpServers, mcpSecrets),

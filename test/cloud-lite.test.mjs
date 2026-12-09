@@ -36,6 +36,59 @@ test('board rejects cross-machine subagent messages while allowing orchestrator 
     assert.equal(board.call(a('m0-a2'), 'factory_inbox').messages.length, 1);
   } finally { board.close(); }
 });
+test('board reads everyday status words, gives released work back and names the valid statuses', () => {
+  const p = plan(); const credentials = Object.fromEntries(agentInventory(p).map(x => [x.id, secret()]));
+  const board = new CloudLiteBoard(join(fresh(), 'board.sqlite'), { plan: p, credentials });
+  try {
+    const a = id => board.authenticate(credentials[id]);
+    const claim = resource => board.call(a('m0-a0'), 'factory_status').claims.find(x => x.resource === resource);
+    board.call(a('m0-a1'), 'factory_claim', { resource: 'task:strings' });
+    for (const [word, status] of [['in_progress', 'running'], ['In Review', 'review'], ['done', 'closed'], ['completed', 'closed'], ['blocked', 'held'], ['claimed', 'claimed']]) {
+      assert.deepEqual(board.call(a('m0-a1'), 'factory_task_update', { resource: 'task:strings', status: word }), { recorded: true, status, provenance: 'agent-reported' });
+      assert.equal(claim('task:strings').status, status, word);
+    }
+    assert.throws(() => board.call(a('m0-a1'), 'factory_task_update', { resource: 'task:strings', status: 'waiting-assignment' }),
+      /Invalid task status "waiting-assignment"\. Use one of: claimed, running, review, ready, merged, closed, failed, held, released\./);
+    assert.throws(() => board.call(a('m0-a1'), 'factory_task_update', { resource: 'strings', status: 'done' }), /stable task:, pr:, issue:, or review: resource/);
+    // Reporting on work nobody claimed claims it for the reporter; nobody else can then change it.
+    board.call(a('m0-a2'), 'factory_task_update', { resource: 'task:arrays', status: 'working', details: 'started on chunk()' });
+    assert.equal(claim('task:arrays').owner, 'm0-a2'); assert.equal(claim('task:arrays').status, 'running');
+    assert.deepEqual(claim('task:arrays').details, { note: 'started on chunk()' });
+    assert.throws(() => board.call(a('m1-a0'), 'factory_task_update', { resource: 'task:arrays', status: 'done' }), /Only the assigned owner .*belongs to m0-a2/);
+    assert.throws(() => board.call(a('m0-a3'), 'factory_task_update', { resource: 'task:arrays', status: 'done' }), /Only the assigned owner/);
+    assert.equal(board.call(a('m0-a0'), 'factory_task_update', { resource: 'task:arrays', status: 'review' }).status, 'review', 'the orchestrator may update its team');
+    // Released work goes back to the pool and can be claimed again, even by another team.
+    board.call(a('m0-a2'), 'factory_task_update', { resource: 'task:arrays', status: 'released' });
+    assert.equal(claim('task:arrays'), undefined);
+    assert.equal(board.call(a('m1-a0'), 'factory_claim', { resource: 'task:arrays' }).claimed, true);
+  } finally { board.close(); }
+});
+test('board messages accept the shapes open models send', () => {
+  const p = plan(); const credentials = Object.fromEntries(agentInventory(p).map(x => [x.id, secret()]));
+  const board = new CloudLiteBoard(join(fresh(), 'board.sqlite'), { plan: p, credentials });
+  try {
+    const a = id => board.authenticate(credentials[id]);
+    // The recipient and id inside the message.
+    assert.deepEqual(board.call(a('m0-a8'), 'factory_message', { message: { recipient: 'm0-a0', messageId: 'm0-a8-ready', text: 'ready' } }), { duplicate: false });
+    // Plain text, no id, the lead named by its role: a retry of the same message is still recognised.
+    const sent = board.call(a('m0-a3'), 'factory_message', { recipient: 'orchestrator', message: 'Which module is mine?' });
+    assert.equal(sent.duplicate, false); assert.match(sent.messageId, /^msg-[0-9a-f]{24}$/);
+    assert.deepEqual(board.call(a('m0-a3'), 'factory_message', { recipient: 'orchestrator', message: 'Which module is mine?' }), { duplicate: true, messageId: sent.messageId });
+    // agent:<id>, and an id with characters ids cannot hold.
+    assert.deepEqual(board.call(a('m0-a4'), 'factory_message', { recipient: 'agent:m0-a0', messageId: 'task:arrays ready', message: { text: 'arrays done' } }),
+      { duplicate: false, messageId: 'task-arrays-ready' });
+    // An id reused for a different message gets an id of its own instead of an error.
+    const again = board.call(a('m0-a8'), 'factory_message', { recipient: 'm0-a0', messageId: 'm0-a8-ready', message: { text: 'still waiting' } });
+    assert.equal(again.duplicate, false); assert.match(again.messageId, /^m0-a8-ready\.[0-9a-f]{16}$/);
+    assert.deepEqual(board.call(a('m0-a0'), 'factory_inbox').messages.map(m => m.payload.text).sort(), ['Which module is mine?', 'arrays done', 'ready', 'still waiting']);
+    // Unknown names are answered with the team; the machine policy still holds, and a machine name means its lead.
+    assert.throws(() => board.call(a('m0-a3'), 'factory_message', { recipient: 'everyone', message: 'hi' }), /Unknown recipient "everyone"\. Name an agent id; your team is m0-a0, m0-a1, /);
+    assert.throws(() => board.call(a('m0-a3'), 'factory_message', { message: { text: 'no recipient' } }), /Unknown recipient\. Name an agent id/);
+    assert.throws(() => board.call(a('m0-a3'), 'factory_message', { recipient: 'm1', message: 'hi' }), /communication policy/);
+    assert.equal(board.call(a('m0-a0'), 'factory_message', { recipient: 'm1', message: 'leads may talk' }).duplicate, false);
+    assert.equal(board.call(a('m1-a0'), 'factory_inbox').messages[0].payload.text, 'leads may talk');
+  } finally { board.close(); }
+});
 test('separate controller connections cannot assign the same resource to two machines', () => {
   const p = plan(); const credentials = Object.fromEntries(agentInventory(p).map(x => [x.id, secret()])); const db = join(fresh(), 'board.sqlite');
   const first = new CloudLiteBoard(db, { plan: p, credentials }); const second = new CloudLiteBoard(db, { plan: p, credentials });
