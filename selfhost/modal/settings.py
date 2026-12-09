@@ -16,7 +16,10 @@ HERE = Path(__file__).resolve().parent
 PROFILES_DIR = HERE / 'profiles'
 PRICES = json.loads((HERE / 'prices.json').read_text(encoding='utf-8'))
 GPU_MEMORY_GIB = {'L40S': 48, 'A100-80GB': 80, 'RTX-PRO-6000': 96, 'H100': 80, 'H200': 141, 'B200': 180, 'B300': 288}
-KV_DTYPES = ('auto', 'bf16', 'fp8')
+KV_DTYPES = ('auto', 'bf16', 'fp8', 'nvfp4')
+# Attention cache bytes per token relative to 'auto' (BF16): FP8 halves it; NVFP4 stores 4-bit values
+# plus a scale per 16 values, about 3.5 times smaller.
+KV_DIVISOR = {'auto': 1, 'bf16': 1, 'fp8': 2, 'nvfp4': 3.5}
 # Each replica is its own web function (and URL) with at most one GPU container.
 MAX_REPLICAS = 4
 REPLICA_FUNCTIONS = ('serve', 'serve_b', 'serve_c', 'serve_d')
@@ -94,8 +97,8 @@ class Settings:
             raise ValueError(f'unknown gpu {self.gpu!r}; expected one of {sorted(GPU_MEMORY_GIB)}')
         if not 1 <= self.gpu_count <= 8:
             raise ValueError('gpu_count must be within 1..8')
-        if not 1024 <= self.max_model_len <= 1_000_000:
-            raise ValueError('max_model_len must be within 1024..1000000')
+        if not 1024 <= self.max_model_len <= 1_048_576:
+            raise ValueError('max_model_len must be within 1024..1048576')
         if self.kv_cache_dtype not in KV_DTYPES:
             raise ValueError(f'kv_cache_dtype must be one of {KV_DTYPES}')
         if not 0.5 <= self.gpu_memory_utilization <= 0.98:
@@ -144,7 +147,7 @@ class Settings:
 
     def estimate_gib(self):
         """Memory for one request at the full context. A calculation, not a measurement."""
-        per_token = self.kv_bytes_per_token / (2 if self.kv_cache_dtype == 'fp8' else 1)
+        per_token = self.kv_bytes_per_token / KV_DIVISOR[self.kv_cache_dtype]
         kv = self.max_model_len * per_token / 2**30
         usable = GPU_MEMORY_GIB[self.gpu] * self.gpu_count * self.gpu_memory_utilization
         total = self.weights_gib + kv + self.state_gib_per_sequence

@@ -1,0 +1,468 @@
+{
+ "name": "agents512k-mtp1-fp16",
+ "setting": "agents-mtp1-fp16",
+ "config": {
+  "args": [
+   "--tensor-parallel-size",
+   "1",
+   "--max-model-len",
+   "600000",
+   "--gpu-memory-utilization",
+   "0.90",
+   "--kv-cache-dtype",
+   "nvfp4",
+   "--attention-config.indexer_kv_dtype",
+   "fp8",
+   "--enable-prefix-caching",
+   "--language-model-only",
+   "--max-num-seqs",
+   "512",
+   "--max-num-batched-tokens",
+   "16384",
+   "--async-scheduling",
+   "--speculative-config",
+   "{\"method\": \"mtp\", \"num_speculative_tokens\": 1, \"index_share_for_mtp_iteration\": true}",
+   "--mamba-ssm-cache-dtype",
+   "float16",
+   "--enable-mamba-cache-stochastic-rounding",
+   "--mamba-cache-philox-rounds",
+   "5"
+  ]
+ },
+ "client_args": [
+  "--levels",
+  "16,32,64,96,128",
+  "--compact-tokens",
+  "512000",
+  "--window",
+  "150",
+  "--settle",
+  "20",
+  "--settle-max",
+  "900",
+  "--max-minutes",
+  "80"
+ ],
+ "start": {
+  "name": "agents512k-mtp1-fp16",
+  "started": {
+   "ok": true,
+   "startup_s": 240.1,
+   "cmd": [
+    "vllm",
+    "serve",
+    "/__modal/volumes/vo-rjFp4HCYdUARa7PWa48Lcx/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/96ea0a8503cae69ab63ba4710bce595e50d2998e",
+    "--served-model-name",
+    "qwen4-35b-a3b",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "8000",
+    "--trust-remote-code",
+    "--seed",
+    "1234",
+    "--tensor-parallel-size",
+    "1",
+    "--max-model-len",
+    "600000",
+    "--gpu-memory-utilization",
+    "0.90",
+    "--kv-cache-dtype",
+    "nvfp4",
+    "--attention-config.indexer_kv_dtype",
+    "fp8",
+    "--enable-prefix-caching",
+    "--language-model-only",
+    "--max-num-seqs",
+    "512",
+    "--max-num-batched-tokens",
+    "16384",
+    "--async-scheduling",
+    "--speculative-config",
+    "{\"method\": \"mtp\", \"num_speculative_tokens\": 1, \"index_share_for_mtp_iteration\": true}",
+    "--mamba-ssm-cache-dtype",
+    "float16",
+    "--enable-mamba-cache-stochastic-rounding",
+    "--mamba-cache-philox-rounds",
+    "5"
+   ]
+  },
+  "client": "running"
+ },
+ "final": {
+  "state": "exited 0",
+  "tail": [
+   "[loadtest 04:33:25 +    0s] 692 documents; 3.38 characters per token (measured)",
+   "[loadtest 04:33:45 +   20s] level 16: 16 new agents (mean start length 172,181 tokens); waiting for their first answers",
+   "LEVEL_JSON {\"agents\": 16, \"newAgentsWarmSec\": 22, \"windowSec\": 150, \"requests\": 592, \"errors\": 0, \"errorSamples\": [], \"outputTokPerSec\": 1184.4, \"perAgentDecodeTokPerSec\": {\"p50\": 224.4, \"p10\": 172.2, \"p90\": 311.0}, \"ttftSec\": {\"p50\": 0.2, \"p90\": 0.4, \"p99\": 0.5, \"max\": 0.7}, \"turnSec\": {\"p50\": 1.6, \"p90\": 2.0}, \"contextTokens\": {\"mean\": 254061, \"max\": 513366}, \"outputTokensPerTurn\": 300, \"serverPromptTokPerSec\": 1005026, \"serverGenTokPerSec\": 1185, \"prefixCacheHitRate\": 0.979, \"perRequestCachedShare\": null, \"mtpAcceptance\": 0.917, \"preemptions\": 0.0, \"gpuCacheUsePct\": {\"mean\": 4.3, \"max\": 11.9}, \"running\": {\"mean\": 5.1, \"max\": 13.0}, \"waiting\": {\"mean\": 0.0, \"max\": 0.0}}",
+   "[loadtest 04:36:57 +  212s] level 16: 1184.4 tok/s total, per agent p50 224.4 tok/s, ttft p50 0.2s p90 0.4s, turn p50 1.6s, ctx mean 254061, cache hit 0.979, gpu cache 4.3% (max 11.9), running 5.1 waiting 0.0, preempt 0.0, mtp 0.917, errors 0/592",
+   "[loadtest 04:37:07 +  222s] level 32: 16 new agents (mean start length 191,703 tokens); waiting for their first answers",
+   "LEVEL_JSON {\"agents\": 32, \"newAgentsWarmSec\": 28, \"windowSec\": 150, \"requests\": 922, \"errors\": 0, \"errorSamples\": [], \"outputTokPerSec\": 1861.5, \"perAgentDecodeTokPerSec\": {\"p50\": 130.5, \"p10\": 95.1, \"p90\": 212.3}, \"ttftSec\": {\"p50\": 0.3, \"p90\": 0.6, \"p99\": 0.8, \"max\": 1.0}, \"turnSec\": {\"p50\": 2.7, \"p90\": 3.4}, \"contextTokens\": {\"mean\": 238832, \"max\": 515108}, \"outputTokensPerTurn\": 300, \"serverPromptTokPerSec\": 1494977, \"serverGenTokPerSec\": 1862, \"prefixCacheHitRate\": 0.978, \"perRequestCachedShare\": null, \"mtpAcceptance\": 0.925, \"preemptions\": 0.0, \"gpuCacheUsePct\": {\"mean\": 14.4, \"max\": 25.6}, \"running\": {\"mean\": 18.4, \"max\": 32.0}, \"waiting\": {\"mean\": 0.0, \"max\": 1.0}}",
+   "[loadtest 04:40:25 +  421s] level 32: 1861.5 tok/s total, per agent p50 130.5 tok/s, ttft p50 0.3s p90 0.6s, turn p50 2.7s, ctx mean 238832, cache hit 0.978, gpu cache 14.4% (max 25.6), running 18.4 waiting 0.0, preempt 0.0, mtp 0.925, errors 0/922",
+   "[loadtest 04:40:36 +  431s] level 64: 32 new agents (mean start length 246,834 tokens); waiting for their first answers",
+   "LEVEL_JSON {\"agents\": 64, \"newAgentsWarmSec\": 78, \"windowSec\": 150, \"requests\": 1345, \"errors\": 0, \"errorSamples\": [], \"outputTokPerSec\": 2608.6, \"perAgentDecodeTokPerSec\": {\"p50\": 82.0, \"p10\": 55.6, \"p90\": 152.4}, \"ttftSec\": {\"p50\": 1.2, \"p90\": 1.8, \"p99\": 2.2, \"max\": 2.6}, \"turnSec\": {\"p50\": 4.8, \"p90\": 5.9}, \"contextTokens\": {\"mean\": 247047, \"max\": 515926}, \"outputTokensPerTurn\": 300, \"serverPromptTokPerSec\": 2152793, \"serverGenTokPerSec\": 2609, \"prefixCacheHitRate\": 0.978, \"perRequestCachedShare\": null, \"mtpAcceptance\": 0.922, \"preemptions\": 0.0, \"gpuCacheUsePct\": {\"mean\": 27.7, \"max\": 52.1}, \"running\": {\"mean\": 34.7, \"max\": 64.0}, \"waiting\": {\"mean\": 3.6, \"max\": 15.0}}",
+   "[loadtest 04:44:44 +  679s] level 64: 2608.6 tok/s total, per agent p50 82.0 tok/s, ttft p50 1.2s p90 1.8s, turn p50 4.8s, ctx mean 247047, cache hit 0.978, gpu cache 27.7% (max 52.1), running 34.7 waiting 3.6, preempt 0.0, mtp 0.922, errors 0/1345",
+   "[loadtest 04:44:51 +  686s] level 96: 32 new agents (mean start length 240,211 tokens); waiting for their first answers",
+   "LEVEL_JSON {\"agents\": 96, \"newAgentsWarmSec\": 110, \"windowSec\": 150, \"requests\": 1441, \"errors\": 0, \"errorSamples\": [], \"outputTokPerSec\": 2972.3, \"perAgentDecodeTokPerSec\": {\"p50\": 59.9, \"p10\": 40.2, \"p90\": 119.2}, \"ttftSec\": {\"p50\": 2.1, \"p90\": 3.5, \"p99\": 4.0, \"max\": 4.3}, \"turnSec\": {\"p50\": 7.1, \"p90\": 8.1}, \"contextTokens\": {\"mean\": 221341, \"max\": 515406}, \"outputTokensPerTurn\": 300, \"serverPromptTokPerSec\": 2250500, \"serverGenTokPerSec\": 2972, \"prefixCacheHitRate\": 0.976, \"perRequestCachedShare\": null, \"mtpAcceptance\": 0.924, \"preemptions\": 0.0, \"gpuCacheUsePct\": {\"mean\": 35.2, \"max\": 70.4}, \"running\": {\"mean\": 49.6, \"max\": 96.0}, \"waiting\": {\"mean\": 10.6, \"max\": 39.0}}",
+   "[loadtest 04:49:31 +  966s] level 96: 2972.3 tok/s total, per agent p50 59.9 tok/s, ttft p50 2.1s p90 3.5s, turn p50 7.1s, ctx mean 221341, cache hit 0.976, gpu cache 35.2% (max 70.4), running 49.6 waiting 10.6, preempt 0.0, mtp 0.924, errors 0/1441",
+   "[loadtest 04:49:36 +  972s] level 128: 32 new agents (mean start length 246,275 tokens); waiting for their first answers",
+   "LEVEL_JSON {\"agents\": 128, \"newAgentsWarmSec\": 86, \"windowSec\": 150, \"requests\": 482, \"errors\": 0, \"errorSamples\": [], \"outputTokPerSec\": 849.5, \"perAgentDecodeTokPerSec\": {\"p50\": 10.5, \"p10\": 9.4, \"p90\": 54.5}, \"ttftSec\": {\"p50\": 14.6, \"p90\": 24.6, \"p99\": 41.3, \"max\": 53.7}, \"turnSec\": {\"p50\": 32.7, \"p90\": 54.2}, \"contextTokens\": {\"mean\": 217130, \"max\": 503576}, \"outputTokensPerTurn\": 300, \"serverPromptTokPerSec\": 551793, \"serverGenTokPerSec\": 850, \"prefixCacheHitRate\": 0.854, \"perRequestCachedShare\": null, \"mtpAcceptance\": 0.905, \"preemptions\": 0.0, \"gpuCacheUsePct\": {\"mean\": 47.7, \"max\": 83.1}, \"running\": {\"mean\": 67.3, \"max\": 119.0}, \"waiting\": {\"mean\": 50.6, \"max\": 116.0}}",
+   "[loadtest 04:53:53 + 1228s] level 128: 849.5 tok/s total, per agent p50 10.5 tok/s, ttft p50 14.6s p90 24.6s, turn p50 32.7s, ctx mean 217130, cache hit 0.854, gpu cache 47.7% (max 83.1), running 67.3 waiting 50.6, preempt 0.0, mtp 0.905, errors 0/482"
+  ],
+  "level_json": [
+   "LEVEL_JSON {\"agents\": 16, \"newAgentsWarmSec\": 22, \"windowSec\": 150, \"requests\": 592, \"errors\": 0, \"errorSamples\": [], \"outputTokPerSec\": 1184.4, \"perAgentDecodeTokPerSec\": {\"p50\": 224.4, \"p10\": 172.2, \"p90\": 311.0}, \"ttftSec\": {\"p50\": 0.2, \"p90\": 0.4, \"p99\": 0.5, \"max\": 0.7}, \"turnSec\": {\"p50\": 1.6, \"p90\": 2.0}, \"contextTokens\": {\"mean\": 254061, \"max\": 513366}, \"outputTokensPerTurn\": 300, \"serverPromptTokPerSec\": 1005026, \"serverGenTokPerSec\": 1185, \"prefixCacheHitRate\": 0.979, \"perRequestCachedShare\": null, \"mtpAcceptance\": 0.917, \"preemptions\": 0.0, \"gpuCacheUsePct\": {\"mean\": 4.3, \"max\": 11.9}, \"running\": {\"mean\": 5.1, \"max\": 13.0}, \"waiting\": {\"mean\": 0.0, \"max\": 0.0}}",
+   "LEVEL_JSON {\"agents\": 32, \"newAgentsWarmSec\": 28, \"windowSec\": 150, \"requests\": 922, \"errors\": 0, \"errorSamples\": [], \"outputTokPerSec\": 1861.5, \"perAgentDecodeTokPerSec\": {\"p50\": 130.5, \"p10\": 95.1, \"p90\": 212.3}, \"ttftSec\": {\"p50\": 0.3, \"p90\": 0.6, \"p99\": 0.8, \"max\": 1.0}, \"turnSec\": {\"p50\": 2.7, \"p90\": 3.4}, \"contextTokens\": {\"mean\": 238832, \"max\": 515108}, \"outputTokensPerTurn\": 300, \"serverPromptTokPerSec\": 1494977, \"serverGenTokPerSec\": 1862, \"prefixCacheHitRate\": 0.978, \"perRequestCachedShare\": null, \"mtpAcceptance\": 0.925, \"preemptions\": 0.0, \"gpuCacheUsePct\": {\"mean\": 14.4, \"max\": 25.6}, \"running\": {\"mean\": 18.4, \"max\": 32.0}, \"waiting\": {\"mean\": 0.0, \"max\": 1.0}}",
+   "LEVEL_JSON {\"agents\": 64, \"newAgentsWarmSec\": 78, \"windowSec\": 150, \"requests\": 1345, \"errors\": 0, \"errorSamples\": [], \"outputTokPerSec\": 2608.6, \"perAgentDecodeTokPerSec\": {\"p50\": 82.0, \"p10\": 55.6, \"p90\": 152.4}, \"ttftSec\": {\"p50\": 1.2, \"p90\": 1.8, \"p99\": 2.2, \"max\": 2.6}, \"turnSec\": {\"p50\": 4.8, \"p90\": 5.9}, \"contextTokens\": {\"mean\": 247047, \"max\": 515926}, \"outputTokensPerTurn\": 300, \"serverPromptTokPerSec\": 2152793, \"serverGenTokPerSec\": 2609, \"prefixCacheHitRate\": 0.978, \"perRequestCachedShare\": null, \"mtpAcceptance\": 0.922, \"preemptions\": 0.0, \"gpuCacheUsePct\": {\"mean\": 27.7, \"max\": 52.1}, \"running\": {\"mean\": 34.7, \"max\": 64.0}, \"waiting\": {\"mean\": 3.6, \"max\": 15.0}}",
+   "LEVEL_JSON {\"agents\": 96, \"newAgentsWarmSec\": 110, \"windowSec\": 150, \"requests\": 1441, \"errors\": 0, \"errorSamples\": [], \"outputTokPerSec\": 2972.3, \"perAgentDecodeTokPerSec\": {\"p50\": 59.9, \"p10\": 40.2, \"p90\": 119.2}, \"ttftSec\": {\"p50\": 2.1, \"p90\": 3.5, \"p99\": 4.0, \"max\": 4.3}, \"turnSec\": {\"p50\": 7.1, \"p90\": 8.1}, \"contextTokens\": {\"mean\": 221341, \"max\": 515406}, \"outputTokensPerTurn\": 300, \"serverPromptTokPerSec\": 2250500, \"serverGenTokPerSec\": 2972, \"prefixCacheHitRate\": 0.976, \"perRequestCachedShare\": null, \"mtpAcceptance\": 0.924, \"preemptions\": 0.0, \"gpuCacheUsePct\": {\"mean\": 35.2, \"max\": 70.4}, \"running\": {\"mean\": 49.6, \"max\": 96.0}, \"waiting\": {\"mean\": 10.6, \"max\": 39.0}}",
+   "LEVEL_JSON {\"agents\": 128, \"newAgentsWarmSec\": 86, \"windowSec\": 150, \"requests\": 482, \"errors\": 0, \"errorSamples\": [], \"outputTokPerSec\": 849.5, \"perAgentDecodeTokPerSec\": {\"p50\": 10.5, \"p10\": 9.4, \"p90\": 54.5}, \"ttftSec\": {\"p50\": 14.6, \"p90\": 24.6, \"p99\": 41.3, \"max\": 53.7}, \"turnSec\": {\"p50\": 32.7, \"p90\": 54.2}, \"contextTokens\": {\"mean\": 217130, \"max\": 503576}, \"outputTokensPerTurn\": 300, \"serverPromptTokPerSec\": 551793, \"serverGenTokPerSec\": 850, \"prefixCacheHitRate\": 0.854, \"perRequestCachedShare\": null, \"mtpAcceptance\": 0.905, \"preemptions\": 0.0, \"gpuCacheUsePct\": {\"mean\": 47.7, \"max\": 83.1}, \"running\": {\"mean\": 67.3, \"max\": 119.0}, \"waiting\": {\"mean\": 50.6, \"max\": 116.0}}"
+  ],
+  "host_memory_gib": {
+   "top_rss": [
+    [
+     "python3",
+     48.0
+    ],
+    [
+     "vllm",
+     5.9
+    ],
+    [
+     "python",
+     0.1
+    ],
+    [
+     "python3",
+     0.0
+    ]
+   ]
+  },
+  "result": {
+   "schema": "greenswarm.loadtest/1",
+   "label": "agents512k-mtp1-fp16",
+   "url_host": "127.0.0.1:8000",
+   "model": "qwen4-35b-a3b",
+   "startedAt": "2026-12-09T04:33:25+0000",
+   "settings": {
+    "model": "qwen4-35b-a3b",
+    "label": "agents512k-mtp1-fp16",
+    "levels": "16,32,64,96,128",
+    "window": 150.0,
+    "settle": 20.0,
+    "settle_max": 900.0,
+    "ramp_seconds": 20,
+    "prefix_tokens": 11000,
+    "compact_tokens": 512000,
+    "start_fill": 1.0,
+    "summary_tokens": 2000,
+    "tool_tokens": 2500,
+    "tool_tokens_min": 300,
+    "tool_tokens_max": 9000,
+    "max_tokens": 300,
+    "min_tokens": 300,
+    "temperature": 0.6,
+    "no_thinking": false,
+    "think_min": 1.0,
+    "think_max": 4.0,
+    "stop_ttft": 120,
+    "max_minutes": 80.0,
+    "seed": 7,
+    "corpus_root": "/",
+    "out": "result.json"
+   },
+   "charsPerToken": 3.384,
+   "cacheConfig": {
+    "_block_size_resolved": "True",
+    "_extensible_kv_cache_resolved": "True",
+    "block_size": "1088",
+    "cache_dtype": "nvfp4",
+    "cache_hit_alignment_tokens": "None",
+    "effective_attention_block_size": "1088",
+    "enable_extensible_kv_cache": "True",
+    "enable_mamba_shared_prefix_checkpoint": "False",
+    "enable_prefix_caching": "True",
+    "engine": "0",
+    "gpu_memory_utilization": "0.9",
+    "hash_block_size": "None",
+    "is_attention_free": "False",
+    "kv_cache_dtype_skip_layers": "[]",
+    "kv_cache_layout": "None",
+    "kv_cache_max_concurrency": "49.95147313691508",
+    "kv_cache_memory_bytes": "None",
+    "kv_cache_size_tokens": "29970883",
+    "kv_offloading_backend": "native",
+    "kv_offloading_size": "None",
+    "kv_sharing_fast_prefill": "False",
+    "mamba_block_size": "1088",
+    "mamba_cache_dtype": "auto",
+    "mamba_page_size_padded": "None",
+    "mamba_ssm_cache_dtype": "float16",
+    "num_cpu_blocks": "None",
+    "num_gpu_blocks": "28822",
+    "num_gpu_blocks_override": "None",
+    "prefix_cache_retention_interval": "0",
+    "prefix_caching_hash_algo": "sha256",
+    "prefix_match_unit": "None",
+    "replayssm_buffer_len": "16",
+    "skip_page_size_padded": "None",
+    "sliding_window": "None",
+    "swa_bounded_replay": "True",
+    "use_kda_recoverssm": "False",
+    "use_replayssm": "False",
+    "user_specified_block_size": "False"
+   },
+   "levels": [
+    {
+     "agents": 16,
+     "newAgentsWarmSec": 22,
+     "windowSec": 150,
+     "requests": 592,
+     "errors": 0,
+     "errorSamples": [],
+     "outputTokPerSec": 1184.4,
+     "perAgentDecodeTokPerSec": {
+      "p50": 224.4,
+      "p10": 172.2,
+      "p90": 311.0
+     },
+     "ttftSec": {
+      "p50": 0.2,
+      "p90": 0.4,
+      "p99": 0.5,
+      "max": 0.7
+     },
+     "turnSec": {
+      "p50": 1.6,
+      "p90": 2.0
+     },
+     "contextTokens": {
+      "mean": 254061,
+      "max": 513366
+     },
+     "outputTokensPerTurn": 300,
+     "serverPromptTokPerSec": 1005026,
+     "serverGenTokPerSec": 1185,
+     "prefixCacheHitRate": 0.979,
+     "perRequestCachedShare": null,
+     "mtpAcceptance": 0.917,
+     "preemptions": 0.0,
+     "gpuCacheUsePct": {
+      "mean": 4.3,
+      "max": 11.9
+     },
+     "running": {
+      "mean": 5.1,
+      "max": 13.0
+     },
+     "waiting": {
+      "mean": 0.0,
+      "max": 0.0
+     }
+    },
+    {
+     "agents": 32,
+     "newAgentsWarmSec": 28,
+     "windowSec": 150,
+     "requests": 922,
+     "errors": 0,
+     "errorSamples": [],
+     "outputTokPerSec": 1861.5,
+     "perAgentDecodeTokPerSec": {
+      "p50": 130.5,
+      "p10": 95.1,
+      "p90": 212.3
+     },
+     "ttftSec": {
+      "p50": 0.3,
+      "p90": 0.6,
+      "p99": 0.8,
+      "max": 1.0
+     },
+     "turnSec": {
+      "p50": 2.7,
+      "p90": 3.4
+     },
+     "contextTokens": {
+      "mean": 238832,
+      "max": 515108
+     },
+     "outputTokensPerTurn": 300,
+     "serverPromptTokPerSec": 1494977,
+     "serverGenTokPerSec": 1862,
+     "prefixCacheHitRate": 0.978,
+     "perRequestCachedShare": null,
+     "mtpAcceptance": 0.925,
+     "preemptions": 0.0,
+     "gpuCacheUsePct": {
+      "mean": 14.4,
+      "max": 25.6
+     },
+     "running": {
+      "mean": 18.4,
+      "max": 32.0
+     },
+     "waiting": {
+      "mean": 0.0,
+      "max": 1.0
+     }
+    },
+    {
+     "agents": 64,
+     "newAgentsWarmSec": 78,
+     "windowSec": 150,
+     "requests": 1345,
+     "errors": 0,
+     "errorSamples": [],
+     "outputTokPerSec": 2608.6,
+     "perAgentDecodeTokPerSec": {
+      "p50": 82.0,
+      "p10": 55.6,
+      "p90": 152.4
+     },
+     "ttftSec": {
+      "p50": 1.2,
+      "p90": 1.8,
+      "p99": 2.2,
+      "max": 2.6
+     },
+     "turnSec": {
+      "p50": 4.8,
+      "p90": 5.9
+     },
+     "contextTokens": {
+      "mean": 247047,
+      "max": 515926
+     },
+     "outputTokensPerTurn": 300,
+     "serverPromptTokPerSec": 2152793,
+     "serverGenTokPerSec": 2609,
+     "prefixCacheHitRate": 0.978,
+     "perRequestCachedShare": null,
+     "mtpAcceptance": 0.922,
+     "preemptions": 0.0,
+     "gpuCacheUsePct": {
+      "mean": 27.7,
+      "max": 52.1
+     },
+     "running": {
+      "mean": 34.7,
+      "max": 64.0
+     },
+     "waiting": {
+      "mean": 3.6,
+      "max": 15.0
+     }
+    },
+    {
+     "agents": 96,
+     "newAgentsWarmSec": 110,
+     "windowSec": 150,
+     "requests": 1441,
+     "errors": 0,
+     "errorSamples": [],
+     "outputTokPerSec": 2972.3,
+     "perAgentDecodeTokPerSec": {
+      "p50": 59.9,
+      "p10": 40.2,
+      "p90": 119.2
+     },
+     "ttftSec": {
+      "p50": 2.1,
+      "p90": 3.5,
+      "p99": 4.0,
+      "max": 4.3
+     },
+     "turnSec": {
+      "p50": 7.1,
+      "p90": 8.1
+     },
+     "contextTokens": {
+      "mean": 221341,
+      "max": 515406
+     },
+     "outputTokensPerTurn": 300,
+     "serverPromptTokPerSec": 2250500,
+     "serverGenTokPerSec": 2972,
+     "prefixCacheHitRate": 0.976,
+     "perRequestCachedShare": null,
+     "mtpAcceptance": 0.924,
+     "preemptions": 0.0,
+     "gpuCacheUsePct": {
+      "mean": 35.2,
+      "max": 70.4
+     },
+     "running": {
+      "mean": 49.6,
+      "max": 96.0
+     },
+     "waiting": {
+      "mean": 10.6,
+      "max": 39.0
+     }
+    },
+    {
+     "agents": 128,
+     "newAgentsWarmSec": 86,
+     "windowSec": 150,
+     "requests": 482,
+     "errors": 0,
+     "errorSamples": [],
+     "outputTokPerSec": 849.5,
+     "perAgentDecodeTokPerSec": {
+      "p50": 10.5,
+      "p10": 9.4,
+      "p90": 54.5
+     },
+     "ttftSec": {
+      "p50": 14.6,
+      "p90": 24.6,
+      "p99": 41.3,
+      "max": 53.7
+     },
+     "turnSec": {
+      "p50": 32.7,
+      "p90": 54.2
+     },
+     "contextTokens": {
+      "mean": 217130,
+      "max": 503576
+     },
+     "outputTokensPerTurn": 300,
+     "serverPromptTokPerSec": 551793,
+     "serverGenTokPerSec": 850,
+     "prefixCacheHitRate": 0.854,
+     "perRequestCachedShare": null,
+     "mtpAcceptance": 0.905,
+     "preemptions": 0.0,
+     "gpuCacheUsePct": {
+      "mean": 47.7,
+      "max": 83.1
+     },
+     "running": {
+      "mean": 67.3,
+      "max": 119.0
+     },
+     "waiting": {
+      "mean": 50.6,
+      "max": 116.0
+     }
+    }
+   ],
+   "endedAt": "2026-12-09T04:53:53+0000",
+   "totalRequests": 5938,
+   "compactions": 82
+  },
+  "metrics_delta": {
+   "vllm:spec_decode_num_drafts_total": 926172.0,
+   "vllm:spec_decode_num_draft_tokens_total": 926172.0,
+   "vllm:spec_decode_num_accepted_tokens_total": 845819.0,
+   "vllm:spec_decode_num_accepted_tokens_per_pos_total": 845819.0,
+   "vllm:kv_cache_usage_perc": 0.0,
+   "vllm:num_preemptions_total": 0.0,
+   "vllm:prompt_tokens_total": 1384674557.0,
+   "vllm:prompt_tokens_by_source_total": 1384674557.0,
+   "vllm:prompt_tokens_cached_total": 1314938304.0,
+   "vllm:prompt_tokens_cached_by_source_total": 1314938304.0,
+   "vllm:generation_tokens_total": 1774922.0
+  }
+ }
+}

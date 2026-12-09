@@ -1,0 +1,215 @@
+{
+ "name": "long3-1m",
+ "setting": "agents-mtp1-fp16",
+ "config": {
+  "args": [
+   "--tensor-parallel-size",
+   "1",
+   "--max-model-len",
+   "1048576",
+   "--gpu-memory-utilization",
+   "0.90",
+   "--kv-cache-dtype",
+   "nvfp4",
+   "--attention-config.indexer_kv_dtype",
+   "fp8",
+   "--enable-prefix-caching",
+   "--language-model-only",
+   "--max-num-seqs",
+   "512",
+   "--max-num-batched-tokens",
+   "16384",
+   "--async-scheduling",
+   "--speculative-config",
+   "{\"method\": \"mtp\", \"num_speculative_tokens\": 1, \"index_share_for_mtp_iteration\": true}",
+   "--mamba-ssm-cache-dtype",
+   "float16",
+   "--enable-mamba-cache-stochastic-rounding",
+   "--mamba-cache-philox-rounds",
+   "5"
+  ]
+ },
+ "client_args": [
+  "--lengths",
+  "786432,1000000",
+  "--parallel",
+  "2",
+  "--parallel-max-length",
+  "1000000",
+  "--seed",
+  "31"
+ ],
+ "start": {
+  "name": "long3-1m",
+  "started": {
+   "ok": true,
+   "startup_s": 200.1,
+   "cmd": [
+    "vllm",
+    "serve",
+    "/__modal/volumes/vo-rjFp4HCYdUARa7PWa48Lcx/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/96ea0a8503cae69ab63ba4710bce595e50d2998e",
+    "--served-model-name",
+    "qwen4-35b-a3b",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "8000",
+    "--trust-remote-code",
+    "--seed",
+    "1234",
+    "--tensor-parallel-size",
+    "1",
+    "--max-model-len",
+    "1048576",
+    "--gpu-memory-utilization",
+    "0.90",
+    "--kv-cache-dtype",
+    "nvfp4",
+    "--attention-config.indexer_kv_dtype",
+    "fp8",
+    "--enable-prefix-caching",
+    "--language-model-only",
+    "--max-num-seqs",
+    "512",
+    "--max-num-batched-tokens",
+    "16384",
+    "--async-scheduling",
+    "--speculative-config",
+    "{\"method\": \"mtp\", \"num_speculative_tokens\": 1, \"index_share_for_mtp_iteration\": true}",
+    "--mamba-ssm-cache-dtype",
+    "float16",
+    "--enable-mamba-cache-stochastic-rounding",
+    "--mamba-cache-philox-rounds",
+    "5"
+   ]
+  },
+  "client": "running"
+ },
+ "final": {
+  "state": "exited 0",
+  "tail": [
+   "label long3-1m",
+   "corpus 4.7M chars, 3.81 chars/token",
+   "LEVEL_JSON {\"target\": 786432, \"depth\": 0.4, \"found_code\": true, \"first\": {\"ttft_s\": 9.64, \"decode_tok_s\": 426.7, \"prompt_tokens\": 768782, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 10.58}, \"follow_up\": {\"ttft_s\": 0.28, \"decode_tok_s\": 439.8, \"prompt_tokens\": 769203, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 1.18}, \"answer_head\": \"CEDAR-8902\\n\\nThe secret code appears in a `# NOTE:` comment inside the `parsedate_tz` function in `email/_parseaddr.py`:\\n\\n```python\\ndef parsedate_tz(data):\\n\\n# NO\", \"parallel\": {\"n\": 2, \"ok\": 2, \"wall_s\": 17.9, \"found_code\": 2, \"ttft_p50_s\": 16.84, \"decode_tok_s_p50\": 398.1, \"output_tok_s_total\": 44.8, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 1000000, \"depth\": 0.14, \"found_code\": true, \"first\": {\"ttft_s\": 13.44, \"decode_tok_s\": 196.3, \"prompt_tokens\": 997560, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 15.47}, \"follow_up\": {\"ttft_s\": 0.49, \"decode_tok_s\": 225.5, \"prompt_tokens\": 997981, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 2.26}, \"answer_head\": \"PINE-6076\\n\\nThe note appears in `_pyrepl/windows_console.py`, inside the `WindowsConsole.__write_changed_line` method, right after the line that updates `self.po\", \"parallel\": {\"n\": 2, \"ok\": 2, \"wall_s\": 29.6, \"found_code\": 2, \"ttft_p50_s\": 28.51, \"decode_tok_s_p50\": 352.3, \"output_tok_s_total\": 26.3, \"errors\": []}}"
+  ],
+  "level_json": [
+   "LEVEL_JSON {\"target\": 786432, \"depth\": 0.4, \"found_code\": true, \"first\": {\"ttft_s\": 9.64, \"decode_tok_s\": 426.7, \"prompt_tokens\": 768782, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 10.58}, \"follow_up\": {\"ttft_s\": 0.28, \"decode_tok_s\": 439.8, \"prompt_tokens\": 769203, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 1.18}, \"answer_head\": \"CEDAR-8902\\n\\nThe secret code appears in a `# NOTE:` comment inside the `parsedate_tz` function in `email/_parseaddr.py`:\\n\\n```python\\ndef parsedate_tz(data):\\n\\n# NO\", \"parallel\": {\"n\": 2, \"ok\": 2, \"wall_s\": 17.9, \"found_code\": 2, \"ttft_p50_s\": 16.84, \"decode_tok_s_p50\": 398.1, \"output_tok_s_total\": 44.8, \"errors\": []}}",
+   "LEVEL_JSON {\"target\": 1000000, \"depth\": 0.14, \"found_code\": true, \"first\": {\"ttft_s\": 13.44, \"decode_tok_s\": 196.3, \"prompt_tokens\": 997560, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 15.47}, \"follow_up\": {\"ttft_s\": 0.49, \"decode_tok_s\": 225.5, \"prompt_tokens\": 997981, \"cached_tokens\": null, \"output_tokens\": 400, \"total_s\": 2.26}, \"answer_head\": \"PINE-6076\\n\\nThe note appears in `_pyrepl/windows_console.py`, inside the `WindowsConsole.__write_changed_line` method, right after the line that updates `self.po\", \"parallel\": {\"n\": 2, \"ok\": 2, \"wall_s\": 29.6, \"found_code\": 2, \"ttft_p50_s\": 28.51, \"decode_tok_s_p50\": 352.3, \"output_tok_s_total\": 26.3, \"errors\": []}}"
+  ],
+  "host_memory_gib": {
+   "top_rss": [
+    [
+     "VLLM::EngineCor",
+     51.6
+    ],
+    [
+     "vllm",
+     4.8
+    ],
+    [
+     "python",
+     0.1
+    ],
+    [
+     "python3",
+     0.0
+    ]
+   ]
+  },
+  "result": {
+   "lengths": [
+    {
+     "target": 786432,
+     "depth": 0.4,
+     "found_code": true,
+     "first": {
+      "ttft_s": 9.64,
+      "decode_tok_s": 426.7,
+      "prompt_tokens": 768782,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 10.58
+     },
+     "follow_up": {
+      "ttft_s": 0.28,
+      "decode_tok_s": 439.8,
+      "prompt_tokens": 769203,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 1.18
+     },
+     "answer_head": "CEDAR-8902\n\nThe secret code appears in a `# NOTE:` comment inside the `parsedate_tz` function in `email/_parseaddr.py`:\n\n```python\ndef parsedate_tz(data):\n\n# NO",
+     "parallel": {
+      "n": 2,
+      "ok": 2,
+      "wall_s": 17.9,
+      "found_code": 2,
+      "ttft_p50_s": 16.84,
+      "decode_tok_s_p50": 398.1,
+      "output_tok_s_total": 44.8,
+      "errors": []
+     }
+    },
+    {
+     "target": 1000000,
+     "depth": 0.14,
+     "found_code": true,
+     "first": {
+      "ttft_s": 13.44,
+      "decode_tok_s": 196.3,
+      "prompt_tokens": 997560,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 15.47
+     },
+     "follow_up": {
+      "ttft_s": 0.49,
+      "decode_tok_s": 225.5,
+      "prompt_tokens": 997981,
+      "cached_tokens": null,
+      "output_tokens": 400,
+      "total_s": 2.26
+     },
+     "answer_head": "PINE-6076\n\nThe note appears in `_pyrepl/windows_console.py`, inside the `WindowsConsole.__write_changed_line` method, right after the line that updates `self.po",
+     "parallel": {
+      "n": 2,
+      "ok": 2,
+      "wall_s": 29.6,
+      "found_code": 2,
+      "ttft_p50_s": 28.51,
+      "decode_tok_s_p50": 352.3,
+      "output_tok_s_total": 26.3,
+      "errors": []
+     }
+    }
+   ],
+   "settings": {
+    "model": "qwen4-35b-a3b",
+    "token_env": "VLLM_API_KEY",
+    "lengths": "786432,1000000",
+    "parallel": 2,
+    "parallel_max_length": 1000000,
+    "max_tokens": 400,
+    "min_tokens": 300,
+    "seed": 31,
+    "out": "result.json",
+    "label": "long3-1m",
+    "corpus_json": "corpus.json"
+   }
+  },
+  "metrics_delta": {
+   "vllm:spec_decode_num_drafts_total": 1720.0,
+   "vllm:spec_decode_num_draft_tokens_total": 1720.0,
+   "vllm:spec_decode_num_accepted_tokens_total": 1457.0,
+   "vllm:spec_decode_num_accepted_tokens_per_pos_total": 1457.0,
+   "vllm:kv_cache_usage_perc": 0.0,
+   "vllm:num_preemptions_total": 0.0,
+   "vllm:prompt_tokens_total": 6941482.0,
+   "vllm:prompt_tokens_by_source_total": 6941482.0,
+   "vllm:prompt_tokens_cached_total": 1765824.0,
+   "vllm:prompt_tokens_cached_by_source_total": 1765824.0,
+   "vllm:generation_tokens_total": 3181.0
+  }
+ }
+}
