@@ -226,9 +226,9 @@ the turns, but only 11% of the written tokens.
 
 ## 4-bit weights (NVFP4): faster, but further from Qwen's own model
 
-On 2026-12-09, kenwaylabs published two 4-bit (NVFP4) builds of Qwen4-35B-A3B: one with almost
+On 2026-12-05, kenwaylabs published two 4-bit (NVFP4) builds of Qwen4-35B-A3B: one with almost
 everything in 4 bits, and one that keeps attention in 8 bits. They are third-party uploads, not
-Qwen's, so they were tested only on rented Modal GPUs, from a separate test volume
+Qwen's, so our tests on 2026-12-09 ran only on rented Modal GPUs, from a separate test volume
 (`qwen4-community-test`), at pinned revisions (`82bf5257…` and `629eca16…`). Only their weights
 and `config.json` came from kenwaylabs; tokenizer and code files are Qwen's own (they were
 byte-identical anyway). The FACTORY deployment profile never loads them.
