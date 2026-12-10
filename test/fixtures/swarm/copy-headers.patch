@@ -1,0 +1,19 @@
+diff --git a/src/base.py b/src/derived.py
+similarity index 66%
+copy from src/base.py
+copy to src/derived.py
+index 6069506..63fa072 100644
+--- a/src/base.py
++++ b/src/derived.py
+@@ -5,3 +5,7 @@ def area(width, height):
+ 
+ def perimeter(width, height):
+     return 2 * (width + height)
++
++
++def volume(width, height, depth):
++    return width * height * depth
+diff --git a/tests/helpers.py b/src/helpers_copy.py
+similarity index 100%
+copy from tests/helpers.py
+copy to src/helpers_copy.py

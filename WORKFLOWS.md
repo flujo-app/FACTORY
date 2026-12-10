@@ -344,3 +344,115 @@ Use the same independent evaluator and original task IDs for both arms.
 `summarizeWorkflowComparison` retains pending/interrupted tasks in the denominator
 and reports missing cost/token data as unknown. Interruption is separate from
 failure; merge count alone is not the success metric.
+
+## Best-of-k attempts (experimental)
+
+Several agents can try the same coding task independently. `factory swarm`
+gives a harness the pieces it needs to pick one result fairly:
+
+- remove edits to test files from each attempt (`strip`),
+- check whether an attempt copied hidden reference material (`fingerprint`, `leak-check`).
+
+FACTORY does not run the agents here. Your harness runs them, collects their
+committed changes as patch files, runs the checks, and calls these commands.
+
+**Experimental.** The command, its subcommands and the `factory.swarm.*/1`
+formats may change in a minor release. A changed format gets a new id (for
+example `factory.swarm.strip/2`), so old readers fail clearly instead of
+reading it wrong. The JavaScript functions behind the command are not part of
+the SDK yet. Run `factory swarm info` to see which versions you have.
+
+### Calling it
+
+```
+factory swarm info
+factory swarm <strip|fingerprint|leak-check> <JSON | @file | ->
+```
+
+- The request is one JSON value: written on the command line (up to 1 MiB),
+  read from a file with `@path`, or read from standard input with `-` (both up
+  to 256 MiB).
+- The result is one JSON line on standard output, exit code 0.
+- An error is one line `{"code": "...", "message": "..."}` on standard error,
+  exit code 1.
+- Every request is checked strictly. Unknown fields are refused, so a grade or
+  an agent's own report cannot slip in by accident.
+- Patches never travel inside JSON. They are files of raw bytes, read and
+  written byte for byte (binary files and text that is not UTF-8 included).
+- Output files are first written to `<path>.next` and then renamed, so a reader
+  never sees half a file.
+
+| Subcommand | Request | Result |
+|---|---|---|
+| `info` | none | `factory.swarm.info/1`: `package`, `version`, `formats`, `rules` |
+| `strip` | `{patchPath, outPath, keep?}` | `factory.swarm.strip/1`; the kept patch is written to `outPath` |
+| `fingerprint` | `{references: [{label, patchPath}], instructionPath?, outPath}` | `factory.swarm.fingerprint-result/1` (counts only); the fingerprints go to `outPath` |
+| `leak-check` | `{fingerprintsPath, items: [{id, patchPath, commands?}]}` | `factory.swarm.leaks/1` |
+
+Error codes: `SWARM_USAGE` (wrong subcommand or arguments), `SWARM_BAD_INPUT`
+(a value has the wrong type or range), `SWARM_BAD_JSON`, `SWARM_INPUT_TOO_LARGE`,
+`SWARM_SCHEMA` (wrong format id, or a field that is missing or not allowed), `SWARM_FILE` (a file
+cannot be read or written), `SWARM_PATCH_HEADER` and `SWARM_PATCH_ROUNDTRIP`
+(a patch cannot be read safely). Any other, unexpected failure is reported as
+`SWARM_ERROR`.
+
+Common rules for the formats: ids of attempts look like `a1` and of test
+writers like `w1`.
+
+### Strip: `strip`
+
+`keep: "source"` (the default, for attempts) keeps only changes to source
+files. `keep: "tests"` (for test writers) keeps only new test files (added or
+copied) and the writer's list of tests, `.factory/writer-tests.json`. Test
+folders and test file names of the common languages count as tests (for
+example `tests/`, `__tests__/`, .NET test projects such as `Shop.Tests/` or
+`Shop.UnitTests/`, `test_*.py`, `*_test.go`, `*.test.ts`, Cypress `*.cy.ts` and Java `*IT.java`);
+test runner settings (`conftest.py`, `jest.config.js`, ...) and CI files
+(`.github/`, ...) are never kept. A copied file counts by its new path only,
+because a copy leaves the old file as it was. The result lists every file with
+its class and whether it was kept.
+`brokeRule` is true when a dropped change edits, deletes or renames a file that
+already exists (for an attempt, a test file; for a writer, any file), or touches
+runner or CI settings at all. New files that are dropped do not count: good
+attempts write their own tests. Shared files such as `package.json` or
+`pyproject.toml` are kept byte for byte; when their changed lines touch test
+settings, the result gets the flag `test-settings-in-shared-file`. `out` gives
+`{path, sha256, bytes}` of the kept patch.
+
+```
+factory swarm strip '{"patchPath":"attempt-a1.patch","outPath":"attempt-a1.kept.patch"}'
+```
+
+### Copy check: `fingerprint` and `leak-check`
+
+`fingerprint` is the only step that reads hidden material, such as a reference
+solution or hidden tests. Run it in its own process before the agents start.
+It writes a `factory.swarm.fingerprints/1` file that holds only short hashes,
+never text, and prints counts only. Words that the task text or the original
+code around the reference change (the lines it removes or shows next to its
+edits) already holds are left out, so an independent fix may reuse the names
+the task gives. The rest of the project is not read.
+
+`leak-check` compares each attempt or writer patch with the fingerprints and
+gives a verdict per item: `leak` (a whole file matches, or most of the
+reference appears and far more than in the other attempts), `suspect` (part of
+the reference, several distinctive names, commands that read hidden places
+such as `/solution` or `git log --all`, or binary files) or `clean`. Only
+`leak` removes an item; `suspect` is recorded.
+
+- A whole-file match only counts for a file with code of its own: code that
+  neither the task text nor that original code holds. A file whose code the
+  reference change only moved, or that the task text gives word for word,
+  never matches as a whole.
+- Lock files are written by tools, so a reference's lock files give no
+  fingerprints, and an attempt whose tool writes the same lock file is not
+  flagged for it. Lock files are these names, in any folder: `go.sum`,
+  `Gopkg.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`,
+  `pnpm-lock.yaml`, `bun.lock`, `bun.lockb`, `deno.lock`, `poetry.lock`,
+  `uv.lock`, `Pipfile.lock`, `pdm.lock`, `pixi.lock`, `Cargo.lock`,
+  `Gemfile.lock`, `composer.lock`, `flake.lock`, `Podfile.lock`,
+  `Package.resolved`, `pubspec.lock`, `mix.lock`, `packages.lock.json`,
+  `gradle.lockfile` and `.terraform.lock.hcl`. An attempt's own lock files are
+  still compared, because code can load a file of any name.
+- Binary files cannot be read. An item whose patch holds one gets the flag
+  `binary-not-scanned` in `processFlags` and is at least `suspect`.

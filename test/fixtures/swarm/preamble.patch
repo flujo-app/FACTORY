@@ -1,0 +1,16 @@
+From 1afc8df4c6f725896ce310e4b951930a2d7d41ae Mon Sep 17 00:00:00 2001
+From: Fixture <fixture@example.invalid>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] Add a second line
+
+---
+ note.txt | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/note.txt b/note.txt
+index 5626abf..814f4a4 100644
+--- a/note.txt
++++ b/note.txt
+@@ -1 +1,2 @@
+ one
++two

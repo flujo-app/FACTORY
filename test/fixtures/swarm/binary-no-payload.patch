@@ -1,0 +1,7 @@
+diff --git a/assets/logo.bin b/assets/logo.bin
+index 3df80e7..565bd2b 100644
+Binary files a/assets/logo.bin and b/assets/logo.bin differ
+diff --git a/testdata/sample.bin b/testdata/sample.bin
+new file mode 100644
+index 0000000..09ed7a3
+Binary files /dev/null and b/testdata/sample.bin differ

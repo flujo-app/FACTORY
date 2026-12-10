@@ -1,0 +1,262 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { tempDir } from './support/temp-dir.mjs';
+import { FILE_LIMIT, LITERAL_LIMIT, errorCode, readInput, runSwarmCli } from '../src/swarm-cli.mjs';
+import { splitPatch } from '../src/workflows/strip.mjs';
+import { sha256 } from '../src/workflows/artifacts.mjs';
+
+const cliPath = fileURLToPath(new URL('../bin/factory-public.mjs', import.meta.url));
+const swarmCliPath = fileURLToPath(new URL('../src/swarm-cli.mjs', import.meta.url));
+const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const root = tempDir('factory-swarm-cli-');
+let fileCount = 0;
+const file = (name, content) => { const path = join(root, `${++fileCount}-${name}`); writeFileSync(path, content); return path; };
+
+// Temporary git repositories see only their own settings, so Windows and Linux make the same bytes.
+const emptyConfig = file('empty.gitconfig', '');
+const gitEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))),
+  GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: emptyConfig, GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z' };
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, env: gitEnv, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 << 20 });
+function repo(name) {
+  const dir = join(root, name);
+  mkdirSync(dir);
+  git(dir, 'init', '-q', '-b', 'main');
+  for (const [key, value] of [['user.name', 'Swarm CLI'], ['user.email', 'cli@example.invalid'], ['core.autocrlf', 'false'], ['core.safecrlf', 'false']])
+    git(dir, 'config', key, value);
+  return dir;
+}
+function put(dir, files) {
+  for (const [path, content] of Object.entries(files)) {
+    const target = join(dir, ...path.split('/'));
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, content);
+  }
+}
+
+// One base commit; the attempt changes source (with bytes that are not UTF-8), adds a binary file and edits a test.
+const work = repo('work');
+put(work, { 'src/app.js': 'export const add = (a, b) => a + b;\n', 'test/app.test.js': 'import { add } from "../src/app.js";\nadd(1, 2);\n' });
+git(work, 'add', '-A');
+git(work, 'commit', '-q', '-m', 'base');
+const base = git(work, 'rev-parse', 'HEAD').toString().trim();
+const binary = Buffer.alloc(1024, 0).map((_, index) => (index * 37) % 256);
+put(work, { 'src/app.js': Buffer.concat([Buffer.from('export const add = (a, b) => a + b;\n// caf'), Buffer.from([0xe9, 0xff, 0x0a])]),
+  'src/logo.bin': binary, 'test/app.test.js': 'import { add } from "../src/app.js";\nadd(2, 2);\n' });
+git(work, 'add', '-A');
+const attemptPatch = git(work, 'diff', '--binary', '--cached', base);
+git(work, 'reset', '-q', '--hard', base);
+// A reference solution: one new file long enough to count as a whole file.
+const solutionLines = Array.from({ length: 14 }, (_, index) => `export function steppedSlice${index}(items, start, stop, step) { return items.filter((_, at) => at >= start && at < stop && (at - start) % step === ${index % 3}); }`);
+put(work, { 'src/stepped.js': solutionLines.join('\n') + '\n' });
+git(work, 'add', '-A');
+const solutionPatch = git(work, 'diff', '--binary', '--cached', base);
+git(work, 'reset', '-q', '--hard', base);
+
+const patchFile = file('attempt.patch', attemptPatch), solutionFile = file('solution.patch', solutionPatch);
+const instructionFile = file('instruction.md', 'Add `steppedSlice` to src so a list can be cut with a step.\n');
+
+function sink() {
+  const chunks = [];
+  return { write: chunk => { chunks.push(String(chunk)); return true; }, text: () => chunks.join('') };
+}
+// Runs the dispatcher in this process; stdin is whatever bytes are given.
+async function cli(args, { stdin = [], limits } = {}) {
+  const stdout = sink(), stderr = sink();
+  const code = await runSwarmCli(args, { stdin: Readable.from(Array.isArray(stdin) ? stdin : [stdin]), stdout, stderr, limits });
+  return { code, stdout: stdout.text(), stderr: stderr.text() };
+}
+// Runs the real command in a new process.
+function bin(args, input) {
+  return spawnSync(process.execPath, [cliPath, ...args], { input, maxBuffer: 64 << 20, windowsHide: true });
+}
+const json = text => { const lines = text.split('\n'); assert.equal(lines.length, 2, 'one JSON line'); assert.equal(lines[1], ''); return JSON.parse(lines[0]); };
+function failed(result, code) {
+  assert.equal(result.code ?? result.status, 1);
+  assert.equal(String(result.stdout), '');
+  const error = json(String(result.stderr));
+  assert.deepEqual(Object.keys(error), ['code', 'message']);
+  assert.equal(error.code, code, error.message);
+  assert.ok(error.message.length > 0);
+  return error;
+}
+// The same request as @file, as - and as a literal argument prints the same bytes (a repeated seal is read back from the log).
+async function threeWays(sub, request) {
+  const text = JSON.stringify(request);
+  const results = [await cli([sub, '@' + file(`${sub}.json`, text)]), await cli([sub, '-'], { stdin: Buffer.from(text) }), await cli([sub, text])];
+  for (const result of results) assert.equal(result.code, 0, result.stderr);
+  for (const other of results.slice(1)) assert.equal(other.stdout, results[0].stdout, `${sub}: the same request prints the same bytes`);
+  return json(results[0].stdout);
+}
+
+test('factory --help lists swarm, and swarm info reports the package version, formats and rules', () => {
+  const help = bin(['--help']);
+  assert.equal(help.status, 0);
+  assert.match(String(help.stdout), /factory swarm <info\|strip\|fingerprint\|leak-check>/);
+  const result = bin(['swarm', 'info']);
+  assert.equal(result.status, 0, String(result.stderr));
+  const info = json(String(result.stdout));
+  assert.equal(info.schema, 'factory.swarm.info/1');
+  assert.equal(info.package, packageJson.name);
+  assert.equal(info.version, packageJson.version);
+  assert.deepEqual(info.rules, { strip: 'strip/1', leak: 'leak/1' });
+  for (const format of ['fingerprints', 'fingerprint-result', 'leaks', 'strip'])
+    assert.ok(info.formats.includes(`factory.swarm.${format}/1`), format);
+  const swarmHelp = bin(['swarm', '--help']);
+  assert.equal(swarmHelp.status, 0);
+  assert.match(String(swarmHelp.stdout), /factory swarm info/);
+});
+
+test('a swarm call never loads the database or workflow modules', () => {
+  const source = readFileSync(cliPath, 'utf8');
+  assert.doesNotMatch(source, /^import .*(public-sdk|workflows\/local)/m, 'the old modules are imported only on the old path');
+  const swarm = readFileSync(new URL('../src/swarm-cli.mjs', import.meta.url), 'utf8');
+  for (const [, path] of swarm.matchAll(/^import .* from '([^']+)';$/gm))
+    assert.ok(path.startsWith('node:') || /^\.\/workflows\/(artifacts|strip|leak-guard)\.mjs$/.test(path), path);
+});
+
+test('strip keeps the bytes of a binary patch and of text that is not UTF-8', async () => {
+  const outPath = join(root, 'kept.patch');
+  const result = await threeWays('strip', { patchPath: patchFile, outPath });
+  assert.equal(result.schema, 'factory.swarm.strip/1');
+  assert.deepEqual(result.files.map(entry => [entry.new, entry.class, entry.kept, entry.binary]),
+    [['src/app.js', 'source', true, false], ['src/logo.bin', 'source', true, true], ['test/app.test.js', 'test-file', false, false]]);
+  assert.equal(result.brokeRule, true);
+  const expected = Buffer.concat(splitPatch(attemptPatch).filter(block => block.new.startsWith('src/')).map(block => block.bytes));
+  const kept = readFileSync(outPath);
+  assert.ok(kept.equals(expected), 'the kept patch holds the source blocks byte for byte');
+  assert.deepEqual(result.out, { path: outPath, sha256: sha256(expected), bytes: expected.length });
+  assert.ok(!existsSync(outPath + '.next'), 'no .next file stays behind');
+  // The kept patch applies on the original code and gives the same files back.
+  const check = repo('apply');
+  git(check, 'fetch', '-q', work, 'main');
+  git(check, 'reset', '-q', '--hard', base);
+  git(check, 'apply', '--binary', outPath);
+  assert.ok(readFileSync(join(check, 'src', 'logo.bin')).equals(binary));
+  assert.equal(readFileSync(join(check, 'src', 'app.js')).at(-2), 0xff);
+  // The real command writes the same bytes.
+  const viaBin = bin(['swarm', 'strip', '@' + file('strip-bin.json', JSON.stringify({ patchPath: patchFile, outPath: join(root, 'kept-bin.patch'), keep: 'source' }))]);
+  assert.equal(viaBin.status, 0, String(viaBin.stderr));
+  assert.ok(readFileSync(join(root, 'kept-bin.patch')).equals(expected));
+  const tests = await cli(['strip', JSON.stringify({ patchPath: patchFile, outPath: join(root, 'tests.patch'), keep: 'tests' })]);
+  assert.equal(tests.code, 0, tests.stderr);
+  assert.equal(readFileSync(join(root, 'tests.patch')).length, 0, 'an edit of an existing test is not an added test');
+});
+
+test('fingerprint writes the fingerprint file and reports counts only; leak-check reads it', async () => {
+  const outPath = join(root, 'fp.json');
+  const made = await threeWays('fingerprint', { references: [{ label: 'solution', patchPath: solutionFile }], instructionPath: instructionFile, outPath });
+  assert.equal(made.schema, 'factory.swarm.fingerprint-result/1');
+  assert.equal(made.outPath, outPath);
+  assert.deepEqual(made.references.map(reference => Object.keys(reference)), [['label', 'shingles', 'wholeFiles', 'names']]);
+  assert.equal(made.references[0].wholeFiles, 1);
+  const stored = JSON.parse(readFileSync(outPath, 'utf8'));
+  assert.equal(stored.schema, 'factory.swarm.fingerprints/1');
+  assert.equal(stored.references[0].shingles.length, made.references[0].shingles);
+  assert.doesNotMatch(readFileSync(outPath, 'utf8'), /steppedSlice/, 'no plain text from the reference');
+  const leaks = await threeWays('leak-check', { fingerprintsPath: outPath,
+    items: [{ id: 'a1', patchPath: solutionFile }, { id: 'a2', patchPath: patchFile, commands: ['cat /solution/solution.patch'] }] });
+  assert.equal(leaks.schema, 'factory.swarm.leaks/1');
+  assert.deepEqual(leaks.items.map(item => item.verdict), ['leak', 'suspect']);
+  assert.deepEqual(leaks.items[1].processFlags, ['reads-solution', 'binary-not-scanned'], 'the attempt patch holds a binary file');
+  failed(await cli(['leak-check', JSON.stringify({ fingerprintsPath: patchFile, items: [] })]), 'SWARM_BAD_JSON');
+  failed(await cli(['leak-check', JSON.stringify({ fingerprintsPath: file('other.json', '{"schema":"factory.swarm.strip/1"}'), items: [] })]), 'SWARM_SCHEMA');
+});
+
+test('a 5 MiB request works through @file and through standard input', () => {
+  // Spaces after the JSON value are allowed, so they make the request big.
+  const text = JSON.stringify({ patchPath: patchFile, outPath: join(root, 'big.patch') }) + ' '.repeat(5.5 * 1024 * 1024);
+  assert.ok(Buffer.byteLength(text) > 5 * 1024 * 1024);
+  for (const result of [bin(['swarm', 'strip', '@' + file('big.json', text)]), bin(['swarm', 'strip', '-'], text)]) {
+    assert.equal(result.status, 0, String(result.stderr));
+    assert.equal(json(String(result.stdout)).schema, 'factory.swarm.strip/1');
+  }
+});
+
+test('size caps: 1 MiB for a literal, the file limit for @file and -', async () => {
+  assert.equal(FILE_LIMIT, 256 * 1024 * 1024);
+  assert.equal(LITERAL_LIMIT, 1024 * 1024);
+  const small = JSON.stringify({ patchPath: patchFile, outPath: join(root, 'cap.patch') });
+  const atLimit = small + ' '.repeat(LITERAL_LIMIT - Buffer.byteLength(small));
+  assert.equal((await cli(['strip', atLimit])).code, 0);
+  failed(await cli(['strip', atLimit + ' ']), 'SWARM_INPUT_TOO_LARGE');
+  // Small limits stand in for 256 MiB, which no test should write.
+  const limits = { fileLimit: 16, literalLimit: 8 };
+  assert.equal((await readInput('@' + file('sixteen.json', '0123456789abcdef'), limits)).length, 16);
+  await assert.rejects(readInput('@' + file('seventeen.json', '0123456789abcdefg'), limits), { code: 'SWARM_INPUT_TOO_LARGE' });
+  const chunks = () => [Buffer.from('01234567'), Buffer.from('89abcdef')];
+  assert.equal((await readInput('-', { ...limits, stdin: Readable.from(chunks()) })).length, 16);
+  await assert.rejects(readInput('-', { ...limits, stdin: Readable.from([...chunks(), Buffer.from('g')]) }), { code: 'SWARM_INPUT_TOO_LARGE' });
+  assert.equal((await readInput('12345678', limits)).length, 8);
+  await assert.rejects(readInput('123456789', limits), { code: 'SWARM_INPUT_TOO_LARGE' });
+  failed(await cli(['strip', '-'], { stdin: Buffer.from(small + ' '.repeat(20)), limits }), 'SWARM_INPUT_TOO_LARGE');
+});
+
+// A pipe or a device reports no size, so the limit must hold while reading. The read runs in a child process,
+// because without the limit it would never end.
+test('an endless input (a pipe on Windows, /dev/zero elsewhere) stops at the size limit', async () => {
+  let server = null, endless = '/dev/zero';
+  if (process.platform === 'win32') {
+    endless = `\\\\.\\pipe\\factory-swarm-cli-${process.pid}-${Date.now()}`;
+    const serve = "require('node:net').createServer(socket => { const chunk = Buffer.alloc(65536, 120); const more = () => { while (socket.write(chunk)); };"
+      + " socket.on('drain', more); socket.on('error', () => {}); more(); }).listen(process.argv[1], () => console.log('ready'));";
+    server = spawn(process.execPath, ['-e', serve, endless], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
+    await new Promise((resolve, reject) => { server.stdout.once('data', resolve); server.once('error', reject); });
+  }
+  try {
+    const read = `import { readBytes } from ${JSON.stringify(pathToFileURL(swarmCliPath).href)};\n`
+      + 'try { readBytes(process.argv[1], 1024 * 1024); console.log("no limit"); } catch (error) { console.log(error.code); }';
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', read, endless], { timeout: 30_000, windowsHide: true });
+    assert.equal(String(result.stdout).trim(), 'SWARM_INPUT_TOO_LARGE', `signal ${result.signal}, stderr ${String(result.stderr).slice(0, 300)}`);
+  } finally { server?.kill(); }
+});
+
+test('errors are one JSON line on stderr with exit code 1', async () => {
+  failed(bin(['swarm']), 'SWARM_USAGE');
+  failed(bin(['swarm', 'unknown', '{}']), 'SWARM_USAGE');
+  failed(bin(['swarm', 'info', '{}']), 'SWARM_USAGE');
+  failed(await cli(['strip']), 'SWARM_USAGE');
+  failed(await cli(['strip', '{}', '{}']), 'SWARM_USAGE');
+  failed(await cli(['strip', '@']), 'SWARM_USAGE');
+  failed(bin(['swarm', 'strip', '{not json']), 'SWARM_BAD_JSON');
+  failed(await cli(['strip', '{}']), 'SWARM_SCHEMA');
+  failed(await cli(['strip', '[]']), 'SWARM_BAD_INPUT');
+  failed(await cli(['strip', JSON.stringify({ patchPath: patchFile, outPath: join(root, 'x.patch'), keep: 'all' })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['strip', JSON.stringify({ patchPath: patchFile })]), 'SWARM_SCHEMA');
+  failed(await cli(['strip', JSON.stringify({ patchPath: 7, outPath: join(root, 'x.patch') })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['strip', JSON.stringify({ patchPath: patchFile, outPath: join(root, 'x.patch'), extra: 1 })]), 'SWARM_SCHEMA');
+  failed(await cli(['strip', '@' + join(root, 'missing.json')]), 'SWARM_FILE');
+  failed(await cli(['strip', JSON.stringify({ patchPath: join(root, 'missing.patch'), outPath: join(root, 'x.patch') })]), 'SWARM_FILE');
+  failed(await cli(['strip', JSON.stringify({ patchPath: root, outPath: join(root, 'x.patch') })]), 'SWARM_FILE');
+  failed(await cli(['strip', JSON.stringify({ patchPath: file('bad.patch', 'hello\ndiff --git a/x b/x\n'), outPath: join(root, 'x.patch') })]), 'SWARM_PATCH_HEADER');
+  failed(await cli(['strip', JSON.stringify({ patchPath: patchFile, outPath: join(root, 'no-such-folder', 'x.patch') })]), 'SWARM_FILE');
+  assert.ok(!existsSync(join(root, 'x.patch')), 'a failed request writes no output file');
+  // A folder in the way of the .next file: the error names the output file, and the folder stays.
+  mkdirSync(join(root, 'blocked.patch.next'));
+  const blocked = failed(await cli(['strip', JSON.stringify({ patchPath: patchFile, outPath: join(root, 'blocked.patch') })]), 'SWARM_FILE');
+  assert.match(blocked.message, /^Cannot use the file ".*blocked\.patch": E[A-Z]+\.$/);
+  assert.ok(existsSync(join(root, 'blocked.patch.next')) && !existsSync(join(root, 'blocked.patch')));
+  // Codes as documented: SWARM_* as thrown, TypeError as SWARM_BAD_INPUT, file system errors as SWARM_FILE, the rest SWARM_ERROR.
+  assert.deepEqual([Object.assign(new Error('x'), { code: 'SWARM_SCHEMA' }), new TypeError('x'), Object.assign(new Error('x'), { code: 'EACCES', syscall: 'open' }),
+    new RangeError('x'), Object.assign(new Error('x'), { code: 'OTHER' }), 'text'].map(errorCode),
+  ['SWARM_SCHEMA', 'SWARM_BAD_INPUT', 'SWARM_FILE', 'SWARM_ERROR', 'SWARM_ERROR', 'SWARM_ERROR']);
+});
+
+test('the database commands still work after the lazy-import change', () => {
+  const database = join(root, 'swarm.sqlite');
+  const created = bin(['create', database, '@' + file('create.json', JSON.stringify({ mission: 'Build', agents: [{ id: 'builder' }] }))]);
+  assert.equal(created.status, 0, String(created.stderr));
+  assert.equal(json(String(created.stdout)).cells.length, 2);
+  const task = bin(['task', database, '-'], JSON.stringify({ id: 'one', projectId: 'app', branch: 'codex/one', problem: 'Build', acceptance: 'Checks pass', baseline: 'main' }));
+  assert.equal(task.status, 0, String(task.stderr));
+  const status = bin(['status', database]);
+  assert.equal(status.status, 0, String(status.stderr));
+  assert.deepEqual(json(String(status.stdout)).tasks.map(entry => entry.id), ['one']);
+  const wrong = bin(['nope', database]);
+  assert.equal(wrong.status, 1);
+  assert.equal(JSON.parse(String(wrong.stderr)).code, 'FACTORY_ERROR');
+});

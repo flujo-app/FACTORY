@@ -233,6 +233,8 @@ local overrides are not implicitly shared with a remote adapter.
 
 ## CLI
 
+`factory swarm` (experimental) helps a harness strip test edits and check for copied hidden material; see [Best-of-k attempts (experimental)](WORKFLOWS.md#best-of-k-attempts-experimental).
+
 ### Lite workers
 
 `factory-lite` opens a regular interactive Codex or Claude CLI session in the
