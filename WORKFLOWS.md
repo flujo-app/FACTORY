@@ -353,7 +353,8 @@ gives a harness the pieces it needs to pick one result fairly:
 - remove edits to test files from each attempt (`strip`),
 - check whether an attempt copied hidden reference material (`fingerprint`, `leak-check`),
 - rank the attempts and pick one whole attempt (`select`),
-- seal the pick in a tamper-evident log before anyone grades it (`seal`, `seal-verify`).
+- seal the pick in a tamper-evident log before anyone grades it (`seal`, `seal-verify`),
+- decide whether to start more attempts or stop (`next`, `stuck`).
 
 FACTORY does not run the agents here. Your harness runs them, collects their
 committed changes as patch files, runs the checks, and calls these commands.
@@ -368,7 +369,7 @@ the SDK yet. Run `factory swarm info` to see which versions you have.
 
 ```
 factory swarm info
-factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify> <JSON | @file | ->
+factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck> <JSON | @file | ->
 ```
 
 - The request is one JSON value: written on the command line (up to 1 MiB),
@@ -386,13 +387,15 @@ factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify> <JSON | @fi
 
 | Subcommand | Request | Result |
 |---|---|---|
-| `info` | none | `factory.swarm.info/1`: `package`, `version`, `formats`, `rules` |
+| `info` | none | `factory.swarm.info/1`: `package`, `version`, `formats`, `rules`, `strategies` (`[{id, brief}]`), `writerBrief` |
 | `strip` | `{patchPath, outPath, keep?}` | `factory.swarm.strip/1`; the kept patch is written to `outPath` |
 | `fingerprint` | `{references: [{label, patchPath}], instructionPath?, outPath}` | `factory.swarm.fingerprint-result/1` (counts only); the fingerprints go to `outPath` |
 | `leak-check` | `{fingerprintsPath, items: [{id, patchPath, commands?}]}` | `factory.swarm.leaks/1` |
 | `select` | `factory.swarm.candidates/1` | `factory.swarm.selection/1` |
 | `seal` | `{logPath, kind, runId, taskId, selection?, body?}` | `{record, head}` |
 | `seal-verify` | `{logPath, expect?}` | `factory.swarm.seal-check/1` (exit 0 even when `ok` is false) |
+| `next` | `factory.swarm.state/1` | `factory.swarm.decision/1` |
+| `stuck` | `factory.swarm.turns/1` | `factory.swarm.stuck/1` |
 
 Error codes: `SWARM_USAGE` (wrong subcommand or arguments), `SWARM_BAD_INPUT`
 (a value has the wrong type or range), `SWARM_BAD_JSON`, `SWARM_INPUT_TOO_LARGE`,
@@ -402,10 +405,10 @@ cannot be read or written), `SWARM_PATCH_HEADER` and `SWARM_PATCH_ROUNDTRIP`
 `SWARM_SEAL_DUPLICATE` and `SWARM_SEAL_MISMATCH` (seal log problems). Any
 other, unexpected failure is reported as `SWARM_ERROR`.
 
-Common rules for the formats: ids of attempts look like `a1` and of test
-writers like `w1`; scores are whole numbers in thousandths; digests are
-SHA-256 over sorted-key JSON, so the same input gives the same digest on every
-platform and Node version.
+Common rules for the formats: ids of attempts look like `a1` (a restart is
+`a1_r1`) and of test writers like `w1`; scores are whole numbers in
+thousandths; digests are SHA-256 over sorted-key JSON, so the same input gives
+the same digest on every platform and Node version.
 
 ### Strip: `strip`
 
@@ -525,6 +528,30 @@ extended. Only one writer appends at a time:
   long pause, when another writer moved its lock aside).
 
 `seal-verify` reports `ok`, the last record (`head`), any `problems`
-with their line numbers, every trial, and `strategyStats`. With
+with their line numbers, every trial, and `strategyStats` for `next`. With
 `expect: [{runId, taskId, patchSha256?, head?}]` it also confirms a sealed
 patch and that a known last record is still there.
+
+### More attempts or stop: `next` and `stuck`
+
+`next` reads `factory.swarm.state/1`: the effort level, the attempts and
+writers so far, the latest selection, the clock and the budget. It answers
+with `factory.swarm.decision/1`: `run` (with the attempts and writers to start,
+each with a strategy brief) or `stop`, and a reason. The effort levels:
+
+| Effort | First attempts | Most attempts | More per wave | Test writers |
+|---|---|---|---|---|
+| `low` | 1 | 1 | 0 | 0 |
+| `medium` (default) | 4 | 8 | 4 | 2 |
+| `high` | 8 | 16 | 4 | 2 |
+| `max` | 8 | 32 | 4 | 2 |
+
+Without a strong check (`strongCheck`) no level goes past 8 attempts; only
+`max` with an exact checker (`exactChecker`) goes past 16. More attempts start
+only when the picker is in doubt and there is time left. A machine failure
+gets one restart that does not count. The run stops at once when the budget is
+spent or the deadline has passed, and the decision then says `incomplete`.
+
+`stuck` reads the agent's turns (`factory.swarm.turns/1`) and says whether it
+is stuck: the same command 3 times in a row, no file changed in 15 turns, or
+more than 80% of the context window used.

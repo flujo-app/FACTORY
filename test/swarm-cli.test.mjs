@@ -94,19 +94,22 @@ async function threeWays(sub, request) {
   return json(results[0].stdout);
 }
 
-test('factory --help lists swarm, and swarm info reports the package version, formats and rules', () => {
+test('factory --help lists swarm, and swarm info reports the package version, formats, rules and briefs', () => {
   const help = bin(['--help']);
   assert.equal(help.status, 0);
-  assert.match(String(help.stdout), /factory swarm <info\|strip\|fingerprint\|leak-check\|select\|seal\|seal-verify>/);
+  assert.match(String(help.stdout), /factory swarm <info\|strip\|fingerprint\|leak-check\|select\|seal\|seal-verify\|next\|stuck>/);
   const result = bin(['swarm', 'info']);
   assert.equal(result.status, 0, String(result.stderr));
   const info = json(String(result.stdout));
   assert.equal(info.schema, 'factory.swarm.info/1');
   assert.equal(info.package, packageJson.name);
   assert.equal(info.version, packageJson.version);
-  assert.deepEqual(info.rules, { strip: 'strip/1', leak: 'leak/1', select: 'select/1' });
-  for (const format of ['candidates', 'selection', 'seal', 'seal-check', 'fingerprints', 'fingerprint-result', 'leaks', 'strip'])
+  assert.deepEqual(info.rules, { strip: 'strip/1', leak: 'leak/1', select: 'select/1', bestOfK: 'best-of-k/1' });
+  for (const format of ['candidates', 'selection', 'seal', 'seal-check', 'fingerprints', 'fingerprint-result', 'leaks', 'strip', 'state', 'decision', 'turns', 'stuck'])
     assert.ok(info.formats.includes(`factory.swarm.${format}/1`), format);
+  assert.equal(info.strategies.length, 11);
+  assert.deepEqual(info.strategies[0], { id: 'repeat', brief: '' });
+  assert.match(info.writerBrief, /^You write tests only\./);
   const swarmHelp = bin(['swarm', '--help']);
   assert.equal(swarmHelp.status, 0);
   assert.match(String(swarmHelp.stdout), /factory swarm info/);
@@ -117,7 +120,7 @@ test('a swarm call never loads the database or workflow modules', () => {
   assert.doesNotMatch(source, /^import .*(public-sdk|workflows\/local)/m, 'the old modules are imported only on the old path');
   const swarm = readFileSync(new URL('../src/swarm-cli.mjs', import.meta.url), 'utf8');
   for (const [, path] of swarm.matchAll(/^import .* from '([^']+)';$/gm))
-    assert.ok(path.startsWith('node:') || /^\.\/workflows\/(artifacts|strip|leak-guard|select|seal)\.mjs$/.test(path), path);
+    assert.ok(path.startsWith('node:') || /^\.\/workflows\/(artifacts|strip|leak-guard|select|seal|best-of-k)\.mjs$/.test(path), path);
 });
 
 test('strip keeps the bytes of a binary patch and of text that is not UTF-8', async () => {
@@ -205,23 +208,33 @@ test('select, seal and seal-verify work together', async () => {
   assert.deepEqual(readdirSync(dirname(logPath)).sort(), ['seal.jsonl'], 'no lock file stays behind');
 });
 
+test('next and stuck', async () => {
+  const decision = await threeWays('next', { schema: 'factory.swarm.state/1', taskId: 'task-1', effort: 'medium', attempts: [], writers: [], selection: null,
+    clock: { nowMs: 600_000, startedMs: 0, deadlineMs: 10_200_000, latestWaveStartMs: 4_500_000, attemptCapMs: 6_000_000 } });
+  assert.deepEqual([decision.schema, decision.action, decision.reason, decision.attempts.length, decision.writers.length], ['factory.swarm.decision/1', 'run', 'start', 4, 2]);
+  const turn = command => ({ command, changed: true, promptTokens: 100 });
+  const stuck = await threeWays('stuck', { schema: 'factory.swarm.turns/1', contextWindow: null, turns: [turn('ls'), turn('ls'), turn('ls')] });
+  assert.deepEqual([stuck.schema, stuck.stuck, stuck.rule], ['factory.swarm.stuck/1', true, 'same-command']);
+});
+
 test('a 5 MiB request works through @file and through standard input', () => {
-  // Spaces after the JSON value are allowed, so they make the request big.
-  const text = JSON.stringify({ patchPath: patchFile, outPath: join(root, 'big.patch') }) + ' '.repeat(5.5 * 1024 * 1024);
+  const turns = [];
+  for (let index = 0; turns.length * 100 < 5.5 * 1024 * 1024; index++) turns.push({ command: `npm test -- --run test/area-${index}/a-long-file-name-${index}.test.js`, changed: true, promptTokens: index });
+  const text = JSON.stringify({ schema: 'factory.swarm.turns/1', contextWindow: null, turns });
   assert.ok(Buffer.byteLength(text) > 5 * 1024 * 1024);
-  for (const result of [bin(['swarm', 'strip', '@' + file('big.json', text)]), bin(['swarm', 'strip', '-'], text)]) {
+  for (const result of [bin(['swarm', 'stuck', '@' + file('big.json', text)]), bin(['swarm', 'stuck', '-'], text)]) {
     assert.equal(result.status, 0, String(result.stderr));
-    assert.equal(json(String(result.stdout)).schema, 'factory.swarm.strip/1');
+    assert.deepEqual(json(String(result.stdout)), { schema: 'factory.swarm.stuck/1', stuck: false, rule: null, detail: 'No stuck pattern found.' });
   }
 });
 
 test('size caps: 1 MiB for a literal, the file limit for @file and -', async () => {
   assert.equal(FILE_LIMIT, 256 * 1024 * 1024);
   assert.equal(LITERAL_LIMIT, 1024 * 1024);
-  const small = JSON.stringify({ patchPath: patchFile, outPath: join(root, 'cap.patch') });
-  const atLimit = small + ' '.repeat(LITERAL_LIMIT - Buffer.byteLength(small));
-  assert.equal((await cli(['strip', atLimit])).code, 0);
-  failed(await cli(['strip', atLimit + ' ']), 'SWARM_INPUT_TOO_LARGE');
+  const empty = '{"turns":[]}';
+  const atLimit = empty + ' '.repeat(LITERAL_LIMIT - empty.length);
+  assert.equal((await cli(['stuck', atLimit])).code, 0);
+  failed(await cli(['stuck', atLimit + ' ']), 'SWARM_INPUT_TOO_LARGE');
   // Small limits stand in for 256 MiB, which no test should write.
   const limits = { fileLimit: 16, literalLimit: 8 };
   assert.equal((await readInput('@' + file('sixteen.json', '0123456789abcdef'), limits)).length, 16);
@@ -231,7 +244,7 @@ test('size caps: 1 MiB for a literal, the file limit for @file and -', async () 
   await assert.rejects(readInput('-', { ...limits, stdin: Readable.from([...chunks(), Buffer.from('g')]) }), { code: 'SWARM_INPUT_TOO_LARGE' });
   assert.equal((await readInput('12345678', limits)).length, 8);
   await assert.rejects(readInput('123456789', limits), { code: 'SWARM_INPUT_TOO_LARGE' });
-  failed(await cli(['strip', '-'], { stdin: Buffer.from(small + ' '.repeat(20)), limits }), 'SWARM_INPUT_TOO_LARGE');
+  failed(await cli(['stuck', '-'], { stdin: Buffer.from(empty + ' '.repeat(20)), limits }), 'SWARM_INPUT_TOO_LARGE');
 });
 
 // A pipe or a device reports no size, so the limit must hold while reading. The read runs in a child process,
@@ -262,7 +275,7 @@ test('errors are one JSON line on stderr with exit code 1', async () => {
   failed(await cli(['select', '@']), 'SWARM_USAGE');
   failed(bin(['swarm', 'select', '{not json']), 'SWARM_BAD_JSON');
   failed(await cli(['select', '{}']), 'SWARM_SCHEMA');
-  failed(await cli(['strip', '[]']), 'SWARM_BAD_INPUT');
+  failed(await cli(['stuck', '[]']), 'SWARM_BAD_INPUT');
   failed(await cli(['strip', JSON.stringify({ patchPath: patchFile, outPath: join(root, 'x.patch'), keep: 'all' })]), 'SWARM_BAD_INPUT');
   failed(await cli(['strip', JSON.stringify({ patchPath: patchFile })]), 'SWARM_SCHEMA');
   failed(await cli(['strip', JSON.stringify({ patchPath: 7, outPath: join(root, 'x.patch') })]), 'SWARM_BAD_INPUT');
