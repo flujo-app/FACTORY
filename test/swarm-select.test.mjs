@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { SELECT_RULE, selectAttempt } from '../src/workflows/select.mjs';
 import { contentDigest, sha256 } from '../src/workflows/artifacts.mjs';
 
@@ -503,4 +504,23 @@ test('hand-made fixtures give their stored results and decisionDigest', () => {
     const actual = { ...selection, pick: selection.pick?.id ?? null, runnerUp: selection.runnerUp?.id ?? null, order: ids(selection) };
     for (const [key, value] of Object.entries(expected)) assert.deepEqual(actual[key], value, `${name}: ${key}`);
   }
+});
+
+// Picker inputs recorded by the first passing dry run (two DeepSWE tasks through Pier, a repeat of
+// task 1 and a single-attempt run). Each must still give the decision that was sealed for it.
+// Task 1 and its repeat differ in timings only, so they must share one decision fingerprint.
+test('recorded dry-run inputs give the decision that was sealed for them', () => {
+  const folder = fixtures + 'recorded/';
+  const names = readdirSync(folder).filter(name => name.endsWith('.candidates.json.gz')).sort();
+  assert.ok(names.length >= 4);
+  for (const name of names) {
+    const candidates = JSON.parse(gunzipSync(readFileSync(folder + name)).toString('utf8'));
+    const expected = JSON.parse(readFileSync(folder + name.replace('.candidates.json.gz', '.expected.json'), 'utf8'));
+    const selection = selectAttempt(candidates);
+    assert.equal(selection.decisionDigest, expected.decisionDigest, `${name}: decisionDigest`);
+    assert.equal(selection.pick?.id ?? null, expected.pick, `${name}: pick`);
+    for (const key of ['confidence', 'fallback', 'incomplete']) assert.equal(selection[key], expected[key], `${name}: ${key}`);
+  }
+  const digest = name => JSON.parse(readFileSync(folder + name, 'utf8')).decisionDigest;
+  assert.equal(digest('task1.expected.json'), digest('task1-repeat.expected.json'));
 });
