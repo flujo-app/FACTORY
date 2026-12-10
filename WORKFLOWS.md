@@ -389,7 +389,7 @@ factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck> 
 |---|---|---|
 | `info` | none | `factory.swarm.info/1`: `package`, `version`, `formats`, `rules`, `strategies` (`[{id, brief}]`), `writerBrief` |
 | `strip` | `{patchPath, outPath, keep?}` | `factory.swarm.strip/1`; the kept patch is written to `outPath` |
-| `fingerprint` | `{references: [{label, patchPath}], instructionPath?, outPath}` | `factory.swarm.fingerprint-result/1` (counts only); the fingerprints go to `outPath` |
+| `fingerprint` | `{references: [{label, patchPath}], instructionPath?, originalPath?, outPath}` | `factory.swarm.fingerprint-result/1` (counts only); the fingerprints go to `outPath` |
 | `leak-check` | `{fingerprintsPath, items: [{id, patchPath, commands?}]}` | `factory.swarm.leaks/1` |
 | `select` | `factory.swarm.candidates/1` | `factory.swarm.selection/1` |
 | `seal` | `{logPath, kind, runId, taskId, selection?, body?}` | `{record, head}` |
@@ -439,22 +439,40 @@ factory swarm strip '{"patchPath":"attempt-a1.patch","outPath":"attempt-a1.kept.
 `fingerprint` is the only step that reads hidden material, such as a reference
 solution or hidden tests. Run it in its own process before the agents start.
 It writes a `factory.swarm.fingerprints/1` file that holds only short hashes,
-never text, and prints counts only. Words that the task text or the original
-code around the reference change (the lines it removes or shows next to its
-edits) already holds are left out, so an independent fix may reuse the names
-the task gives. The rest of the project is not read.
+never text, and prints counts only. The rules are `leak/2`; a fingerprint file
+made with other rules is refused.
+
+Only what is new in the reference counts. Anything that is already in the
+task text, in the original project or in the code around the reference change
+(the lines it removes or shows next to its edits) is left out: names, quoted
+text, runs of code and whole files. So an independent fix may reuse the names
+the task gives and the names and code the project already has.
+
+- `originalPath` (optional) is one text file with the original project, for
+  example all its source files one after the other. It is read with the same
+  256 MiB limit as other files; a missing file fails with `SWARM_FILE`.
+  Without it, only the task text and the code around the change count as
+  known. Give it whenever you can: on a large project, many names that look
+  new to the reference already exist elsewhere in the project.
 
 `leak-check` compares each attempt or writer patch with the fingerprints and
 gives a verdict per item: `leak` (a whole file matches, or most of the
 reference appears and far more than in the other attempts), `suspect` (part of
-the reference, several distinctive names, commands that read hidden places
+the reference, many of its distinctive names, commands that read hidden places
 such as `/solution` or `git log --all`, or binary files) or `clean`. Only
 `leak` removes an item; `suspect` is recorded.
 
+- Names count as a share. Two people who build the same feature will pick some
+  of the same names, so a few shared names prove nothing on a large change. An
+  item is `suspect` by names only when it uses at least 3 of the reference's
+  distinctive names and at least a quarter of them (`suspectNames` and
+  `suspectNameShare` in the result's `rules`). For a reference with 38
+  distinctive names that is 10; for a small one with up to 12 names it stays
+  at three. The reason gives the count and the share.
 - A whole-file match only counts for a file with code of its own: code that
-  neither the task text nor that original code holds. A file whose code the
-  reference change only moved, or that the task text gives word for word,
-  never matches as a whole.
+  neither the task text, the original project nor the code around the change
+  holds. A file whose code the reference change only moved, or that the task
+  text gives word for word, never matches as a whole.
 - Lock files are written by tools, so a reference's lock files give no
   fingerprints, and an attempt whose tool writes the same lock file is not
   flagged for it. Lock files are these names, in any folder: `go.sum`,
@@ -467,6 +485,11 @@ such as `/solution` or `git log --all`, or binary files) or `clean`. Only
   still compared, because code can load a file of any name.
 - Binary files cannot be read. An item whose patch holds one gets the flag
   `binary-not-scanned` in `processFlags` and is at least `suspect`.
+- `clean` is not proof. The check compares exact words and runs of code, so
+  a copy that renames every name and rewrites every quoted text looks new to
+  it, and a copy of less than half of the reference is only `suspect` unless
+  it holds one of the reference's files whole. Extra code pasted around a
+  copy does not hide it.
 
 ### Pick: `select`
 
@@ -505,7 +528,9 @@ reordering shows. There are three kinds:
   returns the same record, printed with the same bytes as the first time; a
   different pick is refused. The same holds for a repeated `commit` or `abort`.
   `head` is always the last record of the log at the time of the call, so it
-  moves on once other records were added.
+  moves on once other records were added. A pick names the rule versions in
+  use (`rules`, the same as `factory swarm info` shows); a log whose older
+  picks name older versions still verifies.
 - `commit` (with `body: {pickSeq, pickDigest, commitId, treeId, collectedPatchSha256}`):
   accepted only when every value equals the pick.
 - `abort` (with `body: {pickSeq, code, message}`): the run stopped and nothing was delivered.

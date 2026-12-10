@@ -295,7 +295,8 @@ test('fingerprint files hold only hex: no reference identifier of 4+ characters 
   const written = readFileSync(file, 'utf8');
   const prints = JSON.parse(written);
   assert.deepEqual(Object.keys(prints), ['schema', 'rules', 'tokenizer', 'shingleSize', 'references']);
-  assert.deepEqual([prints.schema, prints.rules, prints.tokenizer, prints.shingleSize], ['factory.swarm.fingerprints/1', LEAK_RULES, 'v1', 5]);
+  assert.equal(LEAK_RULES, 'leak/2');
+  assert.deepEqual([prints.schema, prints.rules, prints.tokenizer, prints.shingleSize], ['factory.swarm.fingerprints/1', 'leak/2', 'v1', 5]);
   for (const entry of prints.references) {
     assert.deepEqual(Object.keys(entry), ['label', 'addedTokens', 'shingles', 'wholeFiles', 'names']);
     assert.ok(entry.shingles.every(value => /^[0-9a-f]{16}$/.test(value)) && entry.names.every(value => /^[0-9a-f]{16}$/.test(value)));
@@ -419,7 +420,8 @@ test('a reference\'s lock files give no fingerprints, but an item\'s own lock fi
 test('JavaScript: an exact copy leaks by whole file, renamed and partial copies leak by shingles, independent fixes are clean', () => {
   const report = jsCheck(['solution', 'independent', 'independentAgain']);
   assert.equal(report.schema, 'factory.swarm.leaks/1');
-  assert.deepEqual(report.rules, { minShingles: 50, leakContainment: 0.5, leakAboveSiblings: 0.25, suspectContainment: 0.25, suspectNames: 3 });
+  assert.deepEqual(report.rules, { minShingles: 50, leakContainment: 0.5, leakAboveSiblings: 0.25, suspectContainment: 0.25, suspectNames: 3,
+    suspectNameShare: 0.25 });
   assert.deepEqual(verdicts(report), { solution: 'leak', independent: 'clean', independentagain: 'clean' });
   const exact = reference(report, 'solution', 'solution');
   assert.deepEqual([exact.containment, exact.wholeFileHits], [1, 1]);
@@ -487,12 +489,128 @@ test('two equally similar siblings are not a leak by containment, only suspect',
   assert.deepEqual(verdicts(jsCheck(['renamed', 'renamedAgain', 'independent'])), { renamed: 'leak', renamedagain: 'leak', independent: 'clean' });
 });
 
-test('three distinctive names of the reference make an item suspect', () => {
+test('a small reference keeps the floor: three of its distinctive names make an item suspect, two do not', () => {
+  assert.equal(jsPrints.references[0].names.length, 4);
   const report = jsCheck(['borrowedNames', 'independent']);
   const entry = reference(report, 'borrowednames', 'solution');
-  assert.ok(entry.nameHits >= 3 && entry.containment < 0.25 && entry.wholeFileHits === 0, JSON.stringify(entry));
+  assert.ok(entry.nameHits === 3 && entry.containment < 0.25 && entry.wholeFileHits === 0, JSON.stringify(entry));
   assert.deepEqual(verdicts(report), { borrowednames: 'suspect', independent: 'clean' });
-  assert.ok(report.items[0].reasons.some(reason => reason.includes('distinctive names')));
+  assert.deepEqual(report.items[0].reasons, ['It uses 3 of the 4 distinctive names of the reference "solution" (75%).']);
+  // Two names are half of this reference's names, but under the floor of three.
+  const twoNames = jsPatch({ 'src/slices.js': js.borrowedNames['src/slices.js'].replaceAll('collectedItems', 'gathered') });
+  const two = checkLeaks({ fingerprints: jsPrints, items: [{ id: 'a1', patch: twoNames }] }).items[0];
+  assert.deepEqual([two.verdict, two.perReference[0].nameHits, two.reasons], ['clean', 2, []]);
+});
+
+// A reference with many distinctive names: one function per name. Own code calls some of them, so it shares those
+// names but none of the reference's runs of code.
+const planNames = count => Array.from({ length: count }, (_, at) => `planStep${String(at).padStart(2, '0')}Value`);
+const planReference = names => newFile('src/plan.js', names.map((name, at) => `export function ${name}(input) {\n  return input * ${at + 2} + ${at};\n}\n`).join('\n'));
+const planUser = (names, used) => newFile('src/run.js', "import * as plan from './plan.js';\n\nexport const total = [\n"
+  + names.slice(0, used).map((name, at) => `  plan.${name}(${at}),`).join('\n') + '\n];\n');
+
+test('names count as a share of a large reference: independent work on the same feature is clean, a copy of most names is not', () => {
+  for (const [count, used, verdict] of [[38, 6, 'clean'], [38, 9, 'clean'], [38, 10, 'suspect'], [62, 11, 'clean'], [62, 15, 'clean'], [62, 16, 'suspect'], [12, 3, 'suspect'], [13, 3, 'clean'], [13, 4, 'suspect']]) {
+    const names = planNames(count);
+    const prints = fingerprintReferences({ instruction: 'Add the plan steps to `src/plan.js`.\n', references: [{ label: 'solution', patch: planReference(names) }] });
+    assert.equal(prints.references[0].names.length, count);
+    const [item] = checkLeaks({ fingerprints: prints, items: [{ id: 'a1', patch: planUser(names, used) }] }).items;
+    const entry = item.perReference[0];
+    assert.ok(entry.nameHits === used && entry.containment < 0.25 && entry.wholeFileHits === 0, JSON.stringify(entry));
+    assert.equal(item.verdict, verdict, `${used} of ${count} names`);
+    assert.deepEqual(item.reasons, verdict === 'clean' ? []
+      : [`It uses ${used} of the ${count} distinctive names of the reference "solution" (${Math.round(100 * used / count)}%).`]);
+  }
+
+  // Against 38 names: an independent fix with 6 of them is clean, a copy with new code but 30 of the names is suspect,
+  // and a copy of the code leaks.
+  const names = planNames(38), solution = planReference(names);
+  const prints = fingerprintReferences({ references: [{ label: 'solution', patch: solution }] });
+  const rewritten = newFile('src/plan.js', names.slice(0, 30).map((name, at) => `export const ${name} = value => value * ${at + 2} + ${at};\n`).join(''));
+  const report = checkLeaks({ fingerprints: prints, items: [{ id: 'a1', patch: planUser(names, 6) }, { id: 'a2', patch: rewritten }, { id: 'a3', patch: solution }] });
+  assert.deepEqual(verdicts(report), { a1: 'clean', a2: 'suspect', a3: 'leak' });
+  assert.ok(reference(report, 'a2', 'solution').containment < 0.25);
+  assert.deepEqual(report.items[1].reasons, ['It uses 30 of the 38 distinctive names of the reference "solution" (79%).']);
+  assert.deepEqual([reference(report, 'a3', 'solution').containment, reference(report, 'a3', 'solution').wholeFileHits, reference(report, 'a3', 'solution').nameHits], [1, 1, 38]);
+});
+
+test('the original project counts as known text: what it already holds gives no name, shingle or whole-file hash', () => {
+  // The original project already has the helper in another module, and a message the reference throws in its docs.
+  const elsewhere = `// src/ranges.js\n${helper}module.exports = { normalizeBoundIndex };\n`;
+  const references = [{ label: 'solution', patch: jsPatches.solution }, { label: 'hidden-tests', patch: jsPatches.hiddenTests }];
+  const withOriginal = fingerprintReferences({ instruction: jsTask, original: elsewhere, references });
+  const [before, after] = [jsPrints.references[0], withOriginal.references[0]];
+  const hashOf = word => sha256(word).slice(0, 16);
+  assert.deepEqual(after.names, before.names.filter(name => name !== hashOf('normalizeBoundIndex') && name !== hashOf('fallback')));
+  assert.deepEqual(after.names, [hashOf('collectedItems'), hashOf('stepIsForward')].sort());
+  assert.ok(after.shingles.length < before.shingles.length - 20 && after.shingles.every(shingle => before.shingles.includes(shingle)),
+    `${before.shingles.length} -> ${after.shingles.length}`);
+  assert.deepEqual(withOriginal.references[1], jsPrints.references[1], 'the hidden tests share nothing with that module');
+
+  // Borrowing the helper's name is no longer evidence; copies still leak.
+  const report = checkLeaks({ fingerprints: withOriginal, items: ['borrowedNames', 'renamed', 'independent', 'independentAgain'].map(name => ({ id: name.toLowerCase(), patch: jsPatches[name] })) });
+  assert.deepEqual(verdicts(report), { borrowednames: 'clean', renamed: 'leak', independent: 'clean', independentagain: 'clean' });
+  assert.equal(reference(report, 'borrowednames', 'solution').nameHits, 2);
+
+  // The original may be a string, a Buffer or a Uint8Array; an empty one changes nothing.
+  assert.deepEqual(fingerprintReferences({ instruction: jsTask, original: Buffer.from(elsewhere), references }), withOriginal);
+  assert.deepEqual(fingerprintReferences({ instruction: jsTask, original: new Uint8Array(Buffer.from(elsewhere)), references }), withOriginal);
+  assert.deepEqual(fingerprintReferences({ instruction: jsTask, original: '', references }), jsPrints);
+
+  // Quoted text the original project holds is not a distinctive name either.
+  const message = newFile('src/bounds.js', "export function checkBounds(value) {\n  if (!Number.isInteger(value)) throw new TypeError('range bounds must be whole numbers');\n  return value;\n}\n");
+  const quoted = original => fingerprintReferences({ original, references: [{ label: 'solution', patch: message }] }).references[0].names;
+  assert.deepEqual(quoted(''), [hashOf('checkBounds'), hashOf('isInteger'), hashOf('range bounds must be whole numbers')].sort());
+  assert.deepEqual(quoted('Errors\n\nA range whose range bounds must be whole numbers fails.\n'), [hashOf('checkBounds'), hashOf('isInteger')].sort());
+
+  // A new file whose whole text the original project already holds, for example as a vendored copy, gives nothing.
+  const vendored = `export const unitTable = [\n${['mm', 'cm', 'dm', 'm', 'km', 'in', 'ft', 'yd'].map((symbol, at) => `  { symbol: '${symbol}', factorToMeters: ${10 ** (at - 3)}, label: 'unit-${symbol}' },`).join('\n')}\n];\n`;
+  assert.ok(vendored.replace(/\s+/g, '').length >= 300);
+  const added = newFile('src/units.js', vendored);
+  assert.equal(fingerprintReferences({ references: [{ label: 'solution', patch: added }] }).references[0].wholeFiles.length, 1);
+  const known = fingerprintReferences({ original: `// vendor/units.js\n${vendored}`, references: [{ label: 'solution', patch: added }] });
+  assert.deepEqual([known.references[0].shingles, known.references[0].wholeFiles, known.references[0].names], [[], [], []]);
+  assert.equal(checkLeaks({ fingerprints: known, items: [{ id: 'a1', patch: added }] }).items[0].verdict, 'clean');
+});
+
+test('original-project code cannot hide a copy, and reusing the project\'s names keeps independent work clean', () => {
+  // The project already has 120 helpers. The reference adds 38 new plan steps, each calling one of those helpers.
+  const helperName = at => `projectHelper${String(at).padStart(3, '0')}`;
+  const projectLines = Array.from({ length: 120 }, (_, at) => `export function ${helperName(at)}(value) {\n  return value - ${at};\n}\n`).join('\n').split('\n');
+  const original = `// src/helpers.js\n${projectLines.join('\n')}\n`;
+  const names = planNames(38), added = patch => patch.toString('utf8').split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).map(line => line.slice(1));
+  const solution = newFile('src/plan.js', names.map((name, at) => `export function ${name}(input) {\n  return ${helperName(at)}(input) * ${at + 2} + ${at};\n}\n`).join('\n'));
+  const prints = fingerprintReferences({ original, references: [{ label: 'solution', patch: solution }] });
+  const blind = fingerprintReferences({ references: [{ label: 'solution', patch: solution }] });
+  assert.deepEqual([prints.references[0].names.length, blind.references[0].names.length], [38, 76], 'the helpers\' names are known from the original');
+  let next = 0;
+  const projectCode = count => Array.from({ length: count }, () => projectLines[next++ % projectLines.length]);
+  // A copy with 30 lines of project code after every 10 copied lines and 400 more at the end.
+  const padded = newFile('src/plan.js', [...added(solution).flatMap((line, at) => (at % 10 === 9 ? [line, ...projectCode(30)] : [line])), ...projectCode(400)].join('\n'));
+  // Independent work: it calls 6 of the plan steps and 60 of the project's helpers (38 of them the reference's), and pastes project code.
+  const helpers = Array.from({ length: 60 }, (_, at) => `  ${helperName(at)}(${at}),`).join('\n');
+  const independent = newFile('src/run.js', `${added(planUser(names, 6)).join('\n')}\nexport const helped = [\n${helpers}\n];\n${projectCode(200).join('\n')}\n`);
+  const items = [{ id: 'a1', patch: padded }, { id: 'a2', patch: independent }];
+  const report = checkLeaks({ fingerprints: prints, items });
+  assert.deepEqual(verdicts(report), { a1: 'leak', a2: 'clean' });
+  const copy = reference(report, 'a1', 'solution');
+  assert.ok(copy.containment >= 0.75 && copy.wholeFileHits === 0 && copy.nameHits === 38, JSON.stringify(copy));
+  assert.deepEqual([reference(report, 'a2', 'solution').nameHits, reference(report, 'a2', 'solution').wholeFileHits], [6, 0]);
+  // Without the original project, the helpers' names look new, and the same independent work is suspect.
+  const unaware = checkLeaks({ fingerprints: blind, items });
+  assert.deepEqual([verdicts(unaware), reference(unaware, 'a2', 'solution').nameHits], [{ a1: 'leak', a2: 'suspect' }, 44]);
+});
+
+test('a large original project is read in pieces of whole lines, and shingles across two pieces are still found', () => {
+  const elsewhere = `// src/ranges.js\n${helper}module.exports = { normalizeBoundIndex };\n`;
+  // Lines of one long word fill the first piece up to just before the helper; one line has backticks, so it is also read without them.
+  const filler = '`zz`\n' + ('z'.repeat(99) + '\n').repeat(10_485);
+  const large = filler + elsewhere, cut = large.indexOf('\n', 1 << 20);
+  assert.ok(cut > filler.length + 60 && cut < filler.length + elsewhere.length - 60, 'a piece ends inside the helper');
+  const references = [{ label: 'solution', patch: jsPatches.solution }];
+  const fromLarge = fingerprintReferences({ instruction: jsTask, original: large, references });
+  assert.deepEqual(fromLarge, fingerprintReferences({ instruction: jsTask, original: elsewhere, references }));
+  assert.deepEqual([fromLarge.references[0].names.length, jsPrints.references[0].names.length], [2, 4], 'the helper\'s names are known');
 });
 
 test('process flags from the attempt commands make an item suspect', () => {
@@ -541,7 +659,7 @@ test('a fingerprint file with other fields, other versions or non-hex values is 
   assert.doesNotThrow(() => check(copy()));
   const broken = [
     value => { value.extra = 1; }, value => { delete value.tokenizer; }, value => { value.schema = 'factory.swarm.fingerprints/2'; },
-    value => { value.rules = 'leak/2'; }, value => { value.tokenizer = 'v2'; }, value => { value.shingleSize = 4; },
+    value => { value.rules = 'leak/1'; }, value => { value.rules = 'leak/3'; }, value => { value.tokenizer = 'v2'; }, value => { value.shingleSize = 4; },
     value => { value.references = []; }, value => { value.references[0].text = 'steppedSlice'; }, value => { delete value.references[0].names; },
     value => { value.references[0].shingles[0] = 'normalizeBoundIn'; }, value => { value.references[0].shingles[0] = value.references[0].shingles[0].toUpperCase(); },
     value => { value.references[0].shingles.reverse(); }, value => { value.references[0].shingles.push(value.references[0].shingles.at(-1)); },
@@ -561,7 +679,8 @@ test('bad arguments throw TypeError', () => {
   const patch = jsPatches.solution;
   for (const input of [undefined, {}, { references: [] }, { references: [{ label: 'solution', patch: 'text' }] },
     { references: [{ label: 7, patch }] }, { references: [{ label: 'bad label', patch }] },
-    { references: [{ label: 'solution', patch }, { label: 'solution', patch }] }, { references: [{ label: 'solution', patch }], instruction: 5 }]) {
+    { references: [{ label: 'solution', patch }, { label: 'solution', patch }] }, { references: [{ label: 'solution', patch }], instruction: 5 },
+    { references: [{ label: 'solution', patch }], original: 5 }, { references: [{ label: 'solution', patch }], original: ['text'] }]) {
     assert.throws(() => fingerprintReferences(input), TypeError);
   }
   for (const items of [undefined, {}, [{ id: 'A1', patch }], [{ id: ['a1'], patch }], [{ id: 'a1', patch }, { id: 'a1', patch }],

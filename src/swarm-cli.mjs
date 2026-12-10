@@ -128,14 +128,16 @@ function strip(input) {
 }
 
 function fingerprint(input) {
-  const { references, instructionPath, outPath } = request(input, 'fingerprint', ['references', 'outPath'], ['instructionPath']);
+  const { references, instructionPath, originalPath, outPath } = request(input, 'fingerprint', ['references', 'outPath'], ['instructionPath', 'originalPath']);
   filePath(outPath, 'outPath');
   const read = list(references, 'references').map((reference, index) => {
     const { label, patchPath } = request(reference, `references[${index}]`, ['label', 'patchPath']);
     return { label, patch: readBytes(filePath(patchPath, `references[${index}].patchPath`)) };
   });
   const instruction = instructionPath === undefined ? '' : readBytes(filePath(instructionPath, 'instructionPath'));
-  const fingerprints = fingerprintReferences({ references: read, instruction });
+  // The original project as one text file: what it already holds is never a fingerprint.
+  const original = originalPath === undefined ? '' : readBytes(filePath(originalPath, 'originalPath'));
+  const fingerprints = fingerprintReferences({ references: read, instruction, original });
   writeBytes(outPath, Buffer.from(JSON.stringify(fingerprints) + '\n', 'utf8'));
   return { schema: 'factory.swarm.fingerprint-result/1', outPath, references: fingerprints.references.map(reference =>
     ({ label: reference.label, shingles: reference.shingles.length, wholeFiles: reference.wholeFiles.length, names: reference.names.length })) };

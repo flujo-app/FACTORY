@@ -8,7 +8,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tempDir } from './support/temp-dir.mjs';
 import { appendSeal, verifySealLog } from '../src/workflows/seal.mjs';
-import { selectAttempt } from '../src/workflows/select.mjs';
+import { SELECT_RULE, selectAttempt } from '../src/workflows/select.mjs';
+import { STRIP_RULES } from '../src/workflows/strip.mjs';
+import { LEAK_RULES } from '../src/workflows/leak-guard.mjs';
+import { BEST_OF_K_RULES } from '../src/workflows/best-of-k.mjs';
 import { canonical, contentDigest } from '../src/workflows/artifacts.mjs';
 
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -77,9 +80,11 @@ test('pick, commit and abort records form one canonical hash chain', () => {
   assert.equal(digest, contentDigest(rest));
   assert.deepEqual(record.body, {
     decisionDigest: selection().decisionDigest, inputDigest: hex('9'),
-    rules: { strip: 'strip/1', leak: 'leak/1', select: 'select/1', bestOfK: 'best-of-k/1' }, factory: { version },
+    rules: { strip: 'strip/1', leak: 'leak/2', select: 'select/1', bestOfK: 'best-of-k/1' }, factory: { version },
     pick: selection().pick, runnerUp: selection().runnerUp, margin: 1500, confidence: 'high', fallback: false, incomplete: false,
     reasons: { pick: ['Passes every check.'], runnerUp: ['Fails one writer test.'] }, passingStrategies: ['plain'] });
+  // The pick names the rule versions that the modules really use.
+  assert.deepEqual(record.body.rules, { strip: STRIP_RULES, leak: LEAK_RULES, select: SELECT_RULE.version, bestOfK: BEST_OF_K_RULES });
   const committed = seal(logPath, 'commit', 'run-1', { body: commitBody(record) });
   assert.equal(committed.record.seq, 2);
   assert.equal(committed.record.prev, record.digest);
@@ -291,7 +296,10 @@ test('values of the wrong type never reach the log, and forged records with them
     [0, record => { record.body.decisionDigest = [record.body.decisionDigest]; }], [0, record => { record.body.pick.patchSha256 = [hex('1')]; }],
     [1, record => { record.body.collectedPatchSha256 = [hex('1')]; }], [4, record => { record.runId = 123; }], [4, record => { record.taskId = ['task-1']; }],
     [2, record => { record.sealedAt = 'yesterday'; }], [2, record => { record.sealedAt = '2026-01-02T03:04:05+01:00'; }],
-    [3, record => { record.kind = 'constructor'; }], [3, record => { record.kind = 'toString'; }]];
+    [3, record => { record.kind = 'constructor'; }], [3, record => { record.kind = 'toString'; }],
+    [0, record => { record.body.rules = LEAK_RULES; }], [0, record => { delete record.body.rules.bestOfK; }], [0, record => { record.body.rules.judge = 'judge/1'; }],
+    [0, record => { record.body.rules.leak = 2; }], [0, record => { record.body.rules.leak = 'strip/1'; }], [0, record => { record.body.rules.leak = 'leak/0'; }],
+    [0, record => { record.body.rules.select = ['select/1']; }], [0, record => { record.body.rules.bestOfK = 'best-of-k/one'; }]];
   for (const [index, change] of forgeries) {
     const forged = structuredClone(records);
     change(forged[index]);
@@ -302,6 +310,23 @@ test('values of the wrong type never reach the log, and forged records with them
   }
   writeChain(sound, records);
   assert.equal(verifySealLog({ logPath: sound }).ok, true, 'the rebuilt chain itself is sound');
+});
+
+test('a log whose older picks name older rule versions still verifies and takes new records', () => {
+  const logPath = threeTrials(), records = lines(logPath).map(line => JSON.parse(line));
+  // The first pick was sealed by a release that used leak/1; another names later versions of every rule.
+  records[0].body.rules = { strip: 'strip/1', leak: 'leak/1', select: 'select/1', bestOfK: 'best-of-k/1' };
+  records[2].body.rules = { strip: 'strip/12', leak: 'leak/3', select: 'select/2', bestOfK: 'best-of-k/4' };
+  writeChain(logPath, records);
+  // The commit names the digest of its pick, which changed with the pick.
+  records[1].body.pickDigest = JSON.parse(lines(logPath)[0]).digest;
+  writeChain(logPath, records);
+  const check = verifySealLog({ logPath, expect: [{ runId: 'run-1', taskId: 'task-1', patchSha256: hex('1') }] });
+  assert.deepEqual([check.ok, check.problems, check.count], [true, [], 5]);
+  const next = seal(logPath, 'pick', 'run-4', { selection: selection({ id: 'a4', sha: hex('6') }) });
+  assert.equal(next.record.seq, 6);
+  assert.deepEqual(next.record.body.rules, { strip: STRIP_RULES, leak: 'leak/2', select: SELECT_RULE.version, bestOfK: BEST_OF_K_RULES });
+  assert.equal(verifySealLog({ logPath }).ok, true);
 });
 
 test('a real picker output seals as it is', () => {

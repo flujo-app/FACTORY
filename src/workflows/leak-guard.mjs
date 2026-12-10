@@ -3,9 +3,10 @@
 import { sha256 } from './artifacts.mjs';
 import { splitPatch } from './strip.mjs';
 
-export const LEAK_RULES = 'leak/1';
-const RULES = Object.freeze({ minShingles: 50, leakContainment: 0.5, leakAboveSiblings: 0.25, suspectContainment: 0.25, suspectNames: 3 });
-const SHINGLE = 5, WHOLE_FILE_MIN = 300, NAME_MIN = 8, STRING_MIN = 12;
+export const LEAK_RULES = 'leak/2';
+const RULES = Object.freeze({ minShingles: 50, leakContainment: 0.5, leakAboveSiblings: 0.25, suspectContainment: 0.25, suspectNames: 3,
+  suspectNameShare: 0.25 });
+const SHINGLE = 5, WHOLE_FILE_MIN = 300, NAME_MIN = 8, STRING_MIN = 12, PIECE = 1 << 20;
 const LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, ITEM_ID = /^[a-z][a-z0-9_-]{0,31}$/;
 // Tokenizer v1: identifiers, numbers, quoted strings on one line, and any other single character. As one
 // pattern it is /<PLAIN without \S>|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\\n]|\\.)*`|\S/gu; strings
@@ -77,9 +78,34 @@ export function tokenize(text) {
   return tokens;
 }
 
+const shingleKey = (tokens, at) => tokens.slice(at, at + SHINGLE).join('\u0001');
 function shingles(tokens, into = new Set()) {
-  for (let at = 0; at + SHINGLE <= tokens.length; at++) into.add(hash16(tokens.slice(at, at + SHINGLE).join('\u0001')));
+  for (let at = 0; at + SHINGLE <= tokens.length; at++) into.add(hash16(shingleKey(tokens, at)));
   return into;
+}
+// The same shingles before hashing, so known text can be searched without hashing all of it.
+function shingleKeys(tokens, into = new Set()) {
+  for (let at = 0; at + SHINGLE <= tokens.length; at++) into.add(shingleKey(tokens, at));
+  return into;
+}
+
+// Collects the words of a known text and marks the wanted shingles it holds. Markdown backticks would hide code from
+// the tokenizer, so a text with backticks is also read without them. Tokens never cross a line end, so a long text is
+// read in pieces of whole lines; the last tokens of one piece start the shingles of the next.
+function readKnown(text, wanted, found, words) {
+  for (const plain of text.includes('`') ? [false, true] : [false]) {
+    let carry = [];
+    for (let start = 0; start < text.length;) {
+      const cut = text.indexOf('\n', start + PIECE), end = cut < 0 ? text.length : cut + 1;
+      let piece = text.slice(start, end);
+      if (plain) piece = piece.replaceAll('`', ' ');
+      else for (const word of piece.match(WORD) ?? []) words.add(word);
+      const tokens = carry.concat(tokenize(piece));
+      for (let at = 0; at + SHINGLE <= tokens.length; at++) { const key = shingleKey(tokens, at); if (wanted.has(key)) found.add(key); }
+      carry = tokens.slice(-(SHINGLE - 1));
+      start = end;
+    }
+  }
 }
 
 const isLockFile = block => LOCK_FILES.has((block.new ?? block.old).split('/').pop());
@@ -131,8 +157,11 @@ const asText = (value, what) => {
   throw new TypeError(`${what} must be a string, Buffer or Uint8Array.`);
 };
 
-/** Runs only in the pre-step process that may read the hidden reference. */
-export function fingerprintReferences({ references, instruction = '' } = {}) {
+/**
+ * Runs only in the pre-step process that may read the hidden reference. `original` is the text of the original
+ * project; like the task text, nothing it already holds gives a name, a shingle or a whole-file hash.
+ */
+export function fingerprintReferences({ references, instruction = '', original = '' } = {}) {
   if (!Array.isArray(references) || references.length === 0) throw new TypeError('references must be a non-empty array.');
   const labels = new Set();
   for (const reference of references) {
@@ -140,28 +169,44 @@ export function fingerprintReferences({ references, instruction = '' } = {}) {
     if (!(reference.patch instanceof Uint8Array)) throw new TypeError('Each reference patch must be a Buffer or Uint8Array.');
     labels.add(reference.label);
   }
-  const task = asText(instruction, 'instruction');
-  // Markdown backticks would hide code from the tokenizer, so the task text is also read without them.
-  const taskShingles = shingles(tokenize(task.replaceAll('`', ' ')), shingles(tokenize(task)));
+  const task = asText(instruction, 'instruction'), project = asText(original, 'original');
+  const read = references.map(({ label, patch }) => ({ label, blocks: textBlocks(patch).blocks.filter(block => !block.lock).map(block => {
+    const tokens = tokenize(block.added);
+    return { ...block, tokens, keys: shingleKeys(tokens) };
+  }) }));
+  // The task text and the original project are searched only for the shingles the references add, so a large project needs no large set.
+  const wanted = new Set(read.flatMap(({ blocks }) => blocks.flatMap(block => [...block.keys])));
+  const given = new Set(), givenWords = new Set();
+  for (const text of [task, project]) readKnown(text, wanted, given, givenWords);
+  // A string never crosses a line end, so looking in each known text alone finds what looking in all of them joined would.
+  // Each string is looked up once, because the original project may be large.
+  const givenStrings = new Map(), inGiven = text => {
+    if (!givenStrings.has(text)) givenStrings.set(text, task.includes(text) || project.includes(text));
+    return givenStrings.get(text);
+  };
+  let givenSqueezed;
   return { schema: 'factory.swarm.fingerprints/1', rules: LEAK_RULES, tokenizer: 'v1', shingleSize: SHINGLE,
-    references: references.map(({ label, patch }) => {
-      const blocks = textBlocks(patch).blocks.filter(block => !block.lock), known = [task, ...blocks.map(block => block.base)].join('\n');
-      const removed = new Set(taskShingles), knownWords = new Set(known.match(WORD));
-      for (const block of blocks) shingles(tokenize(block.base), removed);
+    references: read.map(({ label, blocks }) => {
+      // Known text: the task, the original project and the reference's base lines (the lines it removes or shows next to its edits).
+      const bases = blocks.map(block => block.base), baseWords = new Set(bases.join('\n').match(WORD));
+      const removed = new Set(given);
+      for (const base of bases) shingleKeys(tokenize(base), removed);
       const own = new Set(), wholeFiles = new Set(), names = new Set();
       let addedTokens = 0, knownSqueezed;
       for (const block of blocks) {
-        const tokens = tokenize(block.added), blockShingles = shingles(tokens);
-        addedTokens += tokens.length;
+        addedTokens += block.tokens.length;
         let ownShingles = 0;
-        for (const shingle of blockShingles) if (!removed.has(shingle)) { own.add(shingle); ownShingles++; }
+        for (const key of block.keys) if (!removed.has(key)) { own.add(hash16(key)); ownShingles++; }
         // Only a block with code of its own keeps a whole-file hash, so moved code or code the task gives never matches as a whole.
-        // A block too short for shingles has code of its own unless the task text or the base lines hold all of it.
+        // A block too short for shingles has code of its own unless the known text holds all of it.
         const whole = wholeFile(block.added);
-        if (whole && (blockShingles.size > 0 ? ownShingles > 0 : !(knownSqueezed ??= squeeze(known)).includes(squeeze(block.added)))) wholeFiles.add(whole);
-        for (const token of tokens) {
-          const name = nameOf(token), quoted = name !== null && name !== token;
-          if (name !== null && !(quoted ? known.includes(name) : knownWords.has(name))) names.add(hash16(name));
+        if (whole && (block.keys.size > 0 ? ownShingles > 0
+          : !(knownSqueezed ??= (givenSqueezed ??= squeeze(task) + squeeze(project)) + bases.map(squeeze).join('')).includes(squeeze(block.added)))) wholeFiles.add(whole);
+        for (const token of block.tokens) {
+          const name = nameOf(token);
+          if (name === null) continue;
+          const known = name !== token ? inGiven(name) || bases.some(base => base.includes(name)) : givenWords.has(name) || baseWords.has(name);
+          if (!known) names.add(hash16(name));
         }
       }
       return { label, addedTokens, shingles: [...own].sort(), wholeFiles: [...wholeFiles].sort(), names: [...names].sort() };
@@ -212,7 +257,8 @@ export function checkLeaks({ fingerprints, items } = {}) {
     ids.add(item.id);
   }
   const seen = items.map(item => features(item.patch));
-  // leak/1 compares hits / size with 1/2 and 1/4 in whole numbers, so no rounding can tip a verdict.
+  // Containment compares hits / size with 1/2 and 1/4 in whole numbers, and a quarter of a whole number is exact, so no
+  // rounding can tip a verdict.
   const hits = references.map(reference => {
     const shingleSet = new Set(reference.shingles), wholeSet = new Set(reference.wholeFiles), nameSet = new Set(reference.names);
     return seen.map(found => ({ shingles: countIn(found.shingles, shingleSet), wholeFiles: countIn(found.wholeFiles, wholeSet), names: countIn(found.names, nameSet) }));
@@ -229,7 +275,11 @@ export function checkLeaks({ fingerprints, items } = {}) {
       if (judged && 2 * own.shingles >= size && 2 * (2 * own.shingles - twiceMedian) >= size) {
         leak = true; reasons.push(`It holds ${percent(own.shingles, size)} of the reference ${name}, far above the other items (median ${percent(twiceMedian, 2 * size)}).`);
       } else if (judged && 4 * own.shingles >= size) { suspect = true; reasons.push(`It holds ${percent(own.shingles, size)} of the reference ${name}.`); }
-      if (own.names >= RULES.suspectNames) { suspect = true; reasons.push(`It uses ${own.names} distinctive names of the reference ${name}.`); }
+      // Independent work on a large feature shares some names with the reference, so the names count only as a share of all its names.
+      const allNames = reference.names.length;
+      if (own.names >= RULES.suspectNames && own.names >= Math.ceil(RULES.suspectNameShare * allNames)) {
+        suspect = true; reasons.push(`It uses ${own.names} of the ${allNames} distinctive names of the reference ${name} (${percent(own.names, allNames)}).`);
+      }
       return { label: reference.label, containment: judged ? own.shingles / size : null, siblingMedian: judged ? twiceMedian / (2 * size) : 0,
         wholeFileHits: own.wholeFiles, nameHits: own.names };
     });
