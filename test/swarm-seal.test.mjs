@@ -262,7 +262,17 @@ test('a lock left by a dead process or older than 10 minutes is moved aside', ()
   writeFileSync(lockPath, lockText(process.pid, new Date(Date.now() - 11 * 60 * 1000)));
   seal(logPath, 'abort', 'run-2', { body: { pickSeq: null, code: 'X', message: '' } });
   assert.equal(readdirSync(directory).filter(name => name.startsWith('seals.jsonl.lock.stale-')).length, 2);
-  assert.equal(verifySealLog({ logPath }).count, 2);
+  // Two more stale locks moved aside in the same millisecond (the clock is frozen) must keep distinct names.
+  const realNow = Date.now, frozen = realNow();
+  Date.now = () => frozen;
+  try {
+    for (const run of ['run-3', 'run-4']) {
+      writeFileSync(lockPath, lockText(dead));
+      seal(logPath, 'abort', run, { body: { pickSeq: null, code: 'X', message: '' } });
+    }
+  } finally { Date.now = realNow; }
+  assert.equal(readdirSync(directory).filter(name => name.startsWith('seals.jsonl.lock.stale-')).length, 4);
+  assert.equal(verifySealLog({ logPath }).count, 4);
 });
 
 test('a fresh lock held by a live process times out', () => {

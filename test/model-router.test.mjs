@@ -401,3 +401,19 @@ test('tool turns from chat and Anthropic arrive whole after collecting', async t
   assert.deepEqual(anthropic.json.content[2].input, FAKE_TOOL_INPUT);
   assert.equal(anthropic.json.content[0].signature, 'c2lnbmF0dXJl');
 });
+
+// A time service may set the wall clock back while a long turn runs (seen on a CI host). Durations must not care.
+test('a wall-clock jump during a call changes neither the measured time nor the usage record', async t => {
+  const { base, usage } = await setup(t, { fakes: [{ delayMs: 600 }] });
+  const realNow = Date.now;
+  const jump = setTimeout(() => { Date.now = () => realNow() - 3_600_000; }, 100);
+  t.after(() => { clearTimeout(jump); Date.now = realNow; });
+  const answer = await call(`${base('clock-task')}/chat/completions`, { headers: auth, body: chatBody() });
+  for (let tries = 0; tries < 100 && usage.length === 0; tries++) await new Promise(resolve => setTimeout(resolve, 20));
+  Date.now = realNow;
+  assert.equal(answer.status, 200);
+  assert.ok(answer.ms >= 600 && answer.ms < 60_000, `answered after ${answer.ms} ms`);
+  const record = usage.at(-1);
+  assert.ok(record.totalMs >= 600 && record.totalMs < 60_000, `totalMs ${record.totalMs}`);
+  assert.ok(record.firstByteMs >= 0 && record.firstByteMs <= record.totalMs, `firstByteMs ${record.firstByteMs}`);
+});
