@@ -1,0 +1,23 @@
+diff --git a/src/calc.py b/src/calc.py
+index b7666fb..9e69890 100644
+--- a/src/calc.py
++++ b/src/calc.py
+@@ -8,3 +8,7 @@ def sub(a, b):
+ 
+ def mul(a, b):
+     return a * b
++
++
++def div(a, b):
++    return a / b
+diff --git a/src/new_tool.py b/src/new_tool.py
+new file mode 100644
+index 0000000..b80e322
+--- /dev/null
++++ b/src/new_tool.py
+@@ -0,0 +1 @@
++print("hi")
+diff --git a/tests/test_calc.py b/tests/test_calc_basic.py
+similarity index 100%
+rename from tests/test_calc.py
+rename to tests/test_calc_basic.py
