@@ -159,7 +159,7 @@ function streamFrames(api, reply, deltas, includeUsage) {
 
 /** One HTTP call with node:http (no fetch time limits). Resolves with status, headers, bytes, chunk times, or the error. */
 export function call(url, { method = 'POST', headers = {}, body } = {}) {
-  const startedAt = Date.now();
+  const startedAt = performance.now(), elapsed = () => Math.round(performance.now() - startedAt);
   return new Promise(resolve => {
     const data = body === undefined ? null : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
     const outgoing = httpRequest(url, { method, agent: false, headers: { ...(data ? { 'content-type': 'application/json', 'content-length': data.length } : {}), ...headers } }, response => {
@@ -168,14 +168,14 @@ export function call(url, { method = 'POST', headers = {}, body } = {}) {
         const bytes = Buffer.concat(chunks);
         let json = null;
         try { json = JSON.parse(bytes.toString('utf8')); } catch { json = null; }
-        resolve({ status: response.statusCode, headers: response.headers, bytes, json, times, complete, ms: Date.now() - startedAt });
+        resolve({ status: response.statusCode, headers: response.headers, bytes, json, times, complete, ms: elapsed() });
       };
-      response.on('data', chunk => { chunks.push(chunk); times.push(Date.now() - startedAt); });
+      response.on('data', chunk => { chunks.push(chunk); times.push(elapsed()); });
       response.on('end', () => done(true));
       response.on('error', () => {});
       response.on('close', () => { if (!response.complete) done(false); });
     });
-    outgoing.on('error', error => resolve({ error, ms: Date.now() - startedAt }));
+    outgoing.on('error', error => resolve({ error, ms: elapsed() }));
     outgoing.end(data ?? undefined);
   });
 }

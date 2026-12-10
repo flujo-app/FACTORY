@@ -7,6 +7,9 @@ import { timingSafeEqual } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { sha256 } from './workflows/artifacts.mjs';
 
+// Durations and the down list use a clock that never jumps; the wall clock only stamps records.
+const monotonic = () => performance.now();
+
 const TASK_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const GPU_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const BODY_CAP = 32 * 1024 * 1024;
@@ -365,7 +368,7 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
     let pinned = null;
     try { pinned = await registry.get(taskId); } catch { pinned = null; }
     if (typeof pinned === 'string' && byId.has(pinned) && !tried.has(pinned)) return { gpu: byId.get(pinned), pinned: true };
-    const now = Date.now();
+    const now = monotonic();
     const open = list.map(gpu => gpu.id).filter(id => !tried.has(id) && !(now - (down.get(id) ?? -Infinity) < limits.downMs));
     const id = rendezvousRank(taskId, open)[0];
     return id ? { gpu: byId.get(id), pinned: false } : null;
@@ -380,7 +383,7 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
   };
 
   async function handle(request, response) {
-    const startedAt = Date.now();
+    const startedAt = monotonic(), startedWall = Date.now();
     response.on('error', () => {});
     if (!authorized(request.headers)) return sendError(response, 401, 'ROUTER_AUTH', 'Send a valid router key as a Bearer token or in x-api-key.');
     const cut = request.url.indexOf('?');
@@ -393,11 +396,11 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
     response.on('close', () => { if (!response.writableFinished) { gone = true; current?.destroy(); } });
     const track = outgoing => { current = outgoing; active.add(outgoing); outgoing.on('close', () => active.delete(outgoing)); };
     const record = {
-      schema: 'factory.router.usage/1', at: new Date(startedAt).toISOString(), taskId, gpuId: null, api, model: null, clientStream: false, status: 0,
+      schema: 'factory.router.usage/1', at: new Date(startedWall).toISOString(), taskId, gpuId: null, api, model: null, clientStream: false, status: 0,
       inputTokens: null, outputTokens: null, cachedInputTokens: null, firstByteMs: null, totalMs: 0, tries: 0, pinned: false,
     };
     const finish = (status, error) => {
-      Object.assign(record, { status, totalMs: Date.now() - startedAt }, error ? { error } : {});
+      Object.assign(record, { status, totalMs: Math.round(monotonic() - startedAt) }, error ? { error } : {});
       // Usage is best effort: a throwing or rejecting callback (an async ledger writer) must not stop the router.
       try { const done = onUsage(record); if (typeof done?.catch === 'function') done.catch(() => {}); } catch { /* best effort */ }
     };
@@ -436,7 +439,7 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
         // A kept-alive connection the GPU had just closed is not a down GPU: send once more on a fresh connection.
         if (staleRetry && current?.reusedSocket && ['ECONNRESET', 'EPIPE'].includes(error.code)) { staleRetry = false; tried.delete(gpu.id); continue; }
         problem = error.code?.startsWith('ROUTER_') ? error.message : `GPU ${gpu.id} failed (${error.code ?? 'connection error'}).`;
-        down.set(gpu.id, Date.now());
+        down.set(gpu.id, monotonic());
         report(gpu.id, false);
       }
     }
@@ -449,7 +452,7 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
     // Committed: from here on the request stays on this GPU.
     down.delete(gpu.id);
     report(gpu.id, true);
-    record.firstByteMs = Date.now() - startedAt;
+    record.firstByteMs = Math.round(monotonic() - startedAt);
     const status = upstream.statusCode, ok = status >= 200 && status < 300;
     const sse = /^text\/event-stream/i.test(upstream.headers['content-type'] ?? '');
 
