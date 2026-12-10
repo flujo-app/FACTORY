@@ -233,7 +233,7 @@ local overrides are not implicitly shared with a remote adapter.
 
 ## CLI
 
-`factory swarm` (experimental) helps a harness strip test edits and check for copied hidden material; see [Best-of-k attempts (experimental)](WORKFLOWS.md#best-of-k-attempts-experimental).
+`factory swarm` (experimental) helps a harness strip test edits, check for copied hidden material, pick one of several attempts and seal the pick; see [Best-of-k attempts (experimental)](WORKFLOWS.md#best-of-k-attempts-experimental).
 
 ### Lite workers
 

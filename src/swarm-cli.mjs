@@ -4,14 +4,16 @@ import { closeSync, fstatSync, fsyncSync, openSync, readFileSync, readSync, rena
 import { sha256 } from './workflows/artifacts.mjs';
 import { STRIP_RULES, stripTestEdits } from './workflows/strip.mjs';
 import { LEAK_RULES, checkLeaks, fingerprintReferences } from './workflows/leak-guard.mjs';
+import { SELECT_RULE, selectAttempt } from './workflows/select.mjs';
+import { appendSeal, verifySealLog } from './workflows/seal.mjs';
 
 export const FILE_LIMIT = 256 * 1024 * 1024;
 export const LITERAL_LIMIT = 1024 * 1024;
 export const SWARM_USAGE = 'Usage: factory swarm info\n'
-  + '       factory swarm <strip|fingerprint|leak-check> <JSON | @file | ->\n'
+  + '       factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify> <JSON | @file | ->\n'
   + 'Experimental. The request and result formats are described in WORKFLOWS.md, "Best-of-k attempts (experimental)".\n';
-const FORMATS = ['factory.swarm.fingerprint-result/1', 'factory.swarm.fingerprints/1', 'factory.swarm.info/1', 'factory.swarm.leaks/1',
-  'factory.swarm.strip/1'];
+const FORMATS = ['factory.swarm.candidates/1', 'factory.swarm.fingerprint-result/1', 'factory.swarm.fingerprints/1', 'factory.swarm.info/1',
+  'factory.swarm.leaks/1', 'factory.swarm.seal-check/1', 'factory.swarm.seal/1', 'factory.swarm.selection/1', 'factory.swarm.strip/1'];
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -111,7 +113,7 @@ function list(value, name) {
 function info() {
   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   return { schema: 'factory.swarm.info/1', package: 'flujo-factory', version, formats: FORMATS,
-    rules: { strip: STRIP_RULES, leak: LEAK_RULES } };
+    rules: { strip: STRIP_RULES, leak: LEAK_RULES, select: SELECT_RULE.version } };
 }
 
 function strip(input) {
@@ -146,7 +148,18 @@ function leakCheck(input) {
   }) });
 }
 
-const COMMANDS = { info, strip, fingerprint, 'leak-check': leakCheck };
+function seal(input) {
+  const fields = request(input, 'seal', ['logPath', 'kind', 'runId', 'taskId'], ['selection', 'body']);
+  const { logPath, kind, runId, taskId, selection, body } = fields;
+  return appendSeal({ logPath, kind, runId, taskId, ...(selection === undefined ? {} : { selection }), ...(body === undefined ? {} : { body }) });
+}
+
+function sealVerify(input) {
+  const { logPath, expect } = request(input, 'seal-verify', ['logPath'], ['expect']);
+  return verifySealLog(expect === undefined ? { logPath } : { logPath, expect });
+}
+
+const COMMANDS = { info, strip, fingerprint, 'leak-check': leakCheck, select: selectAttempt, seal, 'seal-verify': sealVerify };
 
 /** Error codes on stderr: SWARM_* codes as thrown, TypeError as SWARM_BAD_INPUT, file system errors as SWARM_FILE. */
 export function errorCode(error) {

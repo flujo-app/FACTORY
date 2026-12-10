@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -13,6 +13,7 @@ import { sha256 } from '../src/workflows/artifacts.mjs';
 const cliPath = fileURLToPath(new URL('../bin/factory-public.mjs', import.meta.url));
 const swarmCliPath = fileURLToPath(new URL('../src/swarm-cli.mjs', import.meta.url));
 const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const selectFixture = fileURLToPath(new URL('./fixtures/swarm/select/agreement.candidates.json', import.meta.url));
 const root = tempDir('factory-swarm-cli-');
 let fileCount = 0;
 const file = (name, content) => { const path = join(root, `${++fileCount}-${name}`); writeFileSync(path, content); return path; };
@@ -96,15 +97,15 @@ async function threeWays(sub, request) {
 test('factory --help lists swarm, and swarm info reports the package version, formats and rules', () => {
   const help = bin(['--help']);
   assert.equal(help.status, 0);
-  assert.match(String(help.stdout), /factory swarm <info\|strip\|fingerprint\|leak-check>/);
+  assert.match(String(help.stdout), /factory swarm <info\|strip\|fingerprint\|leak-check\|select\|seal\|seal-verify>/);
   const result = bin(['swarm', 'info']);
   assert.equal(result.status, 0, String(result.stderr));
   const info = json(String(result.stdout));
   assert.equal(info.schema, 'factory.swarm.info/1');
   assert.equal(info.package, packageJson.name);
   assert.equal(info.version, packageJson.version);
-  assert.deepEqual(info.rules, { strip: 'strip/1', leak: 'leak/1' });
-  for (const format of ['fingerprints', 'fingerprint-result', 'leaks', 'strip'])
+  assert.deepEqual(info.rules, { strip: 'strip/1', leak: 'leak/1', select: 'select/1' });
+  for (const format of ['candidates', 'selection', 'seal', 'seal-check', 'fingerprints', 'fingerprint-result', 'leaks', 'strip'])
     assert.ok(info.formats.includes(`factory.swarm.${format}/1`), format);
   const swarmHelp = bin(['swarm', '--help']);
   assert.equal(swarmHelp.status, 0);
@@ -116,7 +117,7 @@ test('a swarm call never loads the database or workflow modules', () => {
   assert.doesNotMatch(source, /^import .*(public-sdk|workflows\/local)/m, 'the old modules are imported only on the old path');
   const swarm = readFileSync(new URL('../src/swarm-cli.mjs', import.meta.url), 'utf8');
   for (const [, path] of swarm.matchAll(/^import .* from '([^']+)';$/gm))
-    assert.ok(path.startsWith('node:') || /^\.\/workflows\/(artifacts|strip|leak-guard)\.mjs$/.test(path), path);
+    assert.ok(path.startsWith('node:') || /^\.\/workflows\/(artifacts|strip|leak-guard|select|seal)\.mjs$/.test(path), path);
 });
 
 test('strip keeps the bytes of a binary patch and of text that is not UTF-8', async () => {
@@ -164,7 +165,44 @@ test('fingerprint writes the fingerprint file and reports counts only; leak-chec
   assert.deepEqual(leaks.items.map(item => item.verdict), ['leak', 'suspect']);
   assert.deepEqual(leaks.items[1].processFlags, ['reads-solution', 'binary-not-scanned'], 'the attempt patch holds a binary file');
   failed(await cli(['leak-check', JSON.stringify({ fingerprintsPath: patchFile, items: [] })]), 'SWARM_BAD_JSON');
-  failed(await cli(['leak-check', JSON.stringify({ fingerprintsPath: file('other.json', '{"schema":"factory.swarm.strip/1"}'), items: [] })]), 'SWARM_SCHEMA');
+  failed(await cli(['leak-check', JSON.stringify({ fingerprintsPath: selectFixture, items: [] })]), 'SWARM_SCHEMA');
+});
+
+test('select, seal and seal-verify work together', async () => {
+  const candidates = JSON.parse(readFileSync(selectFixture, 'utf8'));
+  const selection = await threeWays('select', candidates);
+  assert.equal(selection.schema, 'factory.swarm.selection/1');
+  assert.ok(selection.pick, 'the fixture has a pick');
+  const viaBin = bin(['swarm', 'select', '-'], readFileSync(selectFixture));
+  assert.equal(viaBin.status, 0, String(viaBin.stderr));
+  assert.deepEqual(json(String(viaBin.stdout)), selection);
+
+  const logPath = join(root, 'seal', 'seal.jsonl'), ids = { runId: 'run-1', taskId: candidates.taskId };
+  const pick = await threeWays('seal', { logPath, kind: 'pick', ...ids, selection });
+  assert.deepEqual(pick.head, { seq: 1, digest: pick.record.digest }, 'the same pick three times is sealed once');
+  const commit = await threeWays('seal', { logPath, kind: 'commit', ...ids, body: { pickSeq: 1, pickDigest: pick.record.digest,
+    commitId: selection.pick.commitId, treeId: selection.pick.treeId, collectedPatchSha256: selection.pick.patchSha256 } });
+  assert.equal(commit.record.seq, 2);
+  const abort = await cli(['seal', JSON.stringify({ logPath, kind: 'abort', runId: 'run-2', taskId: candidates.taskId, body: { pickSeq: null, code: 'TEST_ABORT', message: 'Stopped on purpose.' } })]);
+  assert.equal(abort.code, 0, abort.stderr);
+  failed(await cli(['seal', JSON.stringify({ logPath, kind: 'commit', ...ids, body: { pickSeq: 1, pickDigest: pick.record.digest,
+    commitId: selection.pick.commitId, treeId: selection.pick.treeId, collectedPatchSha256: '0'.repeat(64) } })]), 'SWARM_SEAL_DUPLICATE');
+
+  const verified = await threeWays('seal-verify', { logPath, expect: [{ ...ids, patchSha256: selection.pick.patchSha256, head: commit.head }] });
+  assert.equal(verified.schema, 'factory.swarm.seal-check/1');
+  assert.equal(verified.ok, true);
+  assert.equal(verified.count, 3);
+  assert.deepEqual(verified.trials.map(trial => [trial.runId, trial.committed, trial.abort]), [['run-1', true, null], ['run-2', false, 'TEST_ABORT']]);
+  // A changed byte is found, and the check still exits 0 with ok: false.
+  const text = readFileSync(logPath, 'utf8');
+  writeFileSync(logPath, text.replace('Stopped on purpose.', 'Stopped on purpose!'));
+  const broken = bin(['swarm', 'seal-verify', JSON.stringify({ logPath })]);
+  assert.equal(broken.status, 0, String(broken.stderr));
+  const check = json(String(broken.stdout));
+  assert.equal(check.ok, false);
+  assert.equal(check.problems[0].line, 3);
+  failed(await cli(['seal', JSON.stringify({ logPath, kind: 'abort', runId: 'run-3', taskId: 'x', body: { pickSeq: null, code: 'X', message: 'x' } })]), 'SWARM_SEAL_BROKEN');
+  assert.deepEqual(readdirSync(dirname(logPath)).sort(), ['seal.jsonl'], 'no lock file stays behind');
 });
 
 test('a 5 MiB request works through @file and through standard input', () => {
@@ -219,11 +257,11 @@ test('errors are one JSON line on stderr with exit code 1', async () => {
   failed(bin(['swarm']), 'SWARM_USAGE');
   failed(bin(['swarm', 'unknown', '{}']), 'SWARM_USAGE');
   failed(bin(['swarm', 'info', '{}']), 'SWARM_USAGE');
-  failed(await cli(['strip']), 'SWARM_USAGE');
-  failed(await cli(['strip', '{}', '{}']), 'SWARM_USAGE');
-  failed(await cli(['strip', '@']), 'SWARM_USAGE');
-  failed(bin(['swarm', 'strip', '{not json']), 'SWARM_BAD_JSON');
-  failed(await cli(['strip', '{}']), 'SWARM_SCHEMA');
+  failed(await cli(['select']), 'SWARM_USAGE');
+  failed(await cli(['select', '{}', '{}']), 'SWARM_USAGE');
+  failed(await cli(['select', '@']), 'SWARM_USAGE');
+  failed(bin(['swarm', 'select', '{not json']), 'SWARM_BAD_JSON');
+  failed(await cli(['select', '{}']), 'SWARM_SCHEMA');
   failed(await cli(['strip', '[]']), 'SWARM_BAD_INPUT');
   failed(await cli(['strip', JSON.stringify({ patchPath: patchFile, outPath: join(root, 'x.patch'), keep: 'all' })]), 'SWARM_BAD_INPUT');
   failed(await cli(['strip', JSON.stringify({ patchPath: patchFile })]), 'SWARM_SCHEMA');

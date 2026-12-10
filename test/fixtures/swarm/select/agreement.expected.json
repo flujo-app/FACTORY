@@ -1,0 +1,20 @@
+{
+  "pick": "a2",
+  "runnerUp": "a1",
+  "margin": 0,
+  "confidence": "high",
+  "fallback": false,
+  "incomplete": false,
+  "order": ["a2", "a1", "a3", "a4"],
+  "passingStrategies": ["repeat", "reproduce-first"],
+  "checks": {
+    "build": "active",
+    "oldTests": { "status": "active", "stable": 2 },
+    "writerTests": {
+      "failingOnBase": ["w1:slice-basic", "w1:slice-negative-step", "w2:slice-empty"],
+      "valid": ["w1:slice-basic", "w1:slice-negative-step", "w2:slice-empty"],
+      "dropped": [{ "id": "w2:slice-zero-step", "reason": "It passes on the original code." }]
+    }
+  },
+  "decisionDigest": "4a6f3ec62ecadcef3964ba48081d7baf7ed4399efeea0508d8c8845cf78d2c8a"
+}

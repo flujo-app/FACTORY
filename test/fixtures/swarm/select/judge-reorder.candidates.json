@@ -1,0 +1,92 @@
+{
+  "schema": "factory.swarm.candidates/1",
+  "taskId": "example/judge-reorder",
+  "seed": "fixture-seed-4",
+  "base": {
+    "build": null,
+    "oldTests": [
+      { "exitCode": 0, "timedOut": false, "wallMs": 3000, "results": { "Suite::keeps_order": "pass" } },
+      { "exitCode": 0, "timedOut": false, "wallMs": 3010, "results": { "Suite::keeps_order": "pass" } }
+    ],
+    "writerTests": {
+      "w1": [
+        { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "fail", "rejects-bad-header": "fail" } },
+        { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "fail", "rejects-bad-header": "fail" } },
+        { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "fail", "rejects-bad-header": "fail" } }
+      ]
+    }
+  },
+  "writers": [
+    { "id": "w1", "leak": "clean", "tests": ["parses-header", "rejects-bad-header"] }
+  ],
+  "attempts": [
+    {
+      "id": "a1", "strategy": "repeat", "wave": 1, "status": "submitted",
+      "patch": { "sha256": "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111", "bytes": 800, "treeId": "1010101010101010101010101010101010101010", "commitId": "2020202020202020202020202020202020202021" },
+      "brokeRule": false, "leak": "clean", "applies": true,
+      "build": null,
+      "oldTests": [ { "exitCode": 0, "timedOut": false, "wallMs": 3000, "results": { "Suite::keeps_order": "pass" } } ],
+      "writerTests": {
+        "w1": [
+          { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "pass", "rejects-bad-header": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "pass", "rejects-bad-header": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "pass", "rejects-bad-header": "pass" } }
+        ]
+      }
+    },
+    {
+      "id": "a2", "strategy": "minimal-change", "wave": 1, "status": "submitted",
+      "patch": { "sha256": "aaaa2222aaaa2222aaaa2222aaaa2222aaaa2222aaaa2222aaaa2222aaaa2222", "bytes": 760, "treeId": "1010101010101010101010101010101010101012", "commitId": "2020202020202020202020202020202020202022" },
+      "brokeRule": false, "leak": "clean", "applies": true,
+      "build": null,
+      "oldTests": [ { "exitCode": 0, "timedOut": false, "wallMs": 3000, "results": { "Suite::keeps_order": "pass" } } ],
+      "writerTests": {
+        "w1": [
+          { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "pass", "rejects-bad-header": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "pass", "rejects-bad-header": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "pass", "rejects-bad-header": "pass" } }
+        ]
+      }
+    },
+    {
+      "id": "a3", "strategy": "review-own-diff", "wave": 1, "status": "submitted",
+      "patch": { "sha256": "aaaa3333aaaa3333aaaa3333aaaa3333aaaa3333aaaa3333aaaa3333aaaa3333", "bytes": 1020, "treeId": "1010101010101010101010101010101010101013", "commitId": "2020202020202020202020202020202020202023" },
+      "brokeRule": false, "leak": "clean", "applies": true,
+      "build": null,
+      "oldTests": [ { "exitCode": 0, "timedOut": false, "wallMs": 3000, "results": { "Suite::keeps_order": "pass" } } ],
+      "writerTests": {
+        "w1": [
+          { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "pass", "rejects-bad-header": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "pass", "rejects-bad-header": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "pass", "rejects-bad-header": "pass" } }
+        ]
+      },
+      "behaviour": { "outcome": "same", "cases": 200, "differing": 0 }
+    },
+    {
+      "id": "a4", "strategy": "interface-first", "wave": 1, "status": "submitted",
+      "patch": { "sha256": "aaaa4444aaaa4444aaaa4444aaaa4444aaaa4444aaaa4444aaaa4444aaaa4444", "bytes": 500, "treeId": "1010101010101010101010101010101010101014", "commitId": "2020202020202020202020202020202020202024" },
+      "brokeRule": false, "leak": "clean", "applies": true,
+      "build": null,
+      "oldTests": [ { "exitCode": 0, "timedOut": false, "wallMs": 3000, "results": { "Suite::keeps_order": "pass" } } ],
+      "writerTests": {
+        "w1": [
+          { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "pass", "rejects-bad-header": "fail" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "pass", "rejects-bad-header": "fail" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 200, "results": { "parses-header": "pass", "rejects-bad-header": "fail" } }
+        ]
+      }
+    }
+  ],
+  "judge": {
+    "enabled": true,
+    "votes": [
+      { "first": "a3", "second": "a1", "pFirst": 0.85 },
+      { "first": "a1", "second": "a3", "pFirst": 0.2 },
+      { "first": "a3", "second": "a2", "pFirst": 0.85 },
+      { "first": "a2", "second": "a3", "pFirst": 0.2 },
+      { "first": "a1", "second": "a2", "pFirst": 0.5 },
+      { "first": "a2", "second": "a1", "pFirst": 0.5 }
+    ]
+  }
+}

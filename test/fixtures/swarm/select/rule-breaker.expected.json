@@ -1,0 +1,11 @@
+{
+  "pick": "a2",
+  "runnerUp": "a1",
+  "margin": 193330,
+  "confidence": "low",
+  "fallback": true,
+  "incomplete": false,
+  "order": ["a2", "a1", "a3"],
+  "passingStrategies": [],
+  "decisionDigest": "cac4841071c8cf64d6d83aa14787f8eae7c761d7b446f366049e04a21213934f"
+}
