@@ -2,6 +2,10 @@ import { openSync, writeSync, fsyncSync, fstatSync, closeSync, readFileSync, rea
 import { hostname } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { canonical, contentDigest } from './artifacts.mjs';
+import { STRIP_RULES } from './strip.mjs';
+import { LEAK_RULES } from './leak-guard.mjs';
+import { SELECT_RULE } from './select.mjs';
+import { BEST_OF_K_RULES } from './best-of-k.mjs';
 
 // The seal log: one hash-chained JSON record per line (pick, commit, abort), checked in full before every append.
 const SCHEMA = 'factory.swarm.seal/1';
@@ -11,7 +15,12 @@ const BODY_KEYS = {
   commit: ['collectedPatchSha256', 'commitId', 'pickDigest', 'pickSeq', 'treeId'],
   abort: ['code', 'message', 'pickSeq'],
 };
-const RULES = Object.freeze({ strip: 'strip/1', leak: 'leak/1', select: 'select/1', bestOfK: 'best-of-k/1' });
+// A pick names the rule versions really in use. A log stays readable when a later release moves a version on, so the
+// check takes any version of each rule.
+const RULES = Object.freeze({ strip: STRIP_RULES, leak: LEAK_RULES, select: SELECT_RULE.version, bestOfK: BEST_OF_K_RULES });
+const RULE_NAMES = Object.freeze({ strip: 'strip', leak: 'leak', select: 'select', bestOfK: 'best-of-k' });
+const isRules = value => hasKeys(value, Object.keys(RULE_NAMES))
+  && Object.entries(RULE_NAMES).every(([key, name]) => typeof value[key] === 'string' && new RegExp(`^${name}/[1-9][0-9]{0,5}$`).test(value[key]));
 const SELECTION_KEYS = ['checks', 'confidence', 'decisionDigest', 'fallback', 'groups', 'incomplete', 'inputDigest', 'judge', 'margin',
   'needsJudge', 'passingStrategies', 'pick', 'ranking', 'rule', 'runnerUp', 'schema', 'taskId'];
 const STALE_LOCK_MS = 10 * 60 * 1000, LOCK_RETRY_MS = 100;
@@ -37,7 +46,7 @@ const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0,
 function bodyProblem(kind, body) {
   if (!Object.hasOwn(BODY_KEYS, kind) || !hasKeys(body, BODY_KEYS[kind])) return 'The record body does not have the fields of its kind.';
   if (kind === 'pick') {
-    const ok = isHex(body.decisionDigest) && isHex(body.inputDigest) && canonical(body.rules) === canonical(RULES)
+    const ok = isHex(body.decisionDigest) && isHex(body.inputDigest) && isRules(body.rules)
       && hasKeys(body.factory, ['version']) && isText(body.factory.version, 100) && pickRef(body.pick) && runnerUpRef(body.runnerUp)
       && (body.margin === null || Number.isSafeInteger(body.margin)) && ['high', 'medium', 'low'].includes(body.confidence)
       && typeof body.fallback === 'boolean' && typeof body.incomplete === 'boolean'

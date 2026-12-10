@@ -104,7 +104,7 @@ test('factory --help lists swarm, and swarm info reports the package version, fo
   assert.equal(info.schema, 'factory.swarm.info/1');
   assert.equal(info.package, packageJson.name);
   assert.equal(info.version, packageJson.version);
-  assert.deepEqual(info.rules, { strip: 'strip/1', leak: 'leak/1', select: 'select/1', bestOfK: 'best-of-k/1' });
+  assert.deepEqual(info.rules, { strip: 'strip/1', leak: 'leak/2', select: 'select/1', bestOfK: 'best-of-k/1' });
   for (const format of ['candidates', 'selection', 'seal', 'seal-check', 'fingerprints', 'fingerprint-result', 'leaks', 'strip', 'state', 'decision', 'turns', 'stuck'])
     assert.ok(info.formats.includes(`factory.swarm.${format}/1`), format);
   assert.equal(info.strategies.length, 11);
@@ -169,6 +169,31 @@ test('fingerprint writes the fingerprint file and reports counts only; leak-chec
   assert.deepEqual(leaks.items[1].processFlags, ['reads-solution', 'binary-not-scanned'], 'the attempt patch holds a binary file');
   failed(await cli(['leak-check', JSON.stringify({ fingerprintsPath: patchFile, items: [] })]), 'SWARM_BAD_JSON');
   failed(await cli(['leak-check', JSON.stringify({ fingerprintsPath: selectFixture, items: [] })]), 'SWARM_SCHEMA');
+});
+
+test('fingerprint reads the original project from originalPath: what it already holds is never a fingerprint', async () => {
+  // The original project already holds the same code in another file, so the reference adds nothing of its own.
+  const originalFile = file('original.txt', `// vendor/stepped.js\n${solutionLines.join('\n')}\n`);
+  const outPath = join(root, 'fp-original.json');
+  const made = await threeWays('fingerprint', { references: [{ label: 'solution', patchPath: solutionFile }], instructionPath: instructionFile, originalPath: originalFile, outPath });
+  assert.deepEqual(made.references, [{ label: 'solution', shingles: 0, wholeFiles: 0, names: 0 }]);
+  const leaks = await threeWays('leak-check', { fingerprintsPath: outPath, items: [{ id: 'a1', patchPath: solutionFile }] });
+  assert.deepEqual(leaks.items.map(item => item.verdict), ['clean']);
+  // An original project that shares nothing changes nothing.
+  for (const [name, extra] of [['fp-plain.json', {}], ['fp-unrelated.json', { originalPath: file('unrelated.txt', 'print("hello")\n') }]]) {
+    const result = await cli(['fingerprint', JSON.stringify({ references: [{ label: 'solution', patchPath: solutionFile }], instructionPath: instructionFile, ...extra, outPath: join(root, name) })]);
+    assert.equal(result.code, 0, result.stderr);
+  }
+  assert.ok(readFileSync(join(root, 'fp-unrelated.json')).equals(readFileSync(join(root, 'fp-plain.json'))), 'the same fingerprints as without originalPath');
+  assert.equal(JSON.parse(readFileSync(join(root, 'fp-plain.json'), 'utf8')).references[0].wholeFiles.length, 1);
+
+  const missing = join(root, 'no-original.txt'), missingOut = join(root, 'fp-missing.json');
+  const error = failed(await cli(['fingerprint', JSON.stringify({ references: [{ label: 'solution', patchPath: solutionFile }], originalPath: missing, outPath: missingOut })]), 'SWARM_FILE');
+  assert.match(error.message, /no-original\.txt.*ENOENT/);
+  assert.ok(!existsSync(missingOut), 'a failed request writes no fingerprint file');
+  failed(await cli(['fingerprint', JSON.stringify({ references: [{ label: 'solution', patchPath: solutionFile }], originalPath: root, outPath: missingOut })]), 'SWARM_FILE');
+  failed(await cli(['fingerprint', JSON.stringify({ references: [{ label: 'solution', patchPath: solutionFile }], originalPath: 7, outPath: missingOut })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['fingerprint', JSON.stringify({ references: [{ label: 'solution', patchPath: solutionFile }], originalText: 'x', outPath: missingOut })]), 'SWARM_SCHEMA');
 });
 
 test('select, seal and seal-verify work together', async () => {
