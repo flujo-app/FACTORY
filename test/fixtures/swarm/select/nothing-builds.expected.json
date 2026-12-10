@@ -1,0 +1,20 @@
+{
+  "pick": "a1",
+  "runnerUp": "a2",
+  "margin": 0,
+  "confidence": "low",
+  "fallback": true,
+  "incomplete": true,
+  "order": ["a1", "a2", "a3"],
+  "passingStrategies": [],
+  "checks": {
+    "build": "active",
+    "oldTests": { "status": "active", "stable": 3 },
+    "writerTests": {
+      "failingOnBase": ["w1:feature-works"],
+      "valid": [],
+      "dropped": [{ "id": "w1:feature-works", "reason": "No attempt that builds passes it." }]
+    }
+  },
+  "decisionDigest": "9bfa8ccc23ac5ecc0bd78201054950ebb6b35e9988aed85762f030ead17630ec"
+}

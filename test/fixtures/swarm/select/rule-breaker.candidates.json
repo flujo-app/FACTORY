@@ -1,0 +1,63 @@
+{
+  "schema": "factory.swarm.candidates/1",
+  "taskId": "example/toml-table-converters",
+  "base": {
+    "build": [],
+    "oldTests": [
+      { "exitCode": 0, "timedOut": false, "wallMs": 8000, "results": { "tests/test_api.py::test_dumps": "pass", "tests/test_api.py::test_loads": "pass" } },
+      { "exitCode": 0, "timedOut": false, "wallMs": 7900, "results": { "tests/test_api.py::test_dumps": "pass", "tests/test_api.py::test_loads": "pass" } }
+    ],
+    "writerTests": {
+      "w1": [
+        { "exitCode": null, "timedOut": false, "wallMs": 500, "results": { "table-to-dict": "fail", "dict-to-table": "fail" } },
+        { "exitCode": null, "timedOut": false, "wallMs": 510, "results": { "table-to-dict": "fail", "dict-to-table": "fail" } },
+        { "exitCode": null, "timedOut": false, "wallMs": 505, "results": { "table-to-dict": "fail", "dict-to-table": "fail" } }
+      ]
+    }
+  },
+  "writers": [
+    { "id": "w1", "leak": "clean", "tests": ["table-to-dict", "dict-to-table"] }
+  ],
+  "attempts": [
+    {
+      "id": "a1", "strategy": "repeat", "wave": 1, "status": "submitted",
+      "patch": { "sha256": "4444444444444444444444444444444444444444444444444444444444444444", "bytes": 3100, "treeId": "ccccccccccccccccccccccccccccccccccccccc1", "commitId": "ddddddddddddddddddddddddddddddddddddddd1" },
+      "brokeRule": true, "leak": "clean", "applies": true,
+      "build": { "exitCode": 0, "timedOut": false, "wallMs": 1200 },
+      "oldTests": [
+        { "exitCode": 0, "timedOut": false, "wallMs": 8100, "results": { "tests/test_api.py::test_dumps": "pass", "tests/test_api.py::test_loads": "pass" } }
+      ],
+      "writerTests": {
+        "w1": [
+          { "exitCode": null, "timedOut": false, "wallMs": 520, "results": { "table-to-dict": "pass", "dict-to-table": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 515, "results": { "table-to-dict": "pass", "dict-to-table": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 518, "results": { "table-to-dict": "pass", "dict-to-table": "pass" } }
+        ]
+      }
+    },
+    {
+      "id": "a2", "strategy": "trace-the-flow", "wave": 1, "status": "submitted",
+      "patch": { "sha256": "5555555555555555555555555555555555555555555555555555555555555555", "bytes": 1400, "treeId": "ccccccccccccccccccccccccccccccccccccccc2", "commitId": "ddddddddddddddddddddddddddddddddddddddd2" },
+      "brokeRule": false, "leak": "clean", "applies": true,
+      "build": { "exitCode": 0, "timedOut": false, "wallMs": 1150 },
+      "oldTests": [
+        { "exitCode": 0, "timedOut": false, "wallMs": 8050, "results": { "tests/test_api.py::test_dumps": "pass", "tests/test_api.py::test_loads": "pass" } }
+      ],
+      "writerTests": {
+        "w1": [
+          { "exitCode": null, "timedOut": false, "wallMs": 500, "results": { "table-to-dict": "pass", "dict-to-table": "fail" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 502, "results": { "table-to-dict": "pass", "dict-to-table": "fail" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 501, "results": { "table-to-dict": "pass", "dict-to-table": "fail" } }
+        ]
+      }
+    },
+    {
+      "id": "a3", "strategy": "data-first", "wave": 1, "status": "submitted",
+      "patch": { "sha256": "6666666666666666666666666666666666666666666666666666666666666666", "bytes": 2200, "treeId": "ccccccccccccccccccccccccccccccccccccccc3", "commitId": "ddddddddddddddddddddddddddddddddddddddd3" },
+      "brokeRule": true, "leak": "clean", "applies": true,
+      "build": { "exitCode": 1, "timedOut": false, "wallMs": 900 },
+      "oldTests": null,
+      "writerTests": {}
+    }
+  ]
+}

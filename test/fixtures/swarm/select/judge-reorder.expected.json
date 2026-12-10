@@ -1,0 +1,13 @@
+{
+  "pick": "a3",
+  "runnerUp": "a2",
+  "margin": 0,
+  "confidence": "medium",
+  "fallback": false,
+  "incomplete": false,
+  "order": ["a3", "a2", "a1", "a4"],
+  "passingStrategies": ["minimal-change", "repeat", "review-own-diff"],
+  "judge": { "enabled": true, "applied": true, "margin": 487 },
+  "needsJudge": [],
+  "decisionDigest": "71b3ca345c4c17bbc1028c1d855cefe573e03123b55fe502bbce42f037a0cafd"
+}

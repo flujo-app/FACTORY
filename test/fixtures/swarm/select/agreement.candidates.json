@@ -1,0 +1,103 @@
+{
+  "schema": "factory.swarm.candidates/1",
+  "taskId": "example/stepped-slices",
+  "seed": "fixture-seed-1",
+  "base": {
+    "build": [
+      { "exitCode": 0, "timedOut": false, "wallMs": 4100 },
+      { "exitCode": 0, "timedOut": false, "wallMs": 3900 }
+    ],
+    "oldTests": [
+      { "exitCode": 1, "timedOut": false, "wallMs": 12000, "results": { "calc/TestAdd": "pass", "calc/TestSub": "pass", "calc/TestDiv": "fail", "calc/TestRound": "skip" } },
+      { "exitCode": 1, "timedOut": false, "wallMs": 11800, "results": { "calc/TestAdd": "pass", "calc/TestSub": "pass", "calc/TestDiv": "fail", "calc/TestRound": "skip" } }
+    ],
+    "writerTests": {
+      "w1": [
+        { "exitCode": null, "timedOut": false, "wallMs": 900, "results": { "slice-basic": "fail", "slice-negative-step": "fail" } },
+        { "exitCode": null, "timedOut": false, "wallMs": 880, "results": { "slice-basic": "fail", "slice-negative-step": "fail" } },
+        { "exitCode": null, "timedOut": false, "wallMs": 910, "results": { "slice-basic": "fail", "slice-negative-step": "fail" } }
+      ],
+      "w2": [
+        { "exitCode": null, "timedOut": false, "wallMs": 700, "results": { "slice-empty": "fail", "slice-zero-step": "pass" } },
+        { "exitCode": null, "timedOut": false, "wallMs": 710, "results": { "slice-empty": "fail", "slice-zero-step": "pass" } },
+        { "exitCode": null, "timedOut": false, "wallMs": 690, "results": { "slice-empty": "fail", "slice-zero-step": "pass" } }
+      ]
+    }
+  },
+  "writers": [
+    { "id": "w1", "leak": "clean", "tests": ["slice-basic", "slice-negative-step"] },
+    { "id": "w2", "leak": "suspect", "tests": ["slice-empty", "slice-zero-step"] }
+  ],
+  "attempts": [
+    {
+      "id": "a1", "strategy": "repeat", "wave": 1, "status": "submitted",
+      "patch": { "sha256": "1111111111111111111111111111111111111111111111111111111111111111", "bytes": 2048, "treeId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1", "commitId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1" },
+      "brokeRule": false, "leak": "clean", "applies": true,
+      "build": { "exitCode": 0, "timedOut": false, "wallMs": 4000 },
+      "oldTests": [
+        { "exitCode": 1, "timedOut": false, "wallMs": 12100, "results": { "calc/TestAdd": "pass", "calc/TestSub": "pass", "calc/TestDiv": "fail" } }
+      ],
+      "writerTests": {
+        "w1": [
+          { "exitCode": null, "timedOut": false, "wallMs": 950, "results": { "slice-basic": "pass", "slice-negative-step": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 940, "results": { "slice-basic": "pass", "slice-negative-step": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 960, "results": { "slice-basic": "pass", "slice-negative-step": "pass" } }
+        ],
+        "w2": [
+          { "exitCode": null, "timedOut": false, "wallMs": 720, "results": { "slice-empty": "pass", "slice-zero-step": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 730, "results": { "slice-empty": "pass", "slice-zero-step": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 710, "results": { "slice-empty": "pass", "slice-zero-step": "pass" } }
+        ]
+      }
+    },
+    {
+      "id": "a2", "strategy": "reproduce-first", "wave": 1, "status": "submitted",
+      "patch": { "sha256": "2222222222222222222222222222222222222222222222222222222222222222", "bytes": 2311, "treeId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2", "commitId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2" },
+      "brokeRule": false, "leak": "clean", "applies": true,
+      "build": { "exitCode": 0, "timedOut": false, "wallMs": 4200 },
+      "oldTests": [
+        { "exitCode": 1, "timedOut": false, "wallMs": 12300, "results": { "calc/TestAdd": "pass", "calc/TestSub": "pass", "calc/TestDiv": "fail" } }
+      ],
+      "writerTests": {
+        "w1": [
+          { "exitCode": null, "timedOut": false, "wallMs": 930, "results": { "slice-basic": "pass", "slice-negative-step": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 920, "results": { "slice-basic": "pass", "slice-negative-step": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 925, "results": { "slice-basic": "pass", "slice-negative-step": "pass" } }
+        ],
+        "w2": [
+          { "exitCode": null, "timedOut": false, "wallMs": 700, "results": { "slice-empty": "pass", "slice-zero-step": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 705, "results": { "slice-empty": "pass", "slice-zero-step": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 702, "results": { "slice-empty": "pass", "slice-zero-step": "pass" } }
+        ]
+      }
+    },
+    {
+      "id": "a3", "strategy": "minimal-change", "wave": 1, "status": "submitted",
+      "patch": { "sha256": "3333333333333333333333333333333333333333333333333333333333333333", "bytes": 640, "treeId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa3", "commitId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3" },
+      "brokeRule": false, "leak": "clean", "applies": true,
+      "build": { "exitCode": 0, "timedOut": false, "wallMs": 3950 },
+      "oldTests": [
+        { "exitCode": 1, "timedOut": false, "wallMs": 12000, "results": { "calc/TestAdd": "pass", "calc/TestSub": "fail", "calc/TestDiv": "fail" } },
+        { "exitCode": 1, "timedOut": false, "wallMs": 11900, "results": { "calc/TestAdd": "pass", "calc/TestSub": "fail", "calc/TestDiv": "fail" } }
+      ],
+      "writerTests": {
+        "w1": [
+          { "exitCode": null, "timedOut": false, "wallMs": 900, "results": { "slice-basic": "pass", "slice-negative-step": "fail" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 905, "results": { "slice-basic": "pass", "slice-negative-step": "fail" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 899, "results": { "slice-basic": "pass", "slice-negative-step": "fail" } }
+        ],
+        "w2": [
+          { "exitCode": null, "timedOut": false, "wallMs": 690, "results": { "slice-empty": "pass", "slice-zero-step": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 695, "results": { "slice-empty": "pass", "slice-zero-step": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 700, "results": { "slice-empty": "pass", "slice-zero-step": "pass" } }
+        ]
+      }
+    },
+    {
+      "id": "a4", "strategy": "small-steps", "wave": 1, "status": "timeout",
+      "patch": null,
+      "brokeRule": false, "leak": "not-run", "applies": false,
+      "build": null, "oldTests": null, "writerTests": {}
+    }
+  ]
+}

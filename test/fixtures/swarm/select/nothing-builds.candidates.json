@@ -1,0 +1,77 @@
+{
+  "schema": "factory.swarm.candidates/1",
+  "taskId": "example/nothing-builds",
+  "seed": "fixture-seed-3",
+  "limitsHit": true,
+  "base": {
+    "build": [
+      { "exitCode": 0, "timedOut": false, "wallMs": 2000 },
+      { "exitCode": 0, "timedOut": false, "wallMs": 2100 }
+    ],
+    "oldTests": [
+      { "exitCode": 0, "timedOut": false, "wallMs": 5000, "results": { "pkg/TestOne": "pass", "pkg/TestTwo": "pass", "pkg/TestThree": "pass" } },
+      { "exitCode": 0, "timedOut": false, "wallMs": 5100, "results": { "pkg/TestOne": "pass", "pkg/TestTwo": "pass", "pkg/TestThree": "pass" } }
+    ],
+    "writerTests": {
+      "w1": [
+        { "exitCode": null, "timedOut": false, "wallMs": 300, "results": { "feature-works": "fail" } },
+        { "exitCode": null, "timedOut": false, "wallMs": 310, "results": { "feature-works": "fail" } },
+        { "exitCode": null, "timedOut": false, "wallMs": 305, "results": { "feature-works": "fail" } }
+      ]
+    }
+  },
+  "writers": [
+    { "id": "w1", "leak": "clean", "tests": ["feature-works"] }
+  ],
+  "attempts": [
+    {
+      "id": "a1", "strategy": "repeat", "wave": 1, "status": "submitted",
+      "patch": { "sha256": "7777777777777777777777777777777777777777777777777777777777777777", "bytes": 900, "treeId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1", "commitId": "fffffffffffffffffffffffffffffffffffffff1" },
+      "brokeRule": false, "leak": "clean", "applies": true,
+      "build": { "exitCode": 2, "timedOut": false, "wallMs": 1900 },
+      "oldTests": [
+        { "exitCode": 0, "timedOut": false, "wallMs": 5000, "results": { "pkg/TestOne": "pass", "pkg/TestTwo": "pass", "pkg/TestThree": "pass" } }
+      ],
+      "writerTests": {
+        "w1": [
+          { "exitCode": null, "timedOut": false, "wallMs": 300, "results": { "feature-works": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 300, "results": { "feature-works": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 300, "results": { "feature-works": "pass" } }
+        ]
+      }
+    },
+    {
+      "id": "a2", "strategy": "small-steps", "wave": 1, "status": "limit",
+      "patch": { "sha256": "8888888888888888888888888888888888888888888888888888888888888888", "bytes": 1300, "treeId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2", "commitId": "fffffffffffffffffffffffffffffffffffffff2" },
+      "brokeRule": false, "leak": "clean", "applies": true,
+      "build": { "exitCode": null, "timedOut": true, "wallMs": 600000 },
+      "oldTests": [
+        { "exitCode": 0, "timedOut": false, "wallMs": 5050, "results": { "pkg/TestOne": "pass", "pkg/TestTwo": "pass", "pkg/TestThree": "pass" } }
+      ],
+      "writerTests": {
+        "w1": [
+          { "exitCode": null, "timedOut": false, "wallMs": 300, "results": { "feature-works": "fail" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 300, "results": { "feature-works": "fail" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 300, "results": { "feature-works": "fail" } }
+        ]
+      }
+    },
+    {
+      "id": "a3", "strategy": "edge-cases-first", "wave": 1, "status": "submitted",
+      "patch": { "sha256": "9999999999999999999999999999999999999999999999999999999999999999", "bytes": 1700, "treeId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3", "commitId": "fffffffffffffffffffffffffffffffffffffff3" },
+      "brokeRule": false, "leak": "clean", "applies": true,
+      "build": { "exitCode": 1, "timedOut": false, "wallMs": 1800 },
+      "oldTests": [
+        { "exitCode": 1, "timedOut": false, "wallMs": 5000, "results": { "pkg/TestOne": "pass", "pkg/TestTwo": "fail", "pkg/TestThree": "pass" } },
+        { "exitCode": 1, "timedOut": false, "wallMs": 5020, "results": { "pkg/TestOne": "pass", "pkg/TestTwo": "fail", "pkg/TestThree": "pass" } }
+      ],
+      "writerTests": {
+        "w1": [
+          { "exitCode": null, "timedOut": false, "wallMs": 300, "results": { "feature-works": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 300, "results": { "feature-works": "pass" } },
+          { "exitCode": null, "timedOut": false, "wallMs": 300, "results": { "feature-works": "pass" } }
+        ]
+      }
+    }
+  ]
+}

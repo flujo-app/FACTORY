@@ -351,14 +351,16 @@ Several agents can try the same coding task independently. `factory swarm`
 gives a harness the pieces it needs to pick one result fairly:
 
 - remove edits to test files from each attempt (`strip`),
-- check whether an attempt copied hidden reference material (`fingerprint`, `leak-check`).
+- check whether an attempt copied hidden reference material (`fingerprint`, `leak-check`),
+- rank the attempts and pick one whole attempt (`select`),
+- seal the pick in a tamper-evident log before anyone grades it (`seal`, `seal-verify`).
 
 FACTORY does not run the agents here. Your harness runs them, collects their
 committed changes as patch files, runs the checks, and calls these commands.
 
 **Experimental.** The command, its subcommands and the `factory.swarm.*/1`
 formats may change in a minor release. A changed format gets a new id (for
-example `factory.swarm.strip/2`), so old readers fail clearly instead of
+example `factory.swarm.selection/2`), so old readers fail clearly instead of
 reading it wrong. The JavaScript functions behind the command are not part of
 the SDK yet. Run `factory swarm info` to see which versions you have.
 
@@ -366,7 +368,7 @@ the SDK yet. Run `factory swarm info` to see which versions you have.
 
 ```
 factory swarm info
-factory swarm <strip|fingerprint|leak-check> <JSON | @file | ->
+factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify> <JSON | @file | ->
 ```
 
 - The request is one JSON value: written on the command line (up to 1 MiB),
@@ -388,16 +390,22 @@ factory swarm <strip|fingerprint|leak-check> <JSON | @file | ->
 | `strip` | `{patchPath, outPath, keep?}` | `factory.swarm.strip/1`; the kept patch is written to `outPath` |
 | `fingerprint` | `{references: [{label, patchPath}], instructionPath?, outPath}` | `factory.swarm.fingerprint-result/1` (counts only); the fingerprints go to `outPath` |
 | `leak-check` | `{fingerprintsPath, items: [{id, patchPath, commands?}]}` | `factory.swarm.leaks/1` |
+| `select` | `factory.swarm.candidates/1` | `factory.swarm.selection/1` |
+| `seal` | `{logPath, kind, runId, taskId, selection?, body?}` | `{record, head}` |
+| `seal-verify` | `{logPath, expect?}` | `factory.swarm.seal-check/1` (exit 0 even when `ok` is false) |
 
 Error codes: `SWARM_USAGE` (wrong subcommand or arguments), `SWARM_BAD_INPUT`
 (a value has the wrong type or range), `SWARM_BAD_JSON`, `SWARM_INPUT_TOO_LARGE`,
 `SWARM_SCHEMA` (wrong format id, or a field that is missing or not allowed), `SWARM_FILE` (a file
 cannot be read or written), `SWARM_PATCH_HEADER` and `SWARM_PATCH_ROUNDTRIP`
-(a patch cannot be read safely). Any other, unexpected failure is reported as
-`SWARM_ERROR`.
+(a patch cannot be read safely), `SWARM_SEAL_LOCKED`, `SWARM_SEAL_BROKEN`,
+`SWARM_SEAL_DUPLICATE` and `SWARM_SEAL_MISMATCH` (seal log problems). Any
+other, unexpected failure is reported as `SWARM_ERROR`.
 
 Common rules for the formats: ids of attempts look like `a1` and of test
-writers like `w1`.
+writers like `w1`; scores are whole numbers in thousandths; digests are
+SHA-256 over sorted-key JSON, so the same input gives the same digest on every
+platform and Node version.
 
 ### Strip: `strip`
 
@@ -456,3 +464,67 @@ such as `/solution` or `git log --all`, or binary files) or `clean`. Only
   still compared, because code can load a file of any name.
 - Binary files cannot be read. An item whose patch holds one gets the flag
   `binary-not-scanned` in `processFlags` and is at least `suspect`.
+
+### Pick: `select`
+
+`factory.swarm.candidates/1` holds the task id, an optional `seed`, the runs
+on the original code (`base`), the test writers, and per attempt: its patch
+reference `{sha256, bytes, treeId, commitId}`, `brokeRule`, the leak verdict,
+whether it applies, its build run, old test runs and writer test rounds.
+Grades and self-reports have no place in it.
+
+The picker is one pure function with fixed rules (`select/1`):
+
+1. Attempts with no change, a change that does not apply, or a leak are left out.
+2. A writer test counts only if it fails 3 of 3 times on the original code,
+   gives the same result 3 of 3 times on every attempt, and passes on at least
+   one attempt. Old tests count only if they pass twice on the original code; a
+   new failure must show in both runs of the attempt.
+3. Each attempt gets a whole-number score from passed writer tests, kept old
+   tests and new failures, inside a tier: breaking the strip rule or not
+   building moves it down a tier.
+4. Ties are broken by the size of the group of attempts that behave the same,
+   then by a hash of the seed and the attempt id. Input order never matters.
+
+`factory.swarm.selection/1` gives the `pick` and `runnerUp`, the `margin`, a
+`confidence` (`high`, `medium`, `low`), `fallback` when the pick does not pass
+every check, the full `ranking` with plain reasons, and two digests:
+`inputDigest` and `decisionDigest`. The same input always gives the same
+`decisionDigest`.
+
+### Seal: `seal` and `seal-verify`
+
+The seal log is a file with one JSON record per line (`factory.swarm.seal/1`).
+Each record holds the digest of the one before it, so any change, removal or
+reordering shows. There are three kinds:
+
+- `pick` (with `selection`): one per run and task. Sending the same pick again
+  returns the same record, printed with the same bytes as the first time; a
+  different pick is refused. The same holds for a repeated `commit` or `abort`.
+  `head` is always the last record of the log at the time of the call, so it
+  moves on once other records were added.
+- `commit` (with `body: {pickSeq, pickDigest, commitId, treeId, collectedPatchSha256}`):
+  accepted only when every value equals the pick.
+- `abort` (with `body: {pickSeq, code, message}`): the run stopped and nothing was delivered.
+
+The whole log is checked before every append, and a broken log is never
+extended. Only one writer appends at a time:
+
+- The writer holds the lock file `<log>.lock`. It names the writer's process
+  id, the time, and in `host` where that process id is valid: the host name,
+  and on Linux also the process-id space, because containers can share a host
+  name but not their process ids.
+- A lock older than 10 minutes, or one whose process no longer runs on the same
+  host and process space, is moved aside to `<log>.lock.stale-...`. Only the
+  writer holding the short-lived guard file `<log>.lock.break` may do that, and
+  it reads the lock again first, so a lock another writer has just taken is
+  never moved.
+- A writer waits up to 30 seconds for the lock, then fails with
+  `SWARM_SEAL_LOCKED`. It also fails with `SWARM_SEAL_LOCKED`, and writes
+  nothing, when it lost its lock before it could append (for example after a
+  long pause, when another writer moved its lock aside).
+
+`seal-verify` reports `ok`, the last record (`head`), any `problems`
+with their line numbers, every trial, and `strategyStats`. With
+`expect: [{runId, taskId, patchSha256?, head?}]` it also confirms a sealed
+patch and that a known last record is still there.
