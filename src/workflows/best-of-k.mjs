@@ -125,7 +125,7 @@ export function attemptCap(effort, { strongCheck = false, exactChecker = false }
   return Math.min(EFFORT[effort].max, byCheck);
 }
 
-/** factory.swarm.state/1 -> factory.swarm.decision/1. First matching rule wins (design 4.5). */
+/** factory.swarm.state/1 -> factory.swarm.decision/1. First matching rule wins; the rules are listed in WORKFLOWS.md, 'Best-of-k attempts'. */
 export function nextStep(input) {
   const state = readState(input), { clock } = state, row = EFFORT[state.effort];
   const decide = (action, reason, attempts = [], writers = [], { incomplete = false, handOff = false } = {}) =>

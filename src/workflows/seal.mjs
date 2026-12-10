@@ -7,6 +7,8 @@ import { LEAK_RULES } from './leak-guard.mjs';
 import { SELECT_RULE } from './select.mjs';
 import { BEST_OF_K_RULES } from './best-of-k.mjs';
 
+let staleMoves = 0;
+
 // The seal log: one hash-chained JSON record per line (pick, commit, abort), checked in full before every append.
 const SCHEMA = 'factory.swarm.seal/1';
 const RECORD_KEYS = ['body', 'digest', 'kind', 'prev', 'runId', 'schema', 'sealedAt', 'seq', 'taskId'];
@@ -194,7 +196,8 @@ function moveStaleLock(lockPath, staleText, staleLockMs) {
   }
   try {
     if (lockHolder(lockPath)?.text !== staleText) return false;
-    renameSync(lockPath, `${lockPath}.stale-${Date.now()}-${process.pid}`);
+    // The counter keeps two locks moved aside in the same millisecond from overwriting each other.
+    renameSync(lockPath, `${lockPath}.stale-${Date.now()}-${process.pid}-${++staleMoves}`);
     return true;
   } catch (error) { if (busy(error)) return false; throw error; } finally {
     try { unlinkSync(guardPath); } catch (error) { if (!busy(error)) throw error; }

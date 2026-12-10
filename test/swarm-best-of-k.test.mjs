@@ -195,7 +195,7 @@ test('a new wave starts only before the wave start limit and when one attempt ca
   const late = nextStep(doubtState({ clock: { ...base, nowMs: 75 * MIN + 1 } }));
   assert.equal(late.action, 'stop');
   assert.equal(late.reason, 'no-time');
-  // Design 4.5: only a spent budget or a passed deadline marks the run incomplete; no-time is a plain stop.
+  // Only a spent budget or a passed deadline marks the run incomplete; no-time is a plain stop.
   assert.equal(late.incomplete, false);
   assert.equal(nextStep(doubtState({ clock: { ...base, nowMs: 70 * MIN, deadlineMs: 170 * MIN } })).reason, 'doubt');
   const tight = nextStep(doubtState({ clock: { ...base, nowMs: 70 * MIN, deadlineMs: 170 * MIN - 1 } }));
