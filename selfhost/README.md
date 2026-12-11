@@ -203,3 +203,82 @@ python selfhost/modal/watchdog.py --config spend-watch.json --once   # one check
   only). Spending goes on for a short time while Modal stops the containers, so keep a margin
   between `limitUsd` and what you can afford. `modal app stop` is permanent: a stopped deployment
   needs a new deploy.
+
+## Checking a setting for garbled answers
+
+The fastest vLLM settings (several draft tokens, lower-precision model state) can garble a small
+share of answers. Three tools in `selfhost/bench/` check a setting with real agent traffic. None of
+them runs anything that was recorded or answered; they read it as data. All need only Python's
+standard library.
+
+- `integrity.py` looks at one answer and flags the usual shapes of garbled output: an empty
+  answer, an answer with only thinking where the agent needed text or a tool call, the same
+  character hundreds of times in a row (a run of `!` or other marks already at 100), a phrase that
+  repeats to the end, a sudden switch to a writing system the request never used, a mix of many
+  writing systems, a broken tool call (arguments that are not JSON, a tool that was not offered,
+  tool markup left in the text), chat-template tokens in the text and a repeated end-of-thinking
+  tag. Every threshold is a named constant at the top of the file, set to stay quiet on ordinary
+  answers (code, separator lines, tables, Chinese in the thinking, colours copied from a tool's
+  output). A flagged answer is only a candidate: a person reads it before it counts as garbled.
+  To scan the router's response log or a replay's answers file:
+
+  ```sh
+  python -I selfhost/bench/integrity.py scan responses.jsonl --requests requests.jsonl --out flagged.json
+  ```
+
+- `replay_corpus.py` rebuilds whole conversations from the request log of `factory router` (see
+  WORKFLOWS.md, "Model router") and writes a corpus, `factory.replay.corpus/1`. Calls of one task
+  (the text before the last `.` of the router's task id) form one group, so the replay can send the
+  attempts of one task side by side. `pack` turns a JSON file into gzip+base64 text, the form in
+  which files travel to the GPU container.
+
+  ```sh
+  python selfhost/bench/replay_corpus.py build --requests requests.jsonl --out corpus.json.gz
+  python selfhost/bench/replay_corpus.py pack --in corpus.json.gz --out corpus.b64
+  ```
+
+- `replay_client.py` runs inside the GPU container next to vLLM. It sends the recorded requests
+  again (at least 5,000 by default, streamed, answers capped at `--max-tokens`, conversations of
+  one group side by side), checks every answer with `integrity.py`, reads vLLM's `/metrics` every
+  30 seconds and raises an alarm when the share of accepted draft tokens drops well below the run's
+  usual level. With `--batch-gz-b64` it also sends a list of ready-made requests (for example judge
+  prompts) and keeps their answers in full. `result.json` holds the counts per rule, the flagged
+  answers, a sample of 50 clean answers, speed and latency, the metrics and the batch answers; all
+  answers also go to `/results/replay/<label>-answers.jsonl.gz`. `--check-inputs` only reads and
+  checks the inputs, for free on your own computer.
+
+`agents.py` starts the bench container with one setting and runs the client in it. `--file` sends
+more files next to the client (it needs `integrity.py`). The `p1-*` settings take their vLLM flags
+from the `qwen4` deployment profile (through `selfhost/modal/settings.py`), so the bench serves
+exactly like the deployment: `p1-mtp1-fp16` is the deployed setting, `p1-mtp1-fp16-sync` turns
+off async scheduling, `p1-fp16-sync` also turns off draft tokens, and `p1-mtp1-fp16nosr-sync`
+keeps draft tokens but turns off async scheduling and stochastic rounding. With a `p1-*`
+setting, `agents.py` starts only when `--budget-usd` is given and `QWEN4_BENCH_APP` gives the
+run its own Modal app name starting with `p1-qwen4`, like a deployment made with `--prefix p1`:
+one watchdog rule, `prefix:p1-qwen4`, then watches both. The first line `agents.py` prints shows
+the name. With a `p1-*` setting or the replay client it also needs `--out`, a folder outside
+this repository: the record holds recorded answers and the batch answers, so keep it as private
+as the router's logs. The corpus and the batch travel to the bench container on Modal.
+
+The inputs: `corpus.b64` from `replay_corpus.py build` and `pack` (above), and the judge prompts as
+`batch.json.gz.b64`, gzip+base64 text of a JSON list of `{id, body}` chat requests (a plain JSON
+list becomes that with `replay_corpus.py pack --in batch.json --out batch.json.gz.b64`). A `model`
+in a body must be the bench's served name, `qwen4-35b-a3b` (the check below refuses any other name:
+vLLM would answer 404 for it). `agents.py` sends the `--corpus-json` file as `corpus.json` and
+gives the client `--corpus-json corpus.json`, which reads gzip+base64 text; each `--file` keeps its
+own name, so the batch flag after `--` names the same file. First check both inputs the way the
+container will read them, for free on your own computer; then start the run, which starts a paid
+GPU:
+
+```sh
+python -I selfhost/bench/replay_client.py --check-inputs --url http://127.0.0.1:8000 --model qwen4-35b-a3b \
+  --label replay-1 --corpus-json corpus.b64 --batch-gz-b64 batch.json.gz.b64 --out check.json
+QWEN4_BENCH_APP=p1-qwen4-bench python selfhost/bench/agents.py --name replay-1 --setting p1-mtp1-fp16 \
+  --script selfhost/bench/replay_client.py --file selfhost/bench/integrity.py --file batch.json.gz.b64 \
+  --corpus-json corpus.b64 --budget-usd <limit> --out <private folder> -- \
+  --batch-gz-b64 batch.json.gz.b64 --requests 5000 --seed 1 --max-minutes <minutes>
+```
+
+`agents.py` stops the container when its own cost estimate passes `--budget-usd`, without waiting
+for the client; give `--max-minutes` so the client ends and writes its result before that.
+Offline checks: `python -B -m unittest discover -s selfhost/bench -p "test_*.py"`.

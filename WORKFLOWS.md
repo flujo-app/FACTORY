@@ -725,3 +725,7 @@ full prompts and answers, so keep them as private as the code itself.
   the whole answer (a Chat Completions, Responses or Anthropic answer, also
   for streaming clients; for a broken stream the part that arrived), and
   `usage` holds `inputTokens`, `outputTokens` and `cachedInputTokens`.
+
+To rebuild whole requests from the request log, for example to send the same
+conversations to another server setting, use `selfhost/bench/replay_corpus.py`
+(see [selfhost/README.md](selfhost/README.md)).
