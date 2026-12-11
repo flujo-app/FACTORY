@@ -559,7 +559,8 @@ export class FlyJobMachines {
     this.lastCreateAt = -Infinity;
     this.token = null;
     this.tokenRead = null;
-    this.last401At = null;
+    this.tokenSource = null;
+    this.lastRefusalAt = null;
     this.upstream = null;
   }
 
@@ -626,11 +627,15 @@ export class FlyJobMachines {
     const token = String(raw).trim();
     if (token.length < 20 || token.length > 16_384 || /[\r\n]/.test(token)) throw new JobMachinesError('JOB_MACHINES_AUTH', 'The Fly login did not give a usable token.');
     this.token = token;
-    this.emit('token-read', { source: fromEnv ? 'environment' : 'flyctl' });
+    this.tokenSource = fromEnv ? 'environment' : 'flyctl';
+    this.emit('token-read', { source: this.tokenSource });
     return token;
   }
 
-  /** One Machines API call for this app. 401: read the token again (at most once a minute) and retry once. */
+  /**
+   * One Machines API call for this app. 401 or 403 (Fly refusing the token): read the token again (at most once a
+   * minute) and retry once. A token from FLY_API_TOKEN cannot be read again, so a 403 for it fails at once.
+   */
   async api(method, path, { body, timeoutMs = 60_000, retry = method !== 'POST', secrets = [] } = {}) {
     if (!this.pattern.test(this.plan.app)) throw new TypeError('The app no longer matches its pattern.');
     const url = `${this.apiBase}/apps/${encodeURIComponent(this.plan.app)}${path}`;
@@ -652,14 +657,17 @@ export class FlyJobMachines {
       let text = '';
       try { text = String(await response.text()); } catch { text = ''; }
       if (text.length > 8 * OUTPUT_CAP) throw new JobMachinesError('JOB_MACHINES_UNREACHABLE', `Fly gave an oversized answer to ${label}.`);
-      if (status === 401) {
+      if (status === 401 || status === 403) {
         // A request sent with a token that was already replaced just tries again with the new one.
         if (token !== this.token) { tries--; continue; }
+        if (status === 403 && this.tokenSource === 'environment') {
+          throw new JobMachinesError('JOB_MACHINES_AUTH', 'Fly refused the token from FLY_API_TOKEN (HTTP 403); it cannot be read again. Set a working token or unset FLY_API_TOKEN to use the flyctl login.', { status });
+        }
         const now = this.clock();
-        if (this.last401At !== null && now - this.last401At < AUTH_WINDOW_MS) {
+        if (this.lastRefusalAt !== null && now - this.lastRefusalAt < AUTH_WINDOW_MS) {
           throw new JobMachinesError('JOB_MACHINES_AUTH', 'Fly refused the token twice within a minute; treat Fly as unreachable for now.', { status });
         }
-        this.last401At = now;
+        this.lastRefusalAt = now;
         this.token = null;
         tries--;
         continue;
