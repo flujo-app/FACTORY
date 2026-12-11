@@ -1,17 +1,25 @@
 """Tests for the replay corpus (replay_corpus.py), the replay client (replay_client.py, against a fake
 vLLM that streams like the real one), the P1 server settings in agents.py and the app name of
-qwen4_bench.py. Offline, no GPU, no Modal (a stand-in module replaces it):
+qwen4_bench.py. Offline, no GPU, no Modal (a stand-in module replaces it); the only server is the
+fake vLLM on this computer's loopback address, and the https tests use a stand-in connection:
 
     python -B -m unittest discover -s selfhost/bench -p "test_*.py"
 """
 import base64
+import contextlib
 import gzip
+import http.client
 import http.server
+import io
 import json
 import os
 import pathlib
+import random
+import re
+import secrets
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -143,11 +151,14 @@ class FakeVllm:
     """Streams chat completions as chunked server-sent events, picks the answer from the last message
     (`say-...` keywords), serves /metrics and /v1/models, and records what it saw."""
 
-    def __init__(self, delay=0.01, drop_acceptance_after=None):
-        self.delay, self.drop_after = delay, drop_acceptance_after
+    def __init__(self, delay=0.01, drop_acceptance_after=None, host='127.0.0.1', prefix='', echo=False):
+        # prefix: the path the fake serves under (a remote endpoint behind a path). echo: the fake writes the
+        # Host header, the path and the Authorization header it got into its error bodies and model list, the
+        # way a careless proxy might, so a test can see that the client never passes them on.
+        self.delay, self.drop_after, self.prefix, self.echo = delay, drop_acceptance_after, prefix, echo
         self.lock = threading.Lock()
-        self.bodies, self.spans = [], []
-        self.active = self.max_active = self.metrics_calls = 0
+        self.bodies, self.spans, self.paths, self.auth = [], [], [], []
+        self.active = self.max_active = self.metrics_calls = self.connections = 0
         self.counters = {'prompt': 0.0, 'gen': 0.0, 'drafts': 0.0, 'accepted': 0.0}
         fake = self
 
@@ -157,6 +168,11 @@ class FakeVllm:
             def log_message(self, *args):
                 pass
 
+            def setup(self):  # one per connection the fake accepted
+                super().setup()
+                with fake.lock:
+                    fake.connections += 1
+
             def plain(self, status, body, ctype='application/json'):
                 data = body.encode('utf-8')
                 self.send_response(status)
@@ -165,34 +181,51 @@ class FakeVllm:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def route(self):
+                with fake.lock:
+                    fake.paths.append(self.path)
+                    fake.auth.append(self.headers.get('Authorization'))
+                if not self.path.startswith(fake.prefix + '/'):
+                    return None
+                return self.path[len(fake.prefix):]
+
+            def seen(self):
+                return f"host {self.headers.get('Host')} path {self.path} auth {self.headers.get('Authorization')}"
+
             def do_GET(self):
-                if self.path == '/metrics':
+                path = self.route()
+                if path == '/metrics':
                     self.plain(200, fake.metrics_text(), 'text/plain')
-                elif self.path == '/v1/models':
-                    self.plain(200, json.dumps({'data': [{'id': MODEL, 'root': '/models/qwen4'}]}))
+                elif path == '/v1/models':
+                    root = self.seen() if fake.echo else '/models/qwen4'
+                    self.plain(200, json.dumps({'data': [{'id': MODEL, 'root': root}]}))
                 else:
-                    self.plain(404, '{}')
+                    self.plain(404, json.dumps({'message': self.seen()}) if fake.echo else '{}')
 
             def do_POST(self):
+                path = self.route()
                 body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))
+                if path != '/v1/chat/completions':
+                    return self.plain(404, json.dumps({'message': self.seen()}) if fake.echo else '{}')
                 began = time.monotonic()
                 with fake.lock:
                     fake.active += 1
                     fake.max_active = max(fake.max_active, fake.active)
                     fake.bodies.append(body)
                 try:
-                    fake.answer(self, body)
+                    fake.answer(self, body, self.seen())
                 finally:
                     with fake.lock:
                         fake.active -= 1
                         fake.spans.append((body['messages'][0]['content'], began, time.monotonic()))
 
-        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server = http.server.ThreadingHTTPServer((host, 0), Handler)
         self.server.daemon_threads = True
         self.server.handle_error = lambda request, address: None  # a client that hung up is expected here
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
-        self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
+        self.port = self.server.server_address[1]
+        self.url = f'http://{host}:{self.port}'
 
     def close(self):
         self.server.shutdown()
@@ -218,7 +251,7 @@ class FakeVllm:
             f'vllm:spec_decode_num_draft_tokens_total{labels} {c["drafts"]}',
             f'vllm:spec_decode_num_accepted_tokens_total{labels} {c["accepted"]}', ''])
 
-    def answer(self, handler, body):
+    def answer(self, handler, body, seen=''):
         last = body['messages'][-1].get('content') or ''
         if not body.get('stream'):
             return handler.plain(200, json.dumps({
@@ -228,7 +261,8 @@ class FakeVllm:
                                                        'top_logprobs': [{'token': 'A', 'logprob': -0.1}, {'token': 'B', 'logprob': -2.4}]}]}}],
                 'usage': {'prompt_tokens': 50, 'completion_tokens': 1, 'total_tokens': 51}}))
         if 'say-500' in last:
-            return handler.plain(500, json.dumps({'object': 'error', 'message': 'engine fell over'}))
+            return handler.plain(500, json.dumps({'object': 'error', 'message': 'engine fell over' +
+                                                  (f' ({seen})' if self.echo else '')}))
         handler.send_response(200)
         handler.send_header('Content-Type', 'text/event-stream')
         handler.send_header('Transfer-Encoding', 'chunked')
@@ -305,7 +339,9 @@ def packed(obj):
     return base64.b64encode(gzip.compress(raw)) + b'\n'
 
 
-class Client(unittest.TestCase):
+class ClientFiles(unittest.TestCase):
+    """The corpus, the batch and a results folder in a temporary folder, and fake vLLMs closed after each test."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = pathlib.Path(self.tmp.name)
@@ -329,7 +365,7 @@ class Client(unittest.TestCase):
         return fake
 
     def client_args(self, url, *extra):
-        return [sys.executable, '-I', '-B', str(CLIENT), '--url', url, '--model', MODEL, '--label', 'test run',
+        return [sys.executable, '-I', '-B', str(CLIENT), *(['--url', url] if url else []), '--model', MODEL, '--label', 'test run',
                 '--corpus-json', str(self.dir / 'corpus.b64'), '--out', str(self.dir / 'result.json'),
                 '--results-dir', str(self.dir / 'results'), '--allow-fewer', '--seed', '7', *extra]
 
@@ -337,11 +373,13 @@ class Client(unittest.TestCase):
         path = self.dir / 'result.json'
         return json.loads(path.read_text(encoding='utf-8')) if path.exists() else None
 
-    def run_client(self, url, *extra, timeout=120):
+    def run_client(self, url, *extra, timeout=120, env=None):
         done = subprocess.run(self.client_args(url, *extra), capture_output=True, text=True, timeout=timeout,
-                              env={**os.environ, 'VLLM_API_KEY': 'local-test-key-0123456789'})
+                              env=env if env is not None else {**os.environ, 'VLLM_API_KEY': 'local-test-key-0123456789'})
         return done, self.result()
 
+
+class Client(ClientFiles):
     @unittest.skipIf(os.name == 'nt', 'Windows ends a child process without running its signal handler')
     def test_sigterm_still_writes_the_result(self):
         fake = self.fake(delay=0.05)
@@ -734,6 +772,435 @@ class Settings(unittest.TestCase):
         with mock.patch.dict(os.environ, {'QWEN4_BENCH_APP': 'bad name!'}), mock.patch.dict(sys.modules), \
                 self.assertRaises(SystemExit):
             self.fresh('qwen4_bench', mock.MagicMock())
+
+
+# --- Remote endpoints: https, and the address and the key from the environment ----------------------
+def canary(kind):
+    """A random value that must never show up in any output."""
+    return f'{kind}{secrets.token_hex(8)}'
+
+
+def outputs_under(root):
+    """(name, text) of every file under `root`, gzip files unpacked."""
+    for path in sorted(pathlib.Path(root).rglob('*')):
+        if path.is_file():
+            data = path.read_bytes()
+            if data[:2] == b'\x1f\x8b':
+                data = gzip.decompress(data)
+            yield path.name, data.decode('utf-8', 'replace')
+
+
+def loopback_host():
+    """A random loopback address (127.x.y.z, never 127.0.0.1) where this computer allows binding to it, so the
+    address itself works as a value that must not leak."""
+    host = f'127.{random.randint(2, 254)}.{random.randint(1, 254)}.{random.randint(2, 254)}'
+    try:
+        with socket.socket() as probe:
+            probe.bind((host, 0))
+        return host
+    except OSError:
+        return '127.0.0.1'
+
+
+@contextlib.contextmanager
+def no_name_lookups():
+    """Refuses every name lookup except the loopback address, so a connection that slipped past a test's stand-in
+    fails here instead of asking the network. Yields the names that were refused."""
+    lookup, refused = socket.getaddrinfo, []
+
+    def loopback_only(name, *args, **kw):
+        if name not in ('127.0.0.1', 'localhost'):
+            refused.append(name)
+            raise socket.gaierror(socket.EAI_NONAME, 'no name lookups in tests')
+        return lookup(name, *args, **kw)
+    with mock.patch.object(socket, 'getaddrinfo', loopback_only):
+        yield refused
+
+
+def base_args(*argv):
+    return rc.parse_args(['--model', MODEL, '--label', 'x', '--corpus-json', 'corpus.json', *argv])
+
+
+class EndpointRules(unittest.TestCase):
+    """--url (and the address in a --url-env variable): http only as host:port, https with an optional port and path."""
+
+    ACCEPTED = [
+        ('http://127.0.0.1:8000', ('http', '127.0.0.1', 8000, '', False)),
+        ('http://localhost:8000/', ('http', 'localhost', 8000, '', False)),
+        ('http://127.0.0.1', ('http', '127.0.0.1', 80, '', False)),
+        ('https://canaryhost.example', ('https', 'canaryhost.example', 443, '', True)),
+        ('https://canaryhost.example/', ('https', 'canaryhost.example', 443, '', True)),
+        ('https://canaryhost.example:8443', ('https', 'canaryhost.example', 8443, '', True)),
+        ('https://CanaryHost.Example/serve/openai', ('https', 'canaryhost.example', 443, '/serve/openai', True)),
+        ('https://canaryhost.example:8443/a/b/', ('https', 'canaryhost.example', 8443, '/a/b', True)),
+        ('HTTPS://canaryhost.example', ('https', 'canaryhost.example', 443, '', True)),
+        ('https://[::1]:8443/x', ('https', '::1', 8443, '/x', True)),
+        ('  https://canaryhost.example/x\n', ('https', 'canaryhost.example', 443, '/x', True)),  # a pasted value
+        # FACTORY's own endpoint addresses end in /v1 (baseUrls): one trailing /v1 is dropped, since the client adds it.
+        ('https://canaryhost.example/v1', ('https', 'canaryhost.example', 443, '', True)),
+        ('https://canaryhost.example:8443/serve/V1/', ('https', 'canaryhost.example', 8443, '/serve', True)),
+        ('http://127.0.0.1:8000/v1', ('http', '127.0.0.1', 8000, '', False)),
+        ('http://127.0.0.1:8000/v1/', ('http', '127.0.0.1', 8000, '', False)),
+    ]
+    REFUSED = [
+        ('', 'http://host:port'),
+        ('canaryhost.example:8000', 'http://host:port'),
+        ('ftp://canaryhost.example', 'http://host:port'),
+        ('wss://canaryhost.example', 'http://host:port'),
+        ('http://canaryhost.example:8000/prefix', 'path'),
+        ('http://canaryhost.example:8000?x=1', 'query'),
+        ('https://canaryhost.example/?x=1', 'query'),
+        ('https://canaryhost.example/#top', 'query'),
+        ('https://canaryuser:canarypw@canaryhost.example', 'user name'),
+        ('https://canarytoken@canaryhost.example', 'user name'),
+        ('https://', 'host'),
+        ('https:///canarypath', 'host'),
+        ('http://:8000', 'host'),
+        ('https://canaryhost.example:0', 'port'),
+        ('https://canaryhost.example:99999', 'port'),
+        ('https://canaryhost.example:abc', 'port'),
+        ('https://canaryhost.example/v1/v1', '/v1'),
+        ('https://canaryhost.example/serve/v1/V1/', '/v1'),
+        ('http://canaryhost.example:8000/prefix/v1', 'path'),
+        ('http://canaryhost.example:8000/v1/v1', 'path'),
+        ('https://canaryhost.ex ample', 'spaces'),
+        ('https://canaryhost.example/a\tb', 'spaces'),
+    ]
+
+    def test_accepted_addresses(self):
+        for url, (scheme, host, port, prefix, tls) in self.ACCEPTED:
+            with self.subTest(url=url):
+                ep = rc.parse_endpoint(url, '--url')
+                self.assertEqual((ep['scheme'], ep['host'], ep['port'], ep['prefix'], ep['tls']),
+                                 (scheme, host, port, prefix, tls))
+
+    def test_refused_addresses_say_why_without_the_address(self):
+        for url, why in self.REFUSED:
+            with self.subTest(url=url):
+                with self.assertRaises(rc.InputError) as refused:
+                    rc.parse_endpoint(url, 'the address in REMOTE_URL')
+                message = str(refused.exception)
+                self.assertIn(why, message)
+                self.assertTrue(message.startswith('the address in REMOTE_URL'), message)
+                self.assertNotIn('canary', message.lower())
+
+    def test_the_replay_refuses_a_bad_url_before_it_starts(self):
+        corpus = corpus_tool.build(replay_records())
+        with self.assertRaises(rc.InputError):
+            rc.Replay(base_args('--url', 'http://127.0.0.1:8000/prefix'), corpus, 'sha', [])
+
+
+class EndpointFromEnvironment(unittest.TestCase):
+    def parse_fails(self, *argv):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as refused:
+            base_args(*argv)
+        self.assertEqual(refused.exception.code, 2)
+        return err.getvalue()
+
+    def test_exactly_one_of_url_and_url_env(self):
+        self.assertIn('--url', self.parse_fails())
+        self.assertIn('not allowed with', self.parse_fails('--url', 'http://127.0.0.1:8000', '--url-env', 'REMOTE_URL'))
+        # A name that is no variable name (an address given by mistake) is refused without repeating it.
+        for flag in ('--url-env', '--key-env'):
+            with self.subTest(flag):
+                extra = [] if flag == '--url-env' else ['--url', 'http://127.0.0.1:8000']
+                printed = self.parse_fails(*extra, flag, 'https://canaryhost.example/canarypath')
+                self.assertIn(flag, printed)
+                self.assertNotIn('canary', printed)
+        self.assertEqual(base_args('--url-env', 'REMOTE_URL', '--key-env', 'REMOTE_KEY').url_env, 'REMOTE_URL')
+
+    def test_address_and_key_from_the_named_variables(self):
+        # Both keys are trimmed: a pasted key often ends in a line break, which http.client would refuse in a header.
+        env = {'REMOTE_URL': 'https://canaryhost.example:8443/serve\n', 'REMOTE_KEY': ' key-one \n', 'VLLM_API_KEY': ' key-two\r\n'}
+        ep = rc.resolve_endpoint(base_args('--url-env', 'REMOTE_URL', '--key-env', 'REMOTE_KEY'), env)
+        self.assertEqual((ep['host'], ep['port'], ep['prefix'], ep['tls'], ep['fromEnv'], ep['key']),
+                         ('canaryhost.example', 8443, '/serve', True, True, 'key-one'))
+        # Without --key-env the key comes from VLLM_API_KEY, as before; without that there is no key.
+        self.assertEqual(rc.resolve_endpoint(base_args('--url-env', 'REMOTE_URL'), env)['key'], 'key-two')
+        self.assertEqual(rc.resolve_endpoint(base_args('--url-env', 'REMOTE_URL'), {'REMOTE_URL': 'http://h:1'})['key'], '')
+        ep = rc.resolve_endpoint(base_args('--url', 'http://127.0.0.1:8000'), env)
+        self.assertEqual((ep['fromEnv'], ep['tls'], ep['key']), (False, False, 'key-two'))
+
+    def test_missing_or_bad_variables_are_refused_naming_only_the_variable(self):
+        value = canary('canary')
+        cases = [
+            ({}, ['--url-env', 'REMOTE_URL'], 'REMOTE_URL'),
+            ({'REMOTE_URL': '  \n'}, ['--url-env', 'REMOTE_URL'], 'REMOTE_URL'),
+            ({'REMOTE_URL': f'http://{value}.example:8000/{value}'}, ['--url-env', 'REMOTE_URL'], 'REMOTE_URL'),
+            ({'REMOTE_URL': f'https://{value}:{value}@{value}.example'}, ['--url-env', 'REMOTE_URL'], 'REMOTE_URL'),
+            ({'REMOTE_URL': 'https://h.example'}, ['--url-env', 'REMOTE_URL', '--key-env', 'REMOTE_KEY'], 'REMOTE_KEY'),
+            ({'REMOTE_URL': 'https://h.example', 'REMOTE_KEY': ''}, ['--url-env', 'REMOTE_URL', '--key-env', 'REMOTE_KEY'],
+             'REMOTE_KEY'),
+            ({'REMOTE_KEY': f'{value} {value}'}, ['--url', 'http://127.0.0.1:8000', '--key-env', 'REMOTE_KEY'], 'REMOTE_KEY'),
+            ({'REMOTE_KEY': f'{value}\r\n{value}'}, ['--url', 'http://127.0.0.1:8000', '--key-env', 'REMOTE_KEY'], 'REMOTE_KEY'),
+            ({'VLLM_API_KEY': f'{value}\n{value}'}, ['--url', 'http://127.0.0.1:8000'], 'VLLM_API_KEY'),
+        ]
+        for env, argv, name in cases:
+            with self.subTest(argv=argv, env=sorted(env)):
+                with self.assertRaises(rc.InputError) as refused:
+                    rc.resolve_endpoint(base_args(*argv), env)
+                message = str(refused.exception)
+                self.assertIn(name, message)
+                self.assertNotIn(value, message)
+                self.assertNotIn('canary', message)
+
+
+class Tls(unittest.TestCase):
+    def replay(self, url):
+        corpus = corpus_tool.build(replay_records())
+        return rc.Replay(base_args('--url', url), corpus, 'sha', [])
+
+    def test_https_connections_check_certificates_and_the_host_name(self):
+        conn = self.replay('https://canaryhost.example:8443/serve').new_connection(5)  # not connected yet
+        self.assertIsInstance(conn, http.client.HTTPSConnection)
+        self.assertEqual((conn.host, conn.port), ('canaryhost.example', 8443))
+        context = conn._context
+        self.assertIsInstance(context, ssl.SSLContext)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        plain = self.replay('http://127.0.0.1:8000').new_connection(5)
+        self.assertNotIsInstance(plain, http.client.HTTPSConnection)
+        self.assertIsInstance(plain, http.client.HTTPConnection)
+
+    def test_no_option_turns_certificate_checks_off(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            rc.parse_args(['--help'])
+        text = out.getvalue()
+        for flag in ('--url-env', '--key-env', 'https://'):
+            self.assertIn(flag, text)
+        options = re.findall(r'--[a-z0-9-]+', text)
+        for option in options:
+            for word in ('insecure', 'verify', 'cert', 'tls', 'ssl', 'no-check'):
+                self.assertNotIn(word, option)
+        source = CLIENT.read_text(encoding='utf-8')
+        for weakening in ('CERT_NONE', '_create_unverified_context', 'check_hostname = False', 'check_hostname=False',
+                          'PYTHONHTTPSVERIFY'):
+            self.assertNotIn(weakening, source)
+
+
+class RemoteRoundTrip(ClientFiles):
+    """A whole replay with the address and the key read from environment variables holding canary values: the
+    requests reach the endpoint with the key, and no canary shows up in any output."""
+
+    def assert_no_canary(self, values, texts):
+        for name, text in texts:
+            for value in values:
+                with self.subTest(output=name, value=value[:12]):
+                    self.assertNotIn(value.lower(), text.lower())
+
+    def test_http_round_trip_with_the_address_and_key_from_the_environment(self):
+        fake = FakeVllm(delay=0.001, host=loopback_host(), echo=True)
+        self.fakes.append(fake)
+        key = canary('key')
+        env = {k: v for k, v in os.environ.items() if k != 'VLLM_API_KEY'}
+        env.update(REPLAY_TEST_URL=fake.url, REPLAY_TEST_KEY=key)
+        done, result = self.run_client(None, '--url-env', 'REPLAY_TEST_URL', '--key-env', 'REPLAY_TEST_KEY',
+                                       '--requests', '30', '--concurrency', '3', '--metrics-every-s', '0.05',
+                                       '--backoff-max-s', '0.05', '--batch-gz-b64', str(self.dir / 'batch.b64'), env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((result['state'], result['counts']['checked'], result['label']), ('done', 30, 'test-run'))
+        self.assertEqual(result['endpoint'], {'fromEnv': True, 'tls': False})
+        self.assertEqual(result['batch']['ok'], 3)
+        self.assertIn('http_500', result['errorsByKind'])  # the fake echoed the address and the key in those
+        self.assertTrue(fake.auth and set(fake.auth) == {'Bearer ' + key})
+        host = fake.url.split('//')[1].rsplit(':', 1)[0]
+        values = [key, fake.url, f'{host}:{fake.port}'] + ([host] if host != '127.0.0.1' else [])
+        self.assert_no_canary(values, [('stdout', done.stdout), ('stderr', done.stderr), *outputs_under(self.dir)])
+
+    def test_https_round_trip_through_a_path_keeps_address_and_key_out_of_every_output(self):
+        host, prefix, key = canary('host') + '.example', '/' + canary('path'), canary('key')
+        fake = FakeVllm(delay=0.001, prefix=prefix, echo=True)
+        self.fakes.append(fake)
+        made, connects = [], []
+
+        class StandInTls(http.client.HTTPConnection):
+            """Stands in for HTTPSConnection: keeps the asked host (for the Host header) and the TLS context, but
+            talks plain http to the fake on this computer."""
+
+            def __init__(self, host, port=None, *, context=None, **kw):
+                super().__init__(host, port, **kw)
+                made.append((host, port, context))
+
+            def connect(self):
+                connects.append(self.host)
+                self.sock = socket.create_connection(('127.0.0.1', fake.port), self.timeout)
+
+        out, err = io.StringIO(), io.StringIO()
+        handlers = {name: signal.getsignal(getattr(signal, name)) for name in ('SIGTERM', 'SIGINT') if hasattr(signal, name)}
+        argv = self.client_args(None, '--url-env', 'REPLAY_TEST_URL', '--key-env', 'REPLAY_TEST_KEY', '--requests', '30',
+                                '--concurrency', '3', '--metrics-every-s', '0.05', '--backoff-max-s', '0.05',
+                                '--batch-gz-b64', str(self.dir / 'batch.b64'))[4:]
+        # The address as FACTORY hands it out (baseUrls end in /v1): the client drops the /v1 and adds its own.
+        env = {'REPLAY_TEST_URL': f'https://{host}:8443{prefix}/v1', 'REPLAY_TEST_KEY': key}
+        try:
+            with mock.patch.dict(os.environ, env), mock.patch.object(http.client, 'HTTPSConnection', StandInTls), \
+                    no_name_lookups() as looked_up, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = rc.main(argv)
+        finally:
+            for name, handler in handlers.items():
+                signal.signal(getattr(signal, name), handler)
+        result = self.result()
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual((result['state'], result['counts']['checked']), ('done', 30))
+        self.assertEqual(result['endpoint'], {'fromEnv': True, 'tls': True})
+        self.assertEqual(result['batch']['ok'], 3)
+        self.assertIn('http_500', result['errorsByKind'])
+        self.assertTrue(made)
+        for asked_host, port, context in made:
+            self.assertEqual((asked_host, port), (host.lower(), 8443))
+            self.assertEqual((context.verify_mode, context.check_hostname), (ssl.CERT_REQUIRED, True))
+        self.assertTrue(all(path.startswith(prefix + '/') for path in fake.paths), fake.paths[:3])
+        self.assertIn(prefix + '/v1/chat/completions', fake.paths)
+        self.assertIn(prefix + '/metrics', fake.paths)
+        # The model list goes over https too (it carries the key), and its answer was read.
+        self.assertIn(prefix + '/v1/models', fake.paths)
+        self.assertIs(result['served'].get('matches'), True, result['served'])
+        # Every connection the endpoint saw came through the https stand-in: none went out as plain http.
+        self.assertLessEqual(fake.connections, len(connects))
+        self.assertEqual(looked_up, [])
+        self.assertEqual(set(fake.auth), {'Bearer ' + key})
+        self.assert_no_canary([host, prefix, key], [('stdout', out.getvalue()), ('stderr', err.getvalue()),
+                                                    *outputs_under(self.dir)])
+
+    def test_a_refused_variable_never_shows_its_value(self):
+        value = canary('canary')
+        env = {k: v for k, v in os.environ.items() if k != 'VLLM_API_KEY'}
+        for extra, name in (({'REPLAY_TEST_URL': f'http://{value}.example:8000/{value}'}, 'REPLAY_TEST_URL'),
+                            ({'REPLAY_TEST_URL': 'https://h.example', 'REPLAY_TEST_KEY': f'{value} {value}'}, 'REPLAY_TEST_KEY')):
+            with self.subTest(name):
+                (self.dir / 'result.json').unlink(missing_ok=True)
+                done, result = self.run_client(None, '--url-env', 'REPLAY_TEST_URL', '--key-env', 'REPLAY_TEST_KEY',
+                                               '--check-inputs', env={**env, **extra})
+                self.assertEqual((done.returncode, result['state']), (2, 'input_error'))
+                self.assertIn(name, result['error'])
+                self.assert_no_canary([value], [('stdout', done.stdout), ('stderr', done.stderr), *outputs_under(self.dir)])
+        done, result = self.run_client(None, '--url-env', 'REPLAY_TEST_URL', '--check-inputs',
+                                       env={**env, 'REPLAY_TEST_URL': f'https://{value}.example/{value}'})
+        self.assertEqual((done.returncode, result['state'], result['endpoint']), (0, 'inputs_ok', {'fromEnv': True, 'tls': True}))
+        self.assert_no_canary([value], [('stdout', done.stdout), ('stderr', done.stderr), *outputs_under(self.dir)])
+
+    def test_the_documented_remote_command_uses_real_options(self):
+        readme = (HERE.parent / 'README.md').read_text(encoding='utf-8').replace('\r\n', '\n')
+        start = readme.index('replay_client.py --url-env')
+        command = readme[start:readme.index('```', start)].replace('\\\n', ' ').replace('<served model name>', MODEL)
+        a = rc.parse_args(command.replace('<private folder>', 'private').split()[1:])
+        self.assertEqual((a.url_env, a.key_env, a.url, a.model, a.results_dir, a.out),
+                         ('REPLAY_URL', 'REPLAY_KEY', None, MODEL, 'private', 'private/result.json'))
+
+    def test_redaction_covers_messages_that_name_the_host(self):
+        # A certificate error names the host it expected; a server may echo the path. Neither reaches an output.
+        host, prefix, key = canary('host') + '.example', '/' + canary('path'), canary('key')
+        corpus = corpus_tool.build(replay_records())
+        # With a port in the address: a certificate error names the host alone, without the port.
+        with mock.patch.dict(os.environ, {'REPLAY_TEST_URL': f'https://{host}:8443{prefix}', 'REPLAY_TEST_KEY': key}):
+            run = rc.Replay(base_args('--url-env', 'REPLAY_TEST_URL', '--key-env', 'REPLAY_TEST_KEY'), corpus, 'sha', [])
+        text = run.redact(f"SSLCertVerificationError: hostname '{host.upper()}' doesn't match; GET https://{host}:443{prefix}/v1 "
+                          f"Authorization: Bearer {key} and {key}")
+        for value in (host, prefix, key):
+            self.assertNotIn(value.lower(), text.lower())
+        self.assertIn('SSLCertVerificationError', text)
+
+
+END = bytes([10, 10])  # the blank line that ends a server-sent event
+
+
+class StubResponse:
+    """A server answer for the redaction tests: a status and a body, read whole, in parts or by line."""
+
+    def __init__(self, status, body):
+        self.status, self.body = status, io.BytesIO(body)
+
+    def read(self, n=None):
+        return self.body.read() if n is None else self.body.read(n)
+
+    def readline(self):
+        return self.body.readline()
+
+
+class StubConnection:
+    def __init__(self, response):
+        self.response, self.sock = response, None
+
+    def request(self, *args, **kw):
+        pass
+
+    def getresponse(self):
+        return self.response
+
+    def close(self):
+        pass
+
+
+class RedactionAtLimits(unittest.TestCase):
+    """Error texts are cut to a length limit. The key and an address from the environment are blanked in the whole
+    text first, so a value that crosses the limit leaves no part of itself behind."""
+
+    def setUp(self):
+        self.host, self.key = canary('host') + '.example', canary('key')
+        env = {'REPLAY_TEST_URL': f'https://{self.host}:8443/serve', 'REPLAY_TEST_KEY': self.key}
+        with mock.patch.dict(os.environ, env):
+            self.run = rc.Replay(base_args('--url-env', 'REPLAY_TEST_URL', '--key-env', 'REPLAY_TEST_KEY',
+                                           '--metrics-every-s', '1'), corpus_tool.build(replay_records()), 'sha', [])
+
+    def answer(self, status, body):
+        self.run.send = lambda conn, method, path, data, headers: (StubConnection(None), StubResponse(status, body))
+
+    def assert_no_part_of(self, value, text):
+        for n in range(6, len(value) + 1):  # a cut keeps the start of a value
+            self.assertFalse(value[:n].lower() in text.lower(), f'{n} characters of a hidden value kept')
+
+    def crossing(self, limit):
+        """Texts where the key or the host starts 12 characters before `limit` (a plain cut would keep those 12)."""
+        for value in (self.key, self.host):
+            yield value, 'x' * (limit - 12) + value + ' and more text after it'
+
+    def test_a_streamed_request_keeps_no_part_of_a_value_that_crosses_the_limit(self):
+        for value, text in self.crossing(rc.ERROR_BODY_CHARS):
+            with self.subTest(kind='http_500', value=value[:4]):
+                self.answer(500, text.encode('utf-8'))
+                _, out = self.run.stream(None, b'{}')
+                self.assertEqual(out['error']['kind'], 'http_500')
+                self.assert_no_part_of(value, out['error']['message'])
+            with self.subTest(kind='stream_error', value=value[:4]):
+                self.answer(200, b'data: ' + json.dumps({'error': {'message': text}}).encode('utf-8') + END)
+                _, out = self.run.stream(None, b'{}')
+                self.assertEqual(out['error']['kind'], 'stream_error')
+                self.assert_no_part_of(value, out['error']['message'])
+        for value, text in self.crossing(200):
+            with self.subTest(kind='bad_json', value=value[:4]):
+                self.answer(200, b'data: ' + text.encode('utf-8') + END)
+                _, out = self.run.stream(None, b'{}')
+                self.assertEqual(out['error']['kind'], 'bad_json')
+                self.assert_no_part_of(value, out['error']['message'])
+
+    def test_a_batch_request_keeps_no_part_of_a_value_that_crosses_the_limit(self):
+        item = {'id': 'pair-0', 'body': {'messages': [{'role': 'user', 'content': 'Which?'}]}}
+        for limit, status, kind in ((rc.ERROR_BODY_CHARS, 502, 'http_502'), (200, 200, 'bad_json')):
+            for value, text in self.crossing(limit):
+                with self.subTest(kind=kind, value=value[:4]):
+                    self.answer(status, text.encode('utf-8'))
+                    _, out = self.run.post_json(None, item)
+                    self.assertEqual(out['error']['kind'], kind)
+                    self.assert_no_part_of(value, out['error']['message'])
+        # A batch answer that is not JSON and names the key, the host and host:port keeps none of them.
+        self.answer(200, f'<html>proxy error for {self.host}:8443 ({self.host}) key {self.key}</html>'.encode('utf-8'))
+        _, out = self.run.post_json(None, item)
+        self.assertEqual(out['error']['kind'], 'bad_json')
+        for value in (self.key, self.host):
+            self.assertNotIn(value.lower(), out['error']['message'].lower())
+
+    def test_the_served_model_name_is_redacted_too(self):
+        body = json.dumps({'data': [{'id': f'{self.key}@{self.host}', 'root': f'https://{self.host}/models'}]})
+        self.run.new_connection = lambda timeout: StubConnection(StubResponse(200, body.encode('utf-8')))
+        with no_name_lookups() as looked_up:
+            self.run.check_server()
+        self.assertEqual(looked_up, [])
+        self.assertIs(self.run.served['matches'], False)
+        for field in ('id', 'root'):
+            for value in (self.key, self.host):
+                self.assertNotIn(value.lower(), self.run.served[field].lower(), field)
 
 
 if __name__ == '__main__':

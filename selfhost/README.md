@@ -326,6 +326,27 @@ standard library.
   answers also go to `/results/replay/<label>-answers.jsonl.gz`. `--check-inputs` only reads and
   checks the inputs, for free on your own computer.
 
+  The client can also run on your own computer against a remote OpenAI-compatible endpoint (for
+  example a hosted vLLM): `--url https://host[:port][/path]`. It adds `/v1/chat/completions`,
+  `/v1/models` and `/metrics` to the path itself; an address that ends in `/v1`, as FACTORY's own
+  endpoint addresses do, works as it is (the client drops that `/v1` first). The certificate
+  and the host name are always checked against your system's trusted authorities; there is no
+  option to turn that off. Plain `http` stays limited to `http://host:port` (the local vLLM, with
+  at most that `/v1`). To
+  keep the address and the key out of the command line, put them in environment variables and
+  name those: `--url-env NAME` instead of `--url`, and `--key-env NAME` for the key (without it,
+  the key comes from `VLLM_API_KEY`). A missing or empty variable stops the client before it
+  sends anything, and the message names only the variable. An address or key read this way is
+  never printed, never shown in an error and never written to the result or the answers file:
+  about the endpoint the result records only `endpoint: {fromEnv, tls}`. Give `--results-dir <folder>`
+  to keep the answers file on your computer.
+
+  ```sh
+  python -I selfhost/bench/replay_client.py --url-env REPLAY_URL --key-env REPLAY_KEY \
+    --model <served model name> --label remote-1 --corpus-json corpus.b64 \
+    --batch-gz-b64 batch.json.gz.b64 --results-dir <private folder> --out <private folder>/result.json
+  ```
+
 `agents.py` starts the bench container with one setting and runs the client in it. `--file` sends
 more files next to the client (it needs `integrity.py`). The `p1-*` settings take their vLLM flags
 from the `qwen4` deployment profile (through `selfhost/modal/settings.py`), so the bench serves

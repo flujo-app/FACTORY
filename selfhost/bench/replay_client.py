@@ -1,6 +1,7 @@
-"""Replay recorded agent conversations against the local vLLM and check every answer (P1).
+"""Replay recorded agent conversations against a vLLM and check every answer (P1).
 
-Runs inside the GPU container next to vLLM, started by selfhost/bench/agents.py:
+Runs inside the GPU container next to vLLM, started by selfhost/bench/agents.py, or on any computer
+against a remote endpoint (see "Endpoint" below):
 
     python selfhost/bench/replay_corpus.py build --requests requests.jsonl --out corpus.json.gz
     python selfhost/bench/replay_corpus.py pack --in corpus.json.gz --out corpus.b64
@@ -15,6 +16,17 @@ Runs inside the GPU container next to vLLM, started by selfhost/bench/agents.py:
 agents.py gives `--url --model --label --corpus-json corpus.json --out result.json` (it sends its
 `--corpus-json` file as corpus.json, each `--file` under its own name); the rest is ours:
 
+- Endpoint: `--url http://host:port` (the local vLLM; http takes no path) or
+  `--url https://host[:port][/path]` (a remote OpenAI-compatible endpoint, for example a hosted
+  vLLM; the client adds `/v1/chat/completions`, `/v1/models` and `/metrics` to the path). One
+  trailing `/v1`, as FACTORY's own endpoint addresses have, is dropped first (http too). https
+  always checks the certificate and the host name against the system's trusted authorities;
+  nothing turns that off. `--url-env NAME` reads the address from
+  that environment variable instead of `--url`, and `--key-env NAME` reads the key from that one
+  (default: `VLLM_API_KEY`, as before). An address or key read from the environment is never
+  printed, never part of an error and never written to the result or the answers file: the result
+  only says `endpoint: {fromEnv, tls}`, and error texts show `[redacted]` in their place. A
+  missing or empty variable is refused before anything runs, naming only the variable.
 - The corpus (`factory.replay.corpus/1`, see replay_corpus.py) comes from `--corpus-gz-b64 <file>`
   (gzip+base64 text, because files travel as text) or from `--corpus-json` (plain JSON, gzip+base64
   text, or gzip JSON).
@@ -59,6 +71,7 @@ import random
 import re
 import signal
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -87,6 +100,10 @@ SNAPSHOT_EVERY_TICKS = 10
 ERROR_SAMPLES = 50
 METRICS_MAX_POINTS = 3000
 ERROR_BODY_CHARS = 600
+# An error body is read up to this many bytes, blanked (see Replay.redact) and only then cut to its limit, so a
+# hidden value that crosses the limit leaves no part behind.
+ERROR_READ_BYTES = 64 * 1024
+BAD_JSON_CHARS = 200
 BACKOFF_MAX_S = 30.0
 LEVEL_LINE_CHARS = 680
 
@@ -95,10 +112,87 @@ class InputError(ValueError):
     pass
 
 
+# --- Endpoint --------------------------------------------------------------------------------------
+ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*\Z')
+URL_RULE = 'it must be http://host:port (a local server) or https://host[:port][/path] (a remote endpoint)'
+KEY_CHARS = re.compile(r'[\x21-\x7e]*\Z')  # printable ASCII without spaces: a key goes into a header
+
+
+def parse_endpoint(url, source):
+    """The parts of an endpoint address. `source` says where it came from ('--url' or 'the address in
+    NAME'); a refusal says what is wrong and never repeats the address, which may be private."""
+    def refuse(why):
+        raise InputError(f'{source} is not usable: {why}')
+    text = (url or '').strip()
+    if any(ch.isspace() or not ch.isprintable() for ch in text):
+        refuse('no spaces or control characters')
+    if not text.isascii():
+        refuse('only ASCII characters (write a host name in its xn-- form)')
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError:
+        refuse(URL_RULE)
+    scheme = parts.scheme.lower()
+    if scheme not in ('http', 'https') or not text.lower().startswith(scheme + '://'):
+        refuse(URL_RULE)
+    if '@' in parts.netloc:
+        refuse('no user name or password in the address (give the key with --key-env)')
+    if parts.query or parts.fragment or '?' in text or '#' in text:
+        refuse('no query or fragment (?... or #...)')
+    host = parts.hostname
+    try:
+        port = parts.port
+    except ValueError:  # not a number, or out of range
+        port = -1
+    if port is not None and not 1 <= port <= 65535:
+        refuse('the port must be a number from 1 to 65535')
+    if not host:
+        refuse(f'no host name ({URL_RULE})')
+    prefix = parts.path.rstrip('/')
+    if prefix.lower().endswith('/v1'):
+        # FACTORY hands out its endpoint addresses with /v1 (baseUrls); the client adds /v1/... itself.
+        prefix = prefix[:-3].rstrip('/')
+    if scheme == 'http' and prefix:
+        refuse('http takes no path, only http://host:port (a remote endpoint behind a path needs https)')
+    if prefix.lower().endswith('/v1'):
+        refuse('give /v1 at most once at the end: the client adds /v1/chat/completions itself')
+    return {'scheme': scheme, 'host': host, 'port': port or (443 if scheme == 'https' else 80), 'prefix': prefix,
+            'tls': scheme == 'https', 'netloc': parts.netloc}
+
+
+def env_value(environ, name, flag):
+    value = (environ.get(name) or '').strip()
+    if not value:
+        raise InputError(f'the environment variable {name} is empty or not set ({flag})')
+    return value
+
+
+def resolve_endpoint(a, environ=None):
+    """The endpoint of the run from --url or --url-env, with its key from --key-env or VLLM_API_KEY.
+    Errors name the variable, never its value."""
+    environ = os.environ if environ is None else environ
+    if a.url_env:
+        url = env_value(environ, a.url_env, '--url-env')
+        endpoint = parse_endpoint(url, f'the address in {a.url_env}')
+    else:
+        url = a.url
+        endpoint = parse_endpoint(url, '--url')
+    if a.key_env:
+        key, key_name = env_value(environ, a.key_env, '--key-env'), a.key_env
+    else:
+        key, key_name = (environ.get('VLLM_API_KEY') or '').strip(), 'VLLM_API_KEY'
+    if not KEY_CHARS.match(key):
+        raise InputError(f'the key in {key_name} holds spaces, control characters or non-ASCII characters')
+    endpoint.update(url=url, fromEnv=bool(a.url_env), key=key)
+    return endpoint
+
+
 class StreamError(RuntimeError):
-    def __init__(self, kind, message):
+    """A failed request. `message` is the whole text; it is blanked first and cut to `limit` after that."""
+
+    def __init__(self, kind, message, limit=ERROR_BODY_CHARS):
         super().__init__(message)
-        self.kind = kind
+        self.kind, self.limit = kind, limit
 
 
 # --- Inputs ----------------------------------------------------------------------------------------
@@ -250,7 +344,7 @@ class Collector:
             raise StreamError('bad_event', 'a stream event that is not an object')
         if event.get('error') or event.get('object') == 'error':
             err = event.get('error') if isinstance(event.get('error'), dict) else event
-            raise StreamError('stream_error', str(err.get('message') or err)[:ERROR_BODY_CHARS])
+            raise StreamError('stream_error', str(err.get('message') or err)[:ERROR_READ_BYTES])
         if isinstance(event.get('usage'), dict):
             self.usage = event['usage']
         for choice in event.get('choices') or []:
@@ -365,11 +459,19 @@ class AnswerWriter:
 class Replay:
     def __init__(self, a, corpus, corpus_sha, batch):
         self.a = a
-        url = urllib.parse.urlsplit(a.url)
-        if url.scheme != 'http' or not url.hostname:
-            raise InputError('--url must be http://host:port (the local vLLM)')
-        self.host, self.port, self.prefix = url.hostname, url.port or 80, url.path.rstrip('/')
-        self.key = os.environ.get('VLLM_API_KEY') or ''
+        endpoint = resolve_endpoint(a)
+        self.host, self.port, self.prefix = endpoint['host'], endpoint['port'], endpoint['prefix']
+        self.key = endpoint['key']
+        self.endpoint = {'fromEnv': endpoint['fromEnv'], 'tls': endpoint['tls']}
+        # The system's trusted authorities, the host name checked: there is no switch to turn either off.
+        self.tls = ssl.create_default_context() if endpoint['tls'] else None
+        # What never shows in an error text: the key, and an address read from the environment in any of its forms.
+        hidden = {self.key}
+        if endpoint['fromEnv']:
+            url = endpoint['url'].strip()
+            hidden |= {url, url.rstrip('/'), endpoint['netloc'], endpoint['host'], endpoint['prefix']}
+        hidden = sorted((v for v in hidden if v and v != '/'), key=len, reverse=True)
+        self.hidden = re.compile('|'.join(map(re.escape, hidden)), re.IGNORECASE) if hidden else None
         self.headers = {'Content-Type': 'application/json', 'Accept': 'text/event-stream'}
         if self.key:
             self.headers['Authorization'] = 'Bearer ' + self.key
@@ -409,17 +511,26 @@ class Replay:
         self.writer = AnswerWriter(None, self.label)  # the real one opens when the run starts
 
     # Requests -----------------------------------------------------------------------------------
-    def redact(self, text):
+    def redact(self, text, limit=None):
+        """`text` with the key and an address from the environment blanked, then cut to `limit` characters: in
+        this order, so a value that crosses the limit leaves no part of itself behind."""
         text = str(text)
-        if self.key:
-            text = text.replace(self.key, '[redacted]')
-        return re.sub(r'(?i)bearer\s+\S+', 'Bearer [redacted]', text)
+        if self.hidden is not None:
+            text = self.hidden.sub('[redacted]', text)
+        text = re.sub(r'(?i)bearer\s+\S+', 'Bearer [redacted]', text)
+        return text if limit is None else text[:limit]
 
     def path(self, tail):
         return self.prefix + tail
 
+    def new_connection(self, timeout):
+        """A connection to the endpoint, not yet opened: https with certificate checks, or plain http."""
+        if self.tls is not None:
+            return http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self.tls)
+        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+
     def connect(self):
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.a.connect_timeout_s)
+        conn = self.new_connection(self.a.connect_timeout_s)
         conn.connect()
         conn.sock.settimeout(self.a.idle_timeout_s)
         with self.lock:
@@ -468,9 +579,9 @@ class Replay:
             conn, resp = self.send(conn, 'POST', self.path('/v1/chat/completions'), body, self.headers)
             out['status'] = resp.status
             if resp.status != 200:
-                text = resp.read(64 * 1024).decode('utf-8', 'replace')
+                text = resp.read(ERROR_READ_BYTES).decode('utf-8', 'replace')
                 conn = self.drop(conn)
-                raise StreamError(f'http_{resp.status}', text[:ERROR_BODY_CHARS])
+                raise StreamError(f'http_{resp.status}', text)
             finished = False
             while True:
                 line = resp.readline()
@@ -489,7 +600,9 @@ class Replay:
                 try:
                     event = json.loads(data)
                 except ValueError:
-                    raise StreamError('bad_json', 'a stream event that is not JSON: ' + data[:200].decode('utf-8', 'replace')) from None
+                    lead = 'a stream event that is not JSON: '
+                    raise StreamError('bad_json', lead + data[:ERROR_READ_BYTES].decode('utf-8', 'replace'),
+                                      limit=len(lead) + BAD_JSON_CHARS) from None
                 had_output = collector.output
                 collector.feed(event)
                 if not had_output and collector.output:
@@ -504,7 +617,7 @@ class Replay:
             except (OSError, http.client.HTTPException):
                 conn = self.drop(conn)
         except StreamError as error:
-            out['error'] = {'kind': error.kind, 'message': self.redact(error)}
+            out['error'] = {'kind': error.kind, 'message': self.redact(error, error.limit)}
             if error.kind in ('bad_json', 'stream_error', 'aborted', 'bad_event'):
                 conn = self.drop(conn)
         except (socket.timeout, TimeoutError):
@@ -512,7 +625,7 @@ class Replay:
             conn = self.drop(conn)
         except (OSError, http.client.HTTPException) as error:
             kind = 'aborted' if self.stop_event.is_set() else ('connect' if out['status'] is None else 'connection')
-            out['error'] = {'kind': kind, 'message': self.redact(f'{type(error).__name__}: {error}')[:ERROR_BODY_CHARS]}
+            out['error'] = {'kind': kind, 'message': self.redact(f'{type(error).__name__}: {error}', ERROR_BODY_CHARS)}
             conn = self.drop(conn)
         out['totalMs'] = round((time.monotonic() - began) * 1000, 1)
         out['usage'] = collector.usage
@@ -579,7 +692,7 @@ class Replay:
                 self.errors['lane'] = self.errors.get('lane', 0) + 1
                 if len(self.error_samples) < ERROR_SAMPLES:
                     self.error_samples.append({'kind': 'lane', 'conversation': conv.id,
-                                               'message': self.redact(f'{type(error).__name__}: {error}')[:ERROR_BODY_CHARS]})
+                                               'message': self.redact(f'{type(error).__name__}: {error}', ERROR_BODY_CHARS)})
         finally:
             self.drop(conn)
             self.release()
@@ -725,18 +838,20 @@ class Replay:
             out['status'] = resp.status
             raw = resp.read()
             if resp.status != 200:
-                out['error'] = {'kind': f'http_{resp.status}', 'message': self.redact(raw[:ERROR_BODY_CHARS].decode('utf-8', 'replace'))}
+                out['error'] = {'kind': f'http_{resp.status}',
+                                'message': self.redact(raw[:ERROR_READ_BYTES].decode('utf-8', 'replace'), ERROR_BODY_CHARS)}
             else:
                 try:
                     out['response'] = json.loads(raw)
                 except ValueError:
-                    out['error'] = {'kind': 'bad_json', 'message': raw[:200].decode('utf-8', 'replace')}
+                    out['error'] = {'kind': 'bad_json',
+                                    'message': self.redact(raw[:ERROR_READ_BYTES].decode('utf-8', 'replace'), BAD_JSON_CHARS)}
         except (socket.timeout, TimeoutError):
             out['error'] = {'kind': 'timeout', 'message': f'no data for {self.a.idle_timeout_s} s'}
             conn = self.drop(conn)
         except (OSError, http.client.HTTPException) as error:
             out['error'] = {'kind': 'aborted' if self.stop_event.is_set() else 'connection',
-                            'message': self.redact(f'{type(error).__name__}: {error}')[:ERROR_BODY_CHARS]}
+                            'message': self.redact(f'{type(error).__name__}: {error}', ERROR_BODY_CHARS)}
             conn = self.drop(conn)
         out['ms'] = round((time.monotonic() - began) * 1000, 1)
         return conn, out
@@ -772,7 +887,7 @@ class Replay:
 
     # Metrics and progress -----------------------------------------------------------------------
     def fetch_metrics(self):
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
+        conn = self.new_connection(10)
         try:
             conn.request('GET', self.path('/metrics'), headers={'Authorization': self.headers['Authorization']} if self.key else {})
             resp = conn.getresponse()
@@ -852,17 +967,21 @@ class Replay:
     def check_server(self):
         conn = None
         try:
-            conn = http.client.HTTPConnection(self.host, self.port, timeout=10)
+            conn = self.new_connection(10)
             conn.request('GET', self.path('/v1/models'), headers={'Authorization': self.headers['Authorization']} if self.key else {})
             resp = conn.getresponse()
             data = json.loads(resp.read())
             first = (data.get('data') or [{}])[0]
-            self.served = {'id': first.get('id'), 'root': first.get('root'), 'matches': first.get('id') == self.a.model}
+            self.served = {'id': self.redact_value(first.get('id')), 'root': self.redact_value(first.get('root')),
+                           'matches': first.get('id') == self.a.model}
         except Exception as error:  # noqa: BLE001 - recorded; the requests will show the problem
-            self.served = {'error': self.redact(f'{type(error).__name__}: {error}')[:300]}
+            self.served = {'error': self.redact(f'{type(error).__name__}: {error}', 300)}
         finally:
             if conn is not None:
                 conn.close()
+
+    def redact_value(self, value):
+        return self.redact(value) if isinstance(value, str) else value
 
     def run(self):
         finished = threading.Event()
@@ -893,7 +1012,8 @@ class Replay:
             rates = [w['acceptance'] for w in self.series if w.get('acceptance') is not None]
             batch_ok = sum(1 for r in self.batch_results if r.get('response') is not None)
             return {
-                'schema': RESULT_SCHEMA, 'rules': integrity.RULES, 'label': self.label, 'model': self.a.model,
+                'schema': RESULT_SCHEMA, 'rules': integrity.RULES, 'label': self.label, 'endpoint': dict(self.endpoint),
+                'model': self.a.model,
                 'served': self.served, 'state': self.state, 'startedAt': self.started_at,
                 'endedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                 'settings': {'requests': self.a.requests, 'maxErrors': self.max_errors, 'concurrency': self.a.concurrency,
@@ -937,7 +1057,13 @@ def write_json(path, obj):
 
 def parse_args(argv):
     p = argparse.ArgumentParser(description='Replay recorded agent conversations and check every answer.')
-    p.add_argument('--url', required=True)
+    where = p.add_mutually_exclusive_group(required=True)
+    where.add_argument('--url', help='the endpoint: http://host:port (the local vLLM) or https://host[:port][/path] '
+                                     '(a remote OpenAI-compatible endpoint; its certificate is always checked)')
+    where.add_argument('--url-env', metavar='NAME',
+                       help='read the endpoint address from this environment variable instead (never printed or saved)')
+    p.add_argument('--key-env', metavar='NAME',
+                   help='read the key from this environment variable (default: VLLM_API_KEY); never printed or saved')
     p.add_argument('--model', required=True)
     p.add_argument('--label', required=True)
     p.add_argument('--corpus-json', required=True, help='the corpus: JSON, gzip JSON or gzip+base64 text')
@@ -963,6 +1089,9 @@ def parse_args(argv):
     p.add_argument('--results-dir', default='/results', help='answers go to <dir>/replay/ when <dir> exists')
     p.add_argument('--check-inputs', action='store_true', help='only read and check the inputs, then exit')
     a = p.parse_args(argv)
+    for flag, name in (('--url-env', a.url_env), ('--key-env', a.key_env)):
+        if name is not None and not ENV_NAME.match(name):
+            p.error(f'{flag} takes the name of an environment variable (letters, digits and _), not a value')
     if a.requests < 1 or a.concurrency < 1 or a.max_tokens < 1 or a.metrics_every_s <= 0 \
             or a.idle_timeout_s <= 0 or a.connect_timeout_s <= 0 or a.max_minutes < 0 or a.drain_minutes < 0 \
             or a.backoff_max_s < 0 or (a.max_errors is not None and a.max_errors < 0):
@@ -988,7 +1117,8 @@ def main(argv=None):
         return 2
     del corpus
     if a.check_inputs:
-        summary = {'schema': RESULT_SCHEMA, 'state': 'inputs_ok', 'corpus': run.corpus_info, 'batch': {'items': len(batch)}}
+        summary = {'schema': RESULT_SCHEMA, 'state': 'inputs_ok', 'endpoint': dict(run.endpoint), 'corpus': run.corpus_info,
+                   'batch': {'items': len(batch)}}
         write_json(a.out, summary)
         print('LEVEL_JSON ' + json.dumps(summary)[:LEVEL_LINE_CHARS], flush=True)
         return 0
@@ -1004,7 +1134,7 @@ def main(argv=None):
         run.run()
     except Exception as error:  # noqa: BLE001 - still write what was measured
         run.state = 'error'
-        run.error_samples.append({'kind': 'run', 'message': run.redact(f'{type(error).__name__}: {error}')[:ERROR_BODY_CHARS]})
+        run.error_samples.append({'kind': 'run', 'message': run.redact(f'{type(error).__name__}: {error}', ERROR_BODY_CHARS)})
     result = run.result()
     write_json(a.out, result)
     if run.writer.path is not None:
