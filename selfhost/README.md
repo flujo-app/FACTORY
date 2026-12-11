@@ -145,7 +145,9 @@ settings that would not fit the GPU are refused before anything is created.
 `selfhost/modal/watchdog.py` keeps paid Modal runs under a spending limit you set. Modal's own
 billing report shows complete hours only and can arrive late, so it cannot stop a run in time.
 The watchdog keeps its own count from the running containers, compares it with the report, and
-stops the run itself. Start it before the paid step and keep it running until the step is over.
+stops the run itself. It can also stop the run at a set time (a deadline), and run your own stop
+commands for paid things outside Modal, such as rented machines. Start it before the paid step and
+keep it running until the step is over.
 
 ```sh
 python selfhost/modal/watchdog.py --config spend-watch.json          # watch until Ctrl+C
@@ -157,7 +159,11 @@ python selfhost/modal/watchdog.py --config spend-watch.json --once   # one check
   "apps": [ { "match": "exact:factory-qwen4-0123456789ab", "usdPerHour": 10.33 },
             { "match": "prefix:p1-qwen4", "usdPerHour": 10.78 } ],
   "ledger": "/abs/spend.jsonl", "state": "/abs/spend-state.json", "intervalS": 30, "billingEveryS": 600,
-  "stopLocal": { "dockerContainers": ["runner"], "pidFiles": ["/abs/router.pid"] } }
+  "countFrom": "earliest", "startAllowanceS": 30, "deadlineFile": "/abs/deadline.json",
+  "stopLocal": { "dockerContainers": ["runner"], "pidFiles": ["/abs/router.pid"],
+                 "commands": [ { "name": "workers", "argv": ["/abs/stop-workers", "--all"],
+                                 "confirmArgv": ["/abs/stop-workers", "--all", "--check"],
+                                 "timeoutS": 300, "reasons": ["limit", "deadline"] } ] } }
 ```
 
 - `apps` names the apps to watch: `exact:<app name>`, or `prefix:<text>` with at least 4
@@ -166,33 +172,88 @@ python selfhost/modal/watchdog.py --config spend-watch.json --once   # one check
   `selfhost/bench` (one B300, 16 CPU cores, 128 GiB) it is the GPU plus 16 cores plus 128 GiB at
   the prices in `selfhost/modal/prices.json`, about 10.78. A rule that covers both (such as
   `prefix:p1-qwen4` for a deployment made with `--prefix p1` and a bench run named `p1-qwen4-...`)
-  takes the higher price. Paths must be absolute. Unknown fields are refused, so a misspelt limit
-  cannot pass unnoticed.
+  takes the higher price. Paths must be absolute. `limitUsd`, `warnUsd`, `since`, `apps`, `ledger`
+  and `state` are required; the rest is optional. Unknown fields are refused, also inside
+  `stopLocal` and each command, so a misspelt limit cannot pass unnoticed.
 - Every `intervalS` seconds it reads `modal container list` and `modal app list`, and counts each
-  container of a watched app from the start time Modal gives. Every `billingEveryS` seconds it
-  reads `modal billing report` for the complete hours since `since`. For each complete hour the
-  total takes the higher of the two counts, and after that its own count.
+  container of a watched app at its app's price. Every `billingEveryS` seconds it reads
+  `modal billing report` for the complete hours since `since`. For each complete hour the total
+  takes the higher of the two counts, and after that its own count.
+- When a container starts to count, `countFrom` decides. Modal bills a container from the moment it
+  is created, but shows its start time only once it runs ("Pending" until then). With
+  `"earliest"` (the default) a container counts from the earlier of the first check that listed
+  it, Pending or not, and the start time Modal reports. With `"start"` (the older rule) it counts
+  from Modal's start time only, so a Pending container costs nothing until it starts. With
+  `"earliest"`, Pending containers count in the total; under both rules they count in the
+  look-ahead below.
+- `startAllowanceS` (0 to 600 seconds, default 0) covers the time between a container's creation
+  and the first check that lists it, which the watchdog cannot see: it is added once to every
+  container, so its count starts that much earlier. A value near `intervalS` covers the gap.
 - The state file keeps every container it has seen, so a restarted watchdog goes on with the same
-  total. The ledger gets one JSON line per check (totals, running containers, action).
+  total. Each container keeps `firstSeenAt`, `modalStartedAt` (null while Pending), `startedAt`
+  (when it starts to cost) and the rule it is counted by, so a later change of `countFrom` or
+  `startAllowanceS` never changes containers already counted. State files written before
+  `countFrom` existed (no `modalStartedAt`) load and go on by the `"start"` rule. The ledger gets one
+  JSON line per check (totals, running containers, the deadline that applies, action).
 - At `warnUsd` it prints one warning. When the total, plus what the running containers would add
-  in one more check and one more minute, reaches `limitUsd`, it stops the run: `modal app stop` for
-  every watched app, `docker stop` for the listed containers, and it ends the processes named in the
-  pid files (not a process that started after its pid file was written: that is another process
-  that got the same number). Then it checks every 15 seconds, for up to 5 minutes, that everything
-  is stopped, and exits with code 3 once it is. If it cannot read the container list for 5 minutes
-  in a row, it stops the run the same way and exits with code 4 once everything is stopped. Bad
-  config or state: exit code 1.
-- It exits with 3 or 4 only once Modal shows everything stopped. If the stop cannot be confirmed
-  (Modal refuses it, cannot be read, or the stop itself fails), it prints an error and keeps
-  running. A stop that is not confirmed has already kept trying for 5 minutes; the watchdog then
-  waits `intervalS` and runs the whole stop again while the limit, or the unreadable container
-  list, still holds (also when a check itself fails), so a new try starts about every 5.5 minutes.
-  Every try goes to the ledger and to `stops` in the state file, until a stop is confirmed. Stop
-  the apps by hand meanwhile; Ctrl+C still ends it (exit code 0).
-- A last entry in the state's `stops` with `confirmed: false` means the limit (or fail-closed) was
-  reached and the stop is not confirmed: start nothing paid, even while the watchdog still checks
-  and `lastCheckAt` stays fresh. A script that checks the watchdog before a paid step must read
-  `stops` too, not only `lastCheckAt`.
+  in one more check and one more minute, reaches `limitUsd`, it stops the run with the reason
+  `limit` and exits with code 3 once the stop is confirmed.
+- **Deadline.** `stopAtUtc` (an ISO time with a time zone) and `deadlineFile` (an absolute path,
+  not the ledger or the state) set a time at which it stops the run with the reason `deadline`
+  and exits with code 5 once the stop is confirmed. The earlier of the two applies. The file holds
+  `{"schema": "factory.watchdog-deadline/1", "stopAtUtc": "<ISO time>"}` and is read again at every
+  check, so another program (for example the one that starts the paid run) can set, move and clear
+  the deadline without restarting the watchdog. Write it to a new file and rename that over the old
+  one, so the watchdog never reads half a file. A missing file means no deadline from it, also when
+  a value was read before: removing the file clears its deadline. A file it cannot read or
+  understand is logged at every check and the last good value stays. When the limit and the
+  deadline both hold at one check, the stop is a limit stop.
+- **A stop**, whatever its reason, runs these steps in order: `modal app stop` for every watched
+  app, `docker stop` for the listed containers, then it ends the processes named in the pid files
+  (not a process that started after its pid file was written: that is another process that got the
+  same number), and last it runs the commands of `stopLocal.commands`, in list order. It then checks
+  every 15 seconds, for up to 5 minutes, that everything is stopped.
+- **Stop commands** (`stopLocal.commands`) stop paid things the watchdog cannot see. Each needs
+  `name` (letters, digits, dots, dashes and underscores, each name once), `argv` and `confirmArgv`
+  (lists of strings whose first word is the program's absolute path) and `timeoutS` (1 to 3600
+  seconds). `reasons` (optional) lists the stop reasons the command runs for, some of `limit`,
+  `deadline` and `fail-closed`, each once (default all three). A command whose `reasons` leave out
+  the stop's reason is not run and plays no part in the confirmation (`skipped` in the report).
+  So a command whose `reasons` leave out `fail-closed` (as in the example above) does not run
+  when Modal cannot be read; what it would stop goes on until its own limits end it.
+  A command runs without a shell and with no input; at `timeoutS` it is ended together with every
+  process it started, and that run counts as failed. One failing command never skips the next.
+  The commands run in the background, one after another, while Modal is read every 15 seconds and
+  what it still shows is stopped again, so a slow command never holds back a Modal stop. Once every
+  command has run, its check `confirmArgv` runs; exit code 0 means "all stopped". Where a check
+  fails, that command runs again and is checked again every 15 seconds. The report (`commands`)
+  lists every run with its name, step, exit code, seconds and the end of its output, with anything
+  that looks like a key masked; `remainingCommands` names the commands whose check still fails.
+  `factory fly-jobs stop-all` with its `--check` form is such a pair (see WORKFLOWS.md,
+  "Disposable job machines").
+- A stop is confirmed only when Modal shows everything stopped and the check of every command that
+  ran exits 0. If it cannot read the container list for 5 minutes in a row (or a check keeps
+  failing that long), it stops the run the same way with the reason `fail-closed` and exits with code 4 once everything is stopped. Bad
+  config or state: exit code 1. Ctrl+C ends it with code 0.
+- It exits with 3, 4 or 5 only once the stop is confirmed. If the stop cannot be confirmed (Modal
+  refuses it, cannot be read, the stop itself fails, or a command's check keeps failing), it prints
+  an error and keeps running. A stop that is not confirmed has already kept trying for 5 minutes;
+  the watchdog then waits `intervalS` and runs the whole stop again while its reason still holds
+  (also when a check itself fails), so a new try starts about every 5.5 minutes. While a command's
+  check still failed at the end of the last stop, the stop is tried again at every check even when
+  its reason no longer holds, because what the command stops may still run. Every try goes to the
+  ledger and to `stops` in the state file, until a stop is confirmed. Stop the apps by hand
+  meanwhile.
+- A last entry in the state's `stops` with `confirmed: false` means a stop was needed and is not
+  confirmed: start nothing paid, even while the watchdog still checks and `lastCheckAt` stays
+  fresh. A script that checks the watchdog before a paid step must read `stops` too, not only
+  `lastCheckAt`. A stop still being tried again lives only in the running watchdog: after a restart,
+  check the last `stops` entry and, if it is not confirmed, run the commands it names under
+  `remainingCommands` by hand.
+- `--once` makes one check and prints one JSON line. It updates the state and the ledger and asks
+  for a fresh billing report, but it never stops anything and never runs a command: it exits with
+  code 3 when the limit is reached and 5 when the deadline has passed, so a script can use it as a
+  "may I start?" check.
 - It uses the active Modal profile, like `factory-selfhost`. Set `MODAL_PROFILE` to the profile of
   the deployment and check `modalProfile` in the first line it prints. A name given with `exact:`
   that no app has means that nothing is watched: the first check prints a warning, and every ledger
@@ -200,9 +261,10 @@ python selfhost/modal/watchdog.py --config spend-watch.json --once   # one check
 - Once the limit is reached, starting it again with the same state file stops the run again at
   once. To go on, raise `limitUsd` on purpose.
 - What it does not count: storage, data transfer, image builds, discounts and credits (list prices
-  only). Spending goes on for a short time while Modal stops the containers, so keep a margin
-  between `limitUsd` and what you can afford. `modal app stop` is permanent: a stopped deployment
-  needs a new deploy.
+  only), and whatever the stop commands stop. Spending goes on for a short time while Modal stops
+  the containers, so keep a margin between `limitUsd` and what you can afford. `modal app stop` is
+  permanent: a stopped deployment needs a new deploy. The module notes at the top of `watchdog.py`
+  give the full rules and limits.
 
 ## Checking a setting for garbled answers
 

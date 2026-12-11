@@ -355,24 +355,32 @@ gives a harness the pieces it needs to pick one result fairly:
 - rank the attempts and pick one whole attempt (`select`),
 - seal the pick in a tamper-evident log before anyone grades it (`seal`, `seal-verify`),
 - decide whether to start more attempts or stop (`next`, `stuck`),
-- ask a model which of two close attempts looks better (`judge-prompt`, `judge-score`; not yet tried on a real model).
+- ask a model which of two close attempts looks better (`judge-prompt`,
+  `judge-request`, `judge-score`, `judge-combine`; not yet tried on a real model).
 
 FACTORY does not run the agents here. Your harness runs them, collects their
 committed changes as patch files, runs the checks, and calls these commands.
 To send every model call of one attempt to the same GPU and keep a record of
 them, run `factory router` (see [Model router](#model-router-experimental)).
+To give each task a short-lived machine of its own, see
+[Disposable job machines](#disposable-job-machines-experimental).
 
 **Experimental.** The command, its subcommands and the `factory.swarm.*/1`
-formats may change in a minor release. A changed format gets a new id (for
-example `factory.swarm.selection/2`), so old readers fail clearly instead of
-reading it wrong. The JavaScript functions behind the command are not part of
+formats may change in a minor release. A format id names the shape of a
+record, not the meaning of every field: new fields can be added, and a rule
+can change what a field means or what a default asks for, without a new id
+(for example `brokeRule` under `strip/2`, or the judge's default request,
+which now holds a thinking step). Such a change moves the rule version
+instead (for example `select/1` to `select/2`), so a reader must check the
+rule versions (`rules` in `factory swarm info` and in the records that carry
+it), not only the format id. The JavaScript functions behind the command are not part of
 the SDK yet. Run `factory swarm info` to see which versions you have.
 
 ### Calling it
 
 ```
 factory swarm info
-factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck|judge-prompt|judge-score> <JSON | @file | ->
+factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck|judge-prompt|judge-request|judge-score|judge-combine> <JSON | @file | ->
 ```
 
 - The request is one JSON value: written on the command line (up to 1 MiB),
@@ -390,7 +398,7 @@ factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck|j
 
 | Subcommand | Request | Result |
 |---|---|---|
-| `info` | none | `factory.swarm.info/1`: `package`, `version`, `formats`, `rules`, `strategies` (`[{id, brief}]`), `writerBrief` |
+| `info` | none | `factory.swarm.info/1`: `package`, `version`, `formats`, `rules`, `strategies` (`[{id, brief}]`), `writerBrief`, `writerTestLimit` (how many tests of a writer's list are run), `plainStrategy` (the strategy of a plain attempt, `repeat`) |
 | `strip` | `{patchPath, outPath, keep?}` | `factory.swarm.strip/1`; the kept patch is written to `outPath` |
 | `fingerprint` | `{references: [{label, patchPath}], instructionPath?, originalPath?, outPath}` | `factory.swarm.fingerprint-result/1` (counts only); the fingerprints go to `outPath` |
 | `leak-check` | `{fingerprintsPath, items: [{id, patchPath, commands?}]}` | `factory.swarm.leaks/1` |
@@ -399,8 +407,15 @@ factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck|j
 | `seal-verify` | `{logPath, expect?}` | `factory.swarm.seal-check/1` (exit 0 even when `ok` is false) |
 | `next` | `factory.swarm.state/1` | `factory.swarm.decision/1` |
 | `stuck` | `factory.swarm.turns/1` | `factory.swarm.stuck/1` |
-| `judge-prompt` | `{taskPath, firstPatchPath, secondPatchPath, maxPatchChars?}` | `factory.swarm.judge-prompt/1` |
+| `judge-prompt` | `{taskPath, firstPatchPath, secondPatchPath, maxPatchChars?, splitTestsPath?, thinking?}` | `factory.swarm.judge-prompt/1` |
+| `judge-request` | `{step, promptPath, model, ...}` (`step` is `think` or `answer`) | `factory.swarm.judge-request/1`: `rules`, `body` |
 | `judge-score` | `{topLogprobs}` | `factory.swarm.judge-score/1` |
+| `judge-combine` | `{first: {topLogprobs}, second: {topLogprobs}}` | `factory.swarm.judge-combine/1`: `rules`, `s`, `pX`, `bias`, `consistent`, `ok`, `mass` |
+
+`info` also names the rule versions in use. This release says
+`rules: {strip: 'strip/2', leak: 'leak/2', select: 'select/2', bestOfK: 'best-of-k/2', judge: 'judge/2'}`.
+The format ids stay at `/1`: the fields described below were added to them,
+and a reader tells old and new results apart by the rule versions.
 
 Error codes: `SWARM_USAGE` (wrong subcommand or arguments), `SWARM_BAD_INPUT`
 (a value has the wrong type or range), `SWARM_BAD_JSON`, `SWARM_INPUT_TOO_LARGE`,
@@ -427,12 +442,40 @@ test runner settings (`conftest.py`, `jest.config.js`, ...) and CI files
 (`.github/`, ...) are never kept. A copied file counts by its new path only,
 because a copy leaves the old file as it was. The result lists every file with
 its class and whether it was kept.
-`brokeRule` is true when a dropped change edits, deletes or renames a file that
-already exists (for an attempt, a test file; for a writer, any file), or touches
-runner or CI settings at all. New files that are dropped do not count: good
-attempts write their own tests. Shared files such as `package.json` or
-`pyproject.toml` are kept byte for byte; when their changed lines touch test
-settings, the result gets the flag `test-settings-in-shared-file`. `out` gives
+
+The rules are `strip/2`. `brokeRule` is true when a dropped change takes away
+or changes a line of a test file that already exists (a removed or changed
+line, a deleted, renamed or mode-changed test file, or a changed binary test
+file), or touches runner or CI settings at all, new files included. Lines
+added to an existing test file and new test files do not count: good attempts
+write their own tests, and all of them are stripped before every check. For
+test writers, any change to an existing file counts. Each file in the result
+says how many lines it adds and removes (`lines`), whether it breaks the rule
+(`breaks`) and why (`why`). Which lines are kept does not depend on the rule
+version: the kept patch is the same, byte for byte, as under `strip/1`.
+
+- `lines` is `{added, removed}` for a text block and null for a binary or a
+  mode-only block. A changed line shows in a git patch as one removed and one
+  added line, so it counts as removed.
+- One case is not a removal: when the old file had no final newline, git
+  shows its last line as removed (followed by `\ No newline at end of file`)
+  and added again with the newline, before the appended lines. That pair
+  counts as neither removed nor added. In a file with Windows line ends the
+  line comes back with its carriage return, which counts the same way.
+- `breaks` is true for every file that breaks the rule, and `brokeRule` is
+  true when any file does. Kept files never break it, and neither does a new
+  `.factory/writer-tests.json` in an attempt (it is dropped).
+- `why` is null when the file does not break the rule, else one of:
+  `runner-config` (runner settings such as `conftest.py` or `pytest.ini`, also
+  a new file or added lines), `build-server` (CI files such as `.github/`,
+  also new), `deleted-test`, `renamed-test`, `test-mode-change` (the file mode
+  changed, with or without content changes), `binary-test-change`,
+  `removed-or-changed-test-lines` and, for test writers only,
+  `changed-existing-file`.
+
+Shared files such as `package.json` or `pyproject.toml` are kept byte for
+byte and never break the rule; when their changed lines touch test settings,
+the result gets the flag `test-settings-in-shared-file`. `out` gives
 `{path, sha256, bytes}` of the kept patch.
 
 ```
@@ -504,7 +547,7 @@ reference `{sha256, bytes, treeId, commitId}`, `brokeRule`, the leak verdict,
 whether it applies, its build run, old test runs and writer test rounds.
 Grades and self-reports have no place in it.
 
-The picker is one pure function with fixed rules (`select/1`):
+The picker is one pure function with fixed rules (`select/2`):
 
 1. Attempts with no change, a change that does not apply, or a leak are left out.
 2. A writer test counts only if it fails 3 of 3 times on the original code,
@@ -515,13 +558,53 @@ The picker is one pure function with fixed rules (`select/1`):
    tests and new failures, inside a tier: breaking the strip rule or not
    building moves it down a tier.
 4. Ties are broken by the size of the group of attempts that behave the same,
-   then by a hash of the seed and the attempt id. Input order never matters.
+   then by the smaller change (fewer bytes in the stripped patch), then by a
+   hash of the seed and the attempt id. Input order never matters. `ties`
+   lists every tie the order broke and `tieBreak` says how the pick won a tie
+   against the runner-up (null when there was none). `decidedBy` names what
+   put the pick first, and `tieSet` lists the attempts the hash chose among.
+   When a tie-break chose between attempts that behave differently on the
+   checks, confidence is at most medium.
 
 `factory.swarm.selection/1` gives the `pick` and `runnerUp`, the `margin`, a
 `confidence` (`high`, `medium`, `low`), `fallback` when the pick does not pass
 every check, the full `ranking` with plain reasons, and two digests:
 `inputDigest` and `decisionDigest`. The same input always gives the same
-`decisionDigest`.
+`decisionDigest`, and it covers every field below, so a seal of the pick
+also commits to how the pick won. `rule` holds the rule set itself, with
+`tieOrder: ['rankValue', 'groupSize', 'patchBytes', 'tieHash']`.
+
+- Each `ranking` entry has `rankValue` (the score, minus 100000 for each tier
+  down), `groupSize`, `patchBytes` (the size of the stripped patch, or null
+  for an attempt left out without a patch) and `tieHash`.
+- `decidedBy` says what put the pick above the runner-up: `only-candidate`
+  (no runner-up), `tier` (their rank values differ by at least one tier
+  step, 100000), `score` (they differ by less), `group-size`,
+  `smaller-change`, `seeded-hash`, or `judge` (the judge changed the order).
+  It is null only when there is no pick.
+- `tieSet` lists the ids of the attempts that equal the pick on rank value,
+  group size and change size, the pick included, sorted by id: the attempts
+  the hash chose among. It holds only the pick when the hash decided nothing,
+  and it is empty when there is no pick.
+- `ties` lists every pair of neighbours with the same rank value, top to
+  bottom, in the order the checks and tie-breaks gave (before the judge):
+  `{above, below, decidedBy}`, where `decidedBy` is `group-size`,
+  `smaller-change` or `seeded-hash`. It is empty when nothing tied.
+- `tieBreak` is `{pick, runnerUp, decidedBy, sameGroup, groupSize, patchBytes,
+  tieHash}` when the pick and the runner-up have the same rank value and the
+  judge did not change the order; the last three each give the pick's value
+  and the runner-up's, and `sameGroup` says whether both behave the same on
+  the checks. Otherwise it is null. `margin` is 0 for such a tie, null
+  without a runner-up, and below 0 only when the judge changed the order.
+- The upper attempt of each tie gets one more reason line that says how the
+  tie was decided, for example "It ties with a4 on score and group size and
+  has the smaller change (26762 bytes against 35849)."
+- Confidence: a pick won by `smaller-change` or `seeded-hash` against a
+  runner-up that behaves differently (`sameGroup` false) is at most medium,
+  with the reason line "Confidence is at most medium because a tie-break
+  chose between attempts that behave differently on the checks." Inside one
+  group the checks cannot tell the attempts apart, so a pick with a mate in
+  its own group can still be `high`.
 
 ### Seal: `seal` and `seal-verify`
 
@@ -534,8 +617,15 @@ reordering shows. There are three kinds:
   different pick is refused. The same holds for a repeated `commit` or `abort`.
   `head` is always the last record of the log at the time of the call, so it
   moves on once other records were added. A pick names the rule versions in
-  use (`rules`, the same as `factory swarm info` shows); a log whose older
-  picks name older versions still verifies.
+  use (`rules`, the same as `factory swarm info` shows), except that
+  `rules.select` names the picker version the selection itself was made
+  with (its `rule.version`). A selection must hold exactly the fields of its
+  picker version: `select/2` adds `decidedBy`, `tieSet`, `ties` and
+  `tieBreak` to those of `select/1`; any other version is refused with
+  `SWARM_SCHEMA`. The sealed pick record itself has the same fields for both
+  versions (the tie shows in its reasons), and a log that mixes `select/1`
+  and `select/2` picks, or whose older picks name other older versions,
+  still verifies.
 - `commit` (with `body: {pickSeq, pickDigest, commitId, treeId, collectedPatchSha256}`):
   accepted only when every value equals the pick.
 - `abort` (with `body: {pickSeq, code, message}`): the run stopped and nothing was delivered.
@@ -582,6 +672,51 @@ only when the picker is in doubt and there is time left. A machine failure
 gets one restart that does not count. The run stops at once when the budget is
 spent or the deadline has passed, and the decision then says `incomplete`.
 
+The rules are `best-of-k/2`. Every attempt item in a decision is
+`{id, kind, strategy, brief, wave, capMs}`. `kind` is `plain` exactly when the
+brief is empty (the strategy `repeat`: only the agent's own prompt and the
+task text), else `briefed`. A restart keeps the strategy, brief and kind of
+the attempt it replaces. Test writer items have no `kind`.
+
+**A fixed pool of attempts.** `pool: {plain, briefed}` in the state (optional;
+left out or null means no pool) splits the first wave into plain and briefed
+attempts, for example to compare plain attempts with briefed ones on the same
+task:
+
+- Both are whole numbers of 0 or more, together at least 1, `briefed` at most
+  10 (one for each strategy other than `repeat`), and together exactly the
+  first wave's size for the effort and checks in the state (8 at effort
+  `high` without a strong check). Anything else is refused with
+  `SWARM_SCHEMA`, for example "state.pool must add up to the first wave's
+  size (8 at effort high without a strong check)." Send the same pool on every
+  call.
+- The start lays the kinds out in turns, plain first: `a1` plain, `a2`
+  briefed, `a3` plain, and so on; the rest of the larger kind comes at the
+  end. Plain attempts get the strategy `repeat` and an empty brief. Briefed
+  attempts get different strategies, drawn with the seed, never `repeat`.
+  Test writers start as without a pool.
+- A pool is the whole run: no doubt wave ever starts. Restarts after machine
+  failures still come first, and the stops `agreement`, `give-up`, `no-doubt`
+  and `max-attempts` still apply. Where a doubt wave would otherwise start,
+  the run stops with the reason `pool-done` (a plain stop, not
+  `incomplete`), before the `no-time` rule. An attempt lost to machine
+  failures twice leaves its place empty instead of starting a new attempt.
+- The JavaScript function `pickStrategies` takes `exclude`, a list of
+  strategy ids it never returns (unknown ids are ignored); the pool uses it to
+  leave out `repeat`. Without `exclude` it gives the same strategies as
+  before.
+
+Strategies are drawn with equal chances unless the state's `strategyStats`
+(from `seal-verify`) counts 30 or more tasks; then strategies with more
+unique solves get more weight. Leave `strategyStats` out of the state to
+keep equal chances on every task.
+
+**Test writers.** The writer brief (`writerBrief` in `info`) still begins
+with "You write tests only." and asks for at most 50 tests in
+`.factory/writer-tests.json`, the edge cases the task names first, then the
+main behaviour. A harness runs only the first 50 tests of a writer's list
+(`writerTestLimit` in `info`) and should not drop a writer for listing more.
+
 `stuck` reads the agent's turns (`factory.swarm.turns/1`) and says whether it
 is stuck: the same command 3 times in a row, no file changed in 15 turns, or
 more than 80% of the context window used. `noChangeTurns` (optional, a whole
@@ -589,30 +724,102 @@ number) sets another limit for the no-change rule, and `0` turns that rule
 off: real agents can read code for many turns before their first edit, and
 run tests for many turns after their last.
 
-### Judge: `judge-prompt` and `judge-score`
+### Judge: `judge-prompt`, `judge-request`, `judge-score` and `judge-combine`
 
 **Experimental, and not yet tried on a real model.** When the tests cannot
 tell the best attempts apart, a model can be asked which of two changes more
 likely does the task and passes the project's tests. FACTORY writes the
-question and reads the answer; your harness sends the question to the model.
+question and the request bodies and reads the answers; your harness sends the
+requests to the model.
+
+The rules are `judge/2`: by default the judge thinks briefly before it
+answers, it can be shown which tests split the two changes, and both orders
+of a pair are combined into one score. For one pair of attempts x and y:
+
+1. Build two prompts with `judge-prompt`: one with x as the first change and
+   one with y first.
+2. For each prompt, send the thinking request (`judge-request` with step
+   `think`), then the answer request (`judge-request` with step `answer`)
+   that carries the thought.
+3. Give both answers to `judge-combine`, which scores each one and combines
+   the two orders.
+
+The judge needs no grade, so it can run offline: after the picks are sealed,
+from inputs saved before any grading, with its votes kept as a record next
+to the sealed pick. Votes only change a pick when you give them to `select`
+(see the last point below).
 
 - `judge-prompt` reads the task text and two patch files (git patches, for
   example the kept patches from `strip`) and returns
-  `factory.swarm.judge-prompt/1`: `messages` (one system and one user message)
-  and `request`, the settings to send with them (`max_tokens: 1`,
-  `temperature: 0`, `logprobs: true`, `top_logprobs: 20` and
-  `chat_template_kwargs: {enable_thinking: false}`). Add `model` and send both
-  as one Chat Completions request. Each patch file must be a git patch (or
-  empty): text before the first `diff --git` line fails with
-  `SWARM_PATCH_HEADER`.
+  `factory.swarm.judge-prompt/1`: `rules`, `messages` (one system and one
+  user message) and `request`, the settings to send with them. Each patch file
+  must be a git patch (or empty): text before the first `diff --git` line
+  fails with `SWARM_PATCH_HEADER`.
+- `thinking` (default true) asks the judge to think briefly, then answer with
+  one letter. `request` then holds the thinking step's settings
+  (`max_tokens: 768`, `temperature: 0`, `stop: ['</think>']`,
+  `chat_template_kwargs: {enable_thinking: true}`). With `thinking: false` the
+  system text asks for the letter at once, and `request` holds the one-token
+  settings (`max_tokens: 1`, `temperature: 0`, `logprobs: true`,
+  `top_logprobs: 20`, `chat_template_kwargs: {enable_thinking: false}`).
+  A one-step judge (the judge/1 way) needs `thinking: false`: with the
+  default, `request` asks for a thinking step, which gives no answer letter
+  to score.
 - The question is neutral. It holds the task and the two changes, called
-  "Change A" and "Change B", and nothing else: no attempt ids, strategy names,
-  claims or test results. Unknown request fields are refused, so none of these
-  can slip in. A binary file shows as one line. A change longer than
-  `maxPatchChars` (default 120,000 characters) is cut at a line end, with a
-  note that says how much was left out.
-- Ask for both orders of every pair (A then B, and B then A), so a habit of
-  preferring the first change cancels out.
+  "Change A" and "Change B", and, only when you give them, the tests that
+  split the two changes: no attempt ids, writer or strategy names, claims or
+  grades. Unknown request fields are refused, so none of these can slip in.
+  One fence (a run of backticks longer than any inside the text) wraps every
+  block, so both orders of a pair share it. A binary file shows as one line.
+  A change longer than `maxPatchChars` (default 20,000 characters) is cut at
+  a line end, with a note that says how much was left out.
+- `splitTestsPath` (optional) names a JSON file with a list of the tests that
+  pass on one change and fail on the other: `[{id, first, second}]`, where
+  `first` and `second` are `pass` or `fail` for the change shown first and
+  second (swap them for the other order). They are shown after Change B under
+  "Tests that split the two changes", one line `<id>: A pass / B fail` per
+  test, sorted by id, at most 30 lines: with more than 30 tests, the first
+  29 lines show whole groups of tests that share an id (a group is shown whole
+  or not at all, so both orders show the same tests) and one note line counts
+  the rest. An empty list shows the fixed line "No test splits the two
+  changes."; without `splitTestsPath` there is no such block. An id is the
+  test's own id: an id that starts with a writer or an attempt and a colon,
+  such as `w1:` in the selection's list of writer tests, is refused, so give
+  the part after the colon. An entry whose two results are the same is
+  refused.
+- `judge-request` builds one request body from a saved `judge-prompt` output
+  (`promptPath`) and returns `factory.swarm.judge-request/1`: `rules` and
+  `body`. Add nothing; send `body` as one Chat Completions request. A field
+  that belongs to the other step is refused, and so is a prompt of the other
+  kind (built with or without thinking).
+  - Step `think` (`{step: 'think', promptPath, model, thinkTokens?, thinking?}`,
+    where `thinking` may only be true): the body lets the model think for up
+    to `thinkTokens` tokens (default 768) and stops at `</think>`:
+    `{model, messages, chat_template_kwargs: {enable_thinking: true},
+    max_tokens, temperature: 0, stop: ['</think>']}`. Take the thought from
+    the answer's reasoning text (`choices[0].message.reasoning_content` on a
+    server with a reasoning parser, else `reasoning`, else `content` without
+    a leading `<think>`). The thought was cut at its cap when `finish_reason`
+    is `length`.
+  - Step `answer` (`{step: 'answer', promptPath, model, thought?, cut?,
+    thinking?, answerPrefix?}`): the body adds one assistant message that
+    already holds `<think>`, the thought, `</think>` and the start of the
+    answer, `Answer: Change`, and asks the model to go on with exactly one
+    token: `continue_final_message: true`, `add_generation_prompt: false`,
+    `max_tokens: 1`, `temperature: 0`, `logprobs: true`, `top_logprobs: 20`,
+    `chat_template_kwargs: {enable_thinking}`. So the next token is the
+    letter. `thought` is the text of the thought from the think step (default
+    empty), and `cut` (default false) says it was cut at its cap; then the
+    fixed line "Considering the limited time by the user, I have to give the
+    solution based on the thinking directly now." closes the thought. A
+    thought that holds `</think>` is refused.
+    `answerPrefix` is `Answer: Change` (the default) or `Answer: Change ` with
+    a space at the end: models split the letter from the text in different
+    ways, so try both once on your model and keep the one that puts more of
+    the answer on A or B. For a prompt built with `thinking: false` this is
+    the only step: send it with `thinking: false` and no thought.
+  - A long thought can be passed with `@file` or `-` (a request on the
+    command line holds at most 1 MiB).
 - `judge-score` reads `{topLogprobs}`: the `{token, logprob}` list of the
   first answer token (`choices[0].logprobs.content[0].top_logprobs` in a Chat
   Completions answer). It adds up the chances of "A" and of "B" (spaces, one
@@ -621,6 +828,19 @@ question and reads the answer; your harness sends the question to the model.
   `pFirst` (the chance for Change A, rounded to thousandths), `mass` (how much
   of the answer went to A or B) and `ok` (true when `mass` is at least 0.5).
   When neither letter shows up, `pFirst` is 0.5 and `ok` is false.
+- `judge-combine` reads both answers of one pair: `first` is the answer with
+  x shown first and `second` the answer with y shown first, each
+  `{topLogprobs}`. It scores each answer as `judge-score` does and returns
+  `factory.swarm.judge-combine/1`: `s`, x's score in log-odds (above 0 means
+  x looks better), `pX` (the chance that x is the better change), `bias`
+  (the lean towards whichever change is shown first, which cancels out of
+  `s`, so a habit of preferring one position does not decide), `consistent`
+  (true when both orders prefer the same change; also true when both answers
+  are exactly even between A and B, for example when neither letter shows up,
+  and such pairs usually have `ok` false), `mass` (both answers'
+  masses) and `ok` (true when both masses are at least 0.5). Each chance is
+  kept between 0.001 and 0.999 first, so the numbers stay finite. Leave out
+  pairs whose `ok` is false.
 - Give the answers to `select` as `judge: {enabled: true, votes: [{first,
   second, pFirst}]}` in `factory.swarm.candidates/1`, where `first` is the
   attempt shown as Change A. Leave out answers whose `ok` is false. Only the
@@ -630,8 +850,11 @@ question and reads the answer; your harness sends the question to the model.
   The result's `judge` field says whether the judge changed the order.
 
 ```
-factory swarm judge-prompt '{"taskPath":"task.md","firstPatchPath":"a1.kept.patch","secondPatchPath":"a2.kept.patch"}'
+factory swarm judge-prompt '{"taskPath":"task.md","firstPatchPath":"a1.kept.patch","secondPatchPath":"a2.kept.patch","splitTestsPath":"split-a1-a2.json"}' > prompt-a1-a2.json
+factory swarm judge-request '{"step":"think","promptPath":"prompt-a1-a2.json","model":"<model>"}'
+factory swarm judge-request @answer-request.json
 factory swarm judge-score '{"topLogprobs":[{"token":"A","logprob":-0.11},{"token":"B","logprob":-2.3}]}'
+factory swarm judge-combine @both-orders.json
 ```
 
 ## Model router (experimental)
@@ -732,3 +955,232 @@ full prompts and answers, so keep them as private as the code itself.
 To rebuild whole requests from the request log, for example to send the same
 conversations to another server setting, use `selfhost/bench/replay_corpus.py`
 (see [selfhost/README.md](selfhost/README.md)).
+
+## Disposable job machines (experimental)
+
+`factory fly-jobs` and the module `src/cloud-lite/job-machines.mjs` give each
+job (for example one task of a best-of-k run) a short-lived machine of its
+own on Fly.io, with its own volume, and delete both again when the job is
+done. Every call that creates or deletes something is written to a private
+journal first, so a crash never leaves a machine nobody knows about. A
+`docker` backend runs the same plan on your own Docker, for rehearsals
+before anything is paid for.
+
+**Experimental.** The command, the module and their formats may change in a
+minor release; a changed format gets a new id. The module is not part of the
+SDK.
+
+**An app pattern is required.** Every command and every module call names one
+Fly app and a pattern the app must match, and nothing outside that app is
+ever touched. There is no default pattern. The pattern is a regular
+expression that starts with `^` and ends with `$`, so it matches whole app
+names only: `^tmp-` alone would also match `tmp-website` and is refused. Pick
+a pattern that only your throwaway apps match, for example
+`'^tmp-[a-z0-9-]+$'`. An app that does not match is refused before any call.
+
+### The command
+
+```
+factory fly-jobs <ensure-app|list|sweep|stop-all|meter> --app <name> --app-pattern <regex> [options]
+```
+
+| Command | What it does |
+|---|---|
+| `ensure-app` | Creates the app with `flyctl apps create <app> --org <org>`, only when Fly does not know it yet. |
+| `list` | The machines and volumes of the app, or of one run with `--run`. |
+| `sweep` | Deletes machines that are more than 10 minutes past their deadline (`factory.deadline`) and volumes that no machine has used for at least 10 minutes. `--dry-run` only reports. `--older-than-s N` only narrows a sweep: it skips anything younger than N seconds, and it never deletes a machine by age alone. Exit code 1 when something could not be deleted. |
+| `stop-all` | Deletes every machine and volume of the app (or of `--run`) and exits 0 only when nothing is left, 1 otherwise. With `--check` it deletes nothing: exit 0 when nothing is left, 1 otherwise. The pair makes a stop command and its check for the spend watchdog (see [selfhost/README.md](selfhost/README.md), "Spend watchdog"). |
+| `meter` | The cost so far, from a prices file (`--prices`, below): every machine and volume of the app that the journal knows (it lists the app first), or only those of `--run`. |
+
+Options:
+
+- `--org <org>`: the Fly organization (default `personal`).
+- `--run <id>`: one run only. Without `--run` a command covers the whole app;
+  `--all` says the same and cannot be combined with `--run`. With `--run`,
+  volumes no machine uses whose names start with the run id (dashes as
+  underscores) and `_` count as the run's, so a stop finds them even without
+  the run's journal. Pick run ids that are never another run id plus a dash
+  (not `run-1` next to `run-1-b`): otherwise stopping one run may delete
+  the other run's unused volumes, also a new one that run is about to attach.
+- `--directory <absolute folder>`: the journal folder. Give the run's own
+  folder, so that a `sweep` or `stop-all` finishes the deletions left open
+  there; unfinished creates are left to the run itself, which may still be
+  waiting for them. Without `--directory` a temporary folder is used and
+  removed afterwards.
+- `--flujo-cloud <absolute folder>`: run flyctl through flujo-cloud's runner.
+  That runner hides flyctl's output when it fails; only the exit code comes
+  through.
+- `--json`: one JSON line `factory.fly-jobs/1` `{schema, command, app, run,
+  result}` instead of plain text.
+- `FACTORY_FLY_JOBS_APP_PATTERN` may give the pattern instead of
+  `--app-pattern`.
+
+Exit codes: 0 done; 1 a provider error (one line `{"code": "...", "message":
+"..."}` on standard error) or something left that should be gone; 2 a usage
+error or a refused app (Fly is not called), or a prices file that does not
+fit the machines found (for `meter`, for example no markup for a region a
+machine runs in; in that case Fly was already asked for the list). `factory fly-jobs --help`
+prints the full usage text (`FLY_JOBS_USAGE`).
+
+```
+factory fly-jobs list --app tmp-jobs --app-pattern '^tmp-[a-z0-9-]+$' --run run-1 --directory /abs/run-1/jobs
+factory fly-jobs sweep --app tmp-jobs --app-pattern '^tmp-[a-z0-9-]+$' --dry-run
+factory fly-jobs stop-all --app tmp-jobs --app-pattern '^tmp-[a-z0-9-]+$' --check
+```
+
+**The Fly login.** The token comes from `FLY_API_TOKEN` when it is set, else
+from `flyctl auth token --quiet` (flyctl calls that command old, and its token
+may expire during a long run). It is kept in memory only: never written,
+logged or put into an error. When Fly answers 401, the token is read again (at
+most once a minute) and the call is tried once more; a second 401 within a
+minute fails with `JOB_MACHINES_AUTH`. Treat that as "Fly cannot be reached
+for now", never as a sign that a machine is lost. flyctl itself is used only
+for `apps create`, `auth token`, `ssh sftp` and `ssh console`; everything else
+goes to the Machines API.
+
+### The module
+
+```js
+import { FlyJobMachines, validateJobMachinePlan } from '<FACTORY folder>/src/cloud-lite/job-machines.mjs';
+const jobs = new FlyJobMachines({ directory: '/abs/run-1/jobs', plan: validateJobMachinePlan(plan), backend: 'fly' });
+```
+
+`FlyJobMachines` takes `directory` (an absolute, private folder for the
+journal), `plan`, `backend` (`'fly'`, `'docker'`, or an object with the
+provider methods, for tests), and optionally `flujoCloudPath`, `flyCommand`
+(default `flyctl`), `env`, `fetchImpl`, `clock`, `sleep`, `onEvent`,
+`apiBase` and `createGapMs` (the least time between two create calls,
+default 1100 ms). The package does not export the module (it is not part of
+the SDK), so import it by its file path, from a FACTORY checkout or from the
+installed package's folder.
+
+The plan (`validateJobMachinePlan` checks it and returns a frozen copy;
+unknown keys are refused):
+
+- `app`, `appPattern` (required, see above), `org` (default `personal`),
+  `runId` (1 to 31 lowercase letters, digits and dashes);
+- `regions`: 1 to 5 regions, tried in this order when one is full;
+- `image`: pinned by digest, `<name>@sha256:<64 hex>`;
+- `guest`: `{cpuKind: 'performance' | 'shared', cpus: 1 to 16, memoryMb}`,
+  `memoryMb` a multiple of 256 from 256 to 131072;
+- `volumeGb`: 0 (no volume) or 1 to 500; `volumePath` (default `/data`);
+- `hardLifetimeS`: 60 to 86400 seconds; `stopTimeoutS` (default 90).
+
+Only `{app, appPattern, org?, runId?}` is needed to list, sweep, meter and
+stop. One folder holds one plan: a folder that already holds another plan is
+refused, so use a new folder for each run.
+
+- `ensureApp()` gives `{app, created}`.
+- `create(jobId, {name, region, env, metadata})` gives `{machineId, name,
+  volumeId, region, createdAt, hardDeadline}`. A job id is 1 to 41 lowercase
+  letters, digits and dashes; the machine is named `<runId>-<jobId>` unless
+  you give a name, and the volume `<runId>_<jobId>` (dashes as underscores,
+  cut to 30 characters). The volume is `encrypted`, without backups, and the
+  machine starts in the volume's region with `auto_destroy: true` (Fly deletes
+  it once its main process ends), no restarts, no services, no health checks,
+  and a stop with SIGTERM that waits `stopTimeoutS`. No files, no swap.
+  - `env` names are upper case letters, digits and `_`, values at most 4096
+    bytes, never starting with `FACTORY_`. The module adds `FACTORY_JOB_RUN`,
+    `FACTORY_JOB_ID` and `FACTORY_JOB_DEADLINE`. `env` lands in the machine's
+    stored settings (with the docker backend, on the `docker run` command
+    line), so never put a key in it: send keys through `exec` with `stdin`.
+  - `metadata` names are lower case letters, digits, dots, dashes and `_`,
+    never starting with `factory.`. The module adds `factory.run`,
+    `factory.job`, `factory.deadline` and `factory.volume`.
+  - The deadline is the time of the create request on this computer plus
+    `hardLifetimeS`, the same value in `FACTORY_JOB_DEADLINE`,
+    `factory.deadline` and `hardDeadline`. The job on the machine must end by
+    then. FACTORY does not stop it at that time: a `sweep` run 10 minutes or
+    more after it deletes the machine. FACTORY never sweeps on its own, so
+    run `sweep` on a schedule or give the spend watchdog a `stop-all`
+    command. Fly's `auto_destroy` acts only when the job's main process
+    ends, so a job that hangs keeps its machine, and its cost, until a sweep
+    or a stop deletes it.
+  - A full region: the new volume is deleted and the next region is tried;
+    when every region is full, `JOB_MACHINES_CAPACITY`. The organization's
+    machine limit: `JOB_MACHINES_LIMIT`, never tried again (the new volume is
+    deleted too). `create` of a job that already has its machine gives that
+    machine again; a new try needs a new job id.
+- `wait(machineId, state = 'started', {timeoutS = 300})` gives `{machineId,
+  state, reached, seconds}` and never throws on a timeout.
+- `exec(machineId, argv, {stdin, timeoutS = 30})` runs one command through the
+  Machines API and gives `{exitCode, stdout, stderr}` for any exit code; a
+  command ended by a signal reports 128 plus the signal and `signal`.
+  `execSsh(machineId, argv, {stdin, timeoutS = 60})` does the same through
+  `flyctl ssh console --app <app> --machine <id> --quiet -C "<argv>"`, without
+  a shell on this computer; each argument may hold only letters, digits and
+  `/ . _ = : -`, so nothing needs quoting (anything else is refused). For both,
+  `stdin` goes only to the machine: it is never written to the journal, an
+  event, a log or an error. Output is cut at 1 MiB per stream, and anything
+  `stdin` held (the whole text, each line and each JSON text value of 8 or
+  more characters) shows as `[REDACTED]` in it, so a value sent on `stdin`
+  cannot be read back from the reply.
+- `get(machineId)` and `list({all})` (`{machines, volumes}` of this run, or of
+  the whole app with `all`).
+- `fetchFile(machineId, remotePath, localPath, {sha256, bytes, timeoutMs})`
+  copies a file off the machine (`flyctl ssh sftp get`) and checks its size
+  and sha256; on a mismatch it tries once more into `<localPath>.retry`, then
+  fails with `JOB_MACHINES_TRANSFER`. `putFile(machineId, localPath,
+  remotePath)` copies one onto it (the remote file must not exist yet).
+- `destroy(machineId, {timeoutS = 300})` gives `{machineGone, volumeGone,
+  seconds}`: it deletes the machine, waits until it is gone, then deletes the
+  job's volume (the id comes from the journal, so this works also when Fly
+  already removed the machine). It is safe to repeat, a missing machine counts
+  as gone, and it does not throw when something stays: read the result.
+- `sweep({all, olderThanS, dryRun})` and `stopAll({all, check, timeoutS =
+  240})` are the module side of the commands above; `stopAll` gives `{check,
+  scope, left: {machines, volumes}, ok}`.
+- `meter({prices, now, all = true})` gives `{at, priced, machines, volumes,
+  usd}`: each machine from Fly's `created_at` (or the create request time, if
+  earlier) to its confirmed deletion or now, whatever its state; volumes
+  likewise. By default every machine and volume of the app that the journal
+  knows counts, `all: false` counts only this run; call `list({all: true})`
+  first so the journal knows them all. The docker backend meters 0.
+
+Errors are `JobMachinesError` with `code`, `definite` (Fly refused and created
+nothing) and sometimes `status`: `JOB_MACHINES_CAPACITY`,
+`JOB_MACHINES_LIMIT`, `JOB_MACHINES_TRANSFER`, `JOB_MACHINES_AUTH`,
+`JOB_MACHINES_UNREACHABLE` (no answer, or a server error after the call's own
+retries) and `JOB_MACHINES_REFUSED` (any other refusal, such as a bad
+setting). Wrong arguments throw a `TypeError` before any call.
+
+**The journal.** `<directory>/job-machines.jsonl` holds one
+`factory.job-machines/1` line per event, appended and synced to disk, so a
+second process (for example the watchdog's `stop-all`) can add to it safely.
+Each call that creates or deletes something is written first as an intent
+(`<jobId>.volume`, `<jobId>.machine`, `<jobId>.destroy`) that is `running`,
+then `succeeded`, `failed` (refused, nothing made) or `unknown` (no clear
+answer). Before the next create, open creates are settled from Fly's list
+(by name and `factory.run`), so an unclear create never makes a second
+machine; open deletions are finished by `destroy`, `sweep` and `stop-all`. A
+machine or volume missing from one list is marked gone only after a direct
+lookup confirms it. The last list is kept in `<directory>/inventory.json`
+(`factory.job-machines.inventory/1`). Keep the folder private: it names every
+machine of the run.
+
+**Prices.** FACTORY ships no prices. `meter` needs a `factory.fly-prices/1`
+file that you fill in from Fly's price page:
+
+```json
+{ "schema": "factory.fly-prices/1", "checkedAt": "<date you read the prices>", "source": "<where they come from>",
+  "cpuUsdPerSecond": { "performance": <number>, "shared": <number> },
+  "includedMemoryMbPerCpu": { "performance": <number>, "shared": <number> },
+  "memoryUsdPerGbSecond": <number>, "volumeUsdPerGbSecond": <number>,
+  "regionMarkup": { "<region>": <factor> } }
+```
+
+A machine costs (cpus × the CPU rate + the memory above cpus ×
+`includedMemoryMbPerCpu`, in GB, × the memory rate) × the region's markup
+per second; a volume costs its size × the volume rate × the markup. A region
+without a markup is refused. Unknown keys are refused.
+
+**The docker backend** runs each job as a local container: `docker volume
+create`, then `docker run -d --privileged --cgroupns=private` with the labels
+`factory.run`, `factory.job`, `factory.app`, `factory.region` and the rest of
+the metadata, the volume at `volumePath` and the env as `-e`. `exec` and
+`execSsh` are `docker exec -i`, files go through `docker cp`, and `destroy` is
+`docker rm -f` and `docker volume rm`. A container that has exited counts as
+destroyed (like Fly's `auto_destroy`); `sweep` and `stop-all` remove it. The
+image must exist locally as `<name>@sha256:<digest>` (after a pull or a push).
+A privileged container can reach your whole Docker host: run only images you
+trust.
