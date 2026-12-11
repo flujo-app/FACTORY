@@ -10,6 +10,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -112,8 +113,61 @@ def shown(moment):
     return moment.astimezone(LOCAL).isoformat(sep=' ', timespec='seconds')
 
 
+def process_alive(pid):
+    """Whether a process runs (a zombie waiting to be reaped counts as gone)."""
+    if os.name == 'nt':
+        return wd.SystemOps().process_started(pid) is not None
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_text(encoding='ascii', errors='replace')
+    except OSError:
+        return False
+    return stat[stat.rindex(')') + 2:].split()[0] != 'Z'
+
+
 class Runaway(BaseException):
     """A watchdog that never ends in a test: not an Exception, so the watch loop cannot swallow it."""
+
+
+class FakeTool:
+    """A stop command of `stopLocal.commands`: scripted exit codes for its run and for its check (`--check`)."""
+
+    def __init__(self, world, name, run=(0,), check=(0,), seconds=0, stdout='', stderr='', raises=None,
+                 check_seconds=None):
+        self.world, self.name = world, name
+        self.run_codes, self.check_codes = list(run), list(check)
+        self.seconds, self.stdout, self.stderr, self.raises = seconds, stdout, stderr, raises
+        self.check_seconds = seconds if check_seconds is None else check_seconds
+        self.runs, self.checks = [], []          # the timeout given to each call
+
+    def begin(self, argv, timeout):
+        """One call as it starts: (result, seconds it takes). The clock does not move here."""
+        is_check = argv[-1] == '--check'
+        (self.checks if is_check else self.runs).append(timeout)
+        self.world.order.append(('confirm:' if is_check else 'run:') + self.name)
+        if self.raises is not None and not is_check:
+            raise self.raises
+        codes = self.check_codes if is_check else self.run_codes
+        code = codes.pop(0) if len(codes) > 1 else codes[0]
+        return wd.Result(code, self.stdout, self.stderr), self.check_seconds if is_check else self.seconds
+
+    def __call__(self, argv, timeout):
+        result, seconds = self.begin(argv, timeout)
+        self.world.advance(seconds)
+        return result
+
+
+class FakeJob:
+    """A stop command started in the background: done once the fake clock reaches its end."""
+
+    def __init__(self, world, result, seconds):
+        self.world, self.result, self.ends = world, result, world.mono + seconds
+
+    def wait(self, seconds):
+        if self.world.mono + max(0.0, seconds) >= self.ends:
+            self.world.advance(max(0.0, self.ends - self.world.mono))
+            return self.result
+        self.world.advance(max(0.0, seconds))
+        return None
 
 
 class FakeWorld:
@@ -133,6 +187,9 @@ class FakeWorld:
         self.started = {}       # pid -> when that process started (unknown when missing)
         self.sleep_hook = None
         self.sleeps = []        # (seconds, monotonic time when the sleep began)
+        self.tools = {}         # absolute path -> FakeTool (the stop commands)
+        self.order = []         # every stop action in the order it ran
+        self.stop_times = []    # (app id, monotonic time) of every `modal app stop`
 
     # world setup
     def app(self, ident, name, state='deployed'):
@@ -162,8 +219,11 @@ class FakeWorld:
         self.calls.append(list(argv))
         if len(self.calls) > self.MAX_CALLS:
             raise Runaway('the watchdog never ended')
+        if argv[0] in self.tools:
+            return self.tools[argv[0]](argv, timeout)
         if argv[0] == 'docker':
             name = argv[2]
+            self.order.append('docker-stop:' + name)
             if name in self.docker_running:
                 self.docker_running.discard(name)
                 return wd.Result(0, name + '\n', '')
@@ -191,6 +251,8 @@ class FakeWorld:
             return wd.Result(0, json.dumps(rows, indent=2) + '\n', '')
         if call == 'app stop':
             ident = argv[-1]
+            self.order.append('modal-stop:' + ident)
+            self.stop_times.append((ident, self.mono))
             if self.stop_failures.get(ident, 0):
                 self.stop_failures[ident] -= 1
                 return wd.Result(1, '', 'Error: the server did not answer\n')
@@ -206,8 +268,17 @@ class FakeWorld:
             return wd.Result(0, 'fixture\n', '')
         return wd.Result(2, '', f'Usage error: {call}')
 
+    def start(self, argv, timeout):
+        """A stop command started in the background (only the stop commands run this way)."""
+        self.calls.append(list(argv))
+        if len(self.calls) > self.MAX_CALLS:
+            raise Runaway('the watchdog never ended')
+        result, seconds = self.tools[argv[0]].begin(argv, timeout)
+        return FakeJob(self, result, seconds)
+
     def kill_pid(self, pid):
         self.killed.append(pid)
+        self.order.append(f'kill:{pid}')
         return 'killed', ''
 
     def process_started(self, pid):
@@ -267,6 +338,24 @@ class Base(unittest.TestCase):
     def stops(self):
         """The ledger lines of the stops tried so far."""
         return [record for record in self.ledger() if 'stop' in record]
+
+    def tool(self, name, timeout_s=300, reasons=None, **script):
+        """A stop command for `stopLocal.commands`, run by a FakeTool; returns (command, tool)."""
+        path = str(self.tmp / 'tools' / name)
+        tool = self.world.tools[path] = FakeTool(self.world, name, **script)
+        command = {'name': name, 'argv': [path, 'stop'], 'confirmArgv': [path, 'stop', '--check'], 'timeoutS': timeout_s}
+        if reasons is not None:
+            command['reasons'] = reasons
+        return command, tool
+
+    @property
+    def deadline_path(self):
+        return self.tmp / 'deadline.json'
+
+    def write_deadline(self, moment=None, text=None):
+        if text is None:
+            text = json.dumps({'schema': 'factory.watchdog-deadline/1', 'stopAtUtc': wd.iso(moment)})
+        self.deadline_path.write_text(text, encoding='utf-8')
 
 
 class ModalOutput(unittest.TestCase):
@@ -333,6 +422,59 @@ class Config(Base):
         both = wd.parse_config({**data, 'apps': [{'match': 'prefix:bench-', 'usdPerHour': 6},
                                                  {'match': 'exact:bench-big', 'usdPerHour': 11}]}, T0)
         self.assertEqual(both.rate_for('bench-big'), 11)
+        # Counting from first sight, no allowance, no stop commands and no deadline unless asked for.
+        self.assertEqual((config.count_from, config.start_allowance_s), ('earliest', 0.0))
+        self.assertEqual((config.commands, config.stop_at, config.deadline_file), ((), None, None))
+
+    def test_count_rules_commands_and_deadlines_are_read(self):
+        command, _ = self.tool('fleet', reasons=['limit', 'deadline'])
+        other, _ = self.tool('other')
+        config = wd.load_config(self.config(countFrom='start', startAllowanceS=30, stopAtUtc='2026-01-05T12:00:00+01:00',
+                                            deadlineFile=str(self.deadline_path),
+                                            stopLocal={'commands': [command, other]}), T0)
+        self.assertEqual((config.count_from, config.start_allowance_s), ('start', 30.0))
+        self.assertEqual(config.stop_at, datetime(2026, 1, 5, 11, tzinfo=UTC))
+        self.assertEqual(config.deadline_file, self.deadline_path)
+        fleet, plain = config.commands
+        self.assertEqual((fleet.name, fleet.argv, fleet.confirm_argv, fleet.timeout_s, fleet.reasons),
+                         ('fleet', tuple(command['argv']), tuple(command['confirmArgv']), 300.0, ('limit', 'deadline')))
+        self.assertEqual(plain.reasons, ('limit', 'deadline', 'fail-closed'), 'every stop reason by default')
+
+    def test_bad_count_rules_commands_and_deadlines_are_refused(self):
+        good = json.loads(self.config().read_text(encoding='utf-8'))
+        command, _ = self.tool('fleet')
+        tool = command['argv'][0]
+        relative = os.path.join('bin', 'tool')
+
+        def with_command(**changes):
+            return {'stopLocal': {'commands': [{**command, **changes}]}}
+
+        def without(key):
+            return {'stopLocal': {'commands': [{k: v for k, v in command.items() if k != key}]}}
+
+        bad = [{'countFrom': 'first'}, {'countFrom': ''}, {'countFrom': None}, {'startAllowanceS': -1},
+               {'startAllowanceS': 601}, {'startAllowanceS': True}, {'startAllowanceS': '30'},
+               {'stopAtUtc': '2026-01-05T12:00:00'}, {'stopAtUtc': 'soon'}, {'stopAtUtc': 5},
+               {'stopAtUtc': '9999-12-31T23:59:59-01:00'}, {'stopAtUtc': '0001-01-01T00:00:00+01:00'},
+               {'deadlineFile': relative}, {'deadlineFile': good['state']}, {'deadlineFile': good['ledger']},
+               {'deadlineFile': 7},
+               {'stopLocal': {'commands': 'stop'}}, {'stopLocal': {'commands': ['stop']}},
+               with_command(argv=[relative, 'stop']), with_command(confirmArgv=[relative, 'stop', '--check']),
+               with_command(argv=[tool, 5]), with_command(argv=[tool, None]), with_command(argv=[]),
+               with_command(argv=tool), with_command(confirmArgv=[]), with_command(argv=[tool, 'a\x00b']),
+               without('confirmArgv'), without('argv'), without('timeoutS'), without('name'),
+               with_command(timeoutS=0), with_command(timeoutS='300'), with_command(timeoutS=True),
+               with_command(reasons=[]), with_command(reasons=['limit', 'later']), with_command(reasons='limit'),
+               with_command(reasons=['limit', 'limit']), with_command(shell=True), with_command(name=''),
+               with_command(name='--all'), with_command(name=7),
+               {'stopLocal': {'commands': [command, command]}}]
+        # Every refusal below changes one value of a config that is accepted as it stands.
+        base = {**good, 'countFrom': 'earliest', 'startAllowanceS': 30, 'stopAtUtc': '2026-01-05T12:00:00Z',
+                'deadlineFile': str(self.deadline_path), 'stopLocal': {'commands': [command]}}
+        self.assertEqual(len(wd.parse_config(base, T0).commands), 1)
+        for change in bad:
+            with self.assertRaises(wd.ConfigError, msg=change):
+                wd.parse_config({**base, **change}, T0)
 
     def test_a_byte_order_mark_is_accepted(self):
         path = self.config()
@@ -375,10 +517,11 @@ class Metered(Base):
         self.assertAlmostEqual(record['meteredUsd'], 10.5 / 60 * 10, places=5)
         self.assertEqual([r['containerId'] for r in record['running']], [C1])
 
-    def test_pending_costs_nothing_until_it_starts(self):
+    def test_with_count_from_start_pending_costs_nothing_until_it_starts(self):
+        # The old rule, kept as `countFrom: "start"` for comparing old ledgers.
         self.world.app(SERVE, SERVE_NAME)
         self.world.container(C2, SERVE, None)
-        dog = self.dog()
+        dog = self.dog(countFrom='start')
         record = dog.check()
         self.assertEqual(record['meteredUsd'], 0)
         self.assertEqual(record['running'][0]['startedAt'], None)
@@ -462,6 +605,113 @@ class Metered(Base):
         buckets = {}
         wd.add_hours(buckets, datetime(2026, 1, 5, 8, 45, tzinfo=UTC), datetime(2026, 1, 5, 10, 15, tzinfo=UTC), 12.0)
         self.assertEqual({k.hour: round(v, 9) for k, v in buckets.items()}, {8: 3.0, 9: 12.0, 10: 3.0})
+
+
+class FirstSight(Base):
+    """Counting from first sight (`countFrom`), the start allowance and state files from before."""
+
+    def replay(self, **changes):
+        """A recorded run: the same container lists, checked every 30 s. Returns the watchdog and its totals.
+
+        C2 already runs when first seen (started 600 s before); C1 is first seen while Pending, starts at +45 s and
+        C2 is gone from the list at +90 s.
+        """
+        world = self.world
+        world.app(SERVE, SERVE_NAME)
+        world.container(C2, SERVE, T0 - timedelta(seconds=600))
+        world.container(C1, SERVE, None)
+        dog = self.dog(**changes)
+        totals = [dog.check()['totalUsd']]
+        steps = [lambda: None,
+                 lambda: world.containers[C1].update(start=T0 + timedelta(seconds=45)),
+                 lambda: world.containers.pop(C2),
+                 lambda: None]
+        for step in steps:
+            world.advance(30)
+            step()
+            totals.append(dog.check()['totalUsd'])
+        return dog, totals
+
+    def assertSeconds(self, totals, seconds):
+        """Totals as container-seconds at the serving rate (10 per hour)."""
+        self.assertEqual(len(totals), len(seconds))
+        for total, count in zip(totals, seconds):
+            self.assertAlmostEqual(total, count / 3600 * 10, places=6)
+
+    def test_count_from_start_reproduces_the_old_totals(self):
+        # Old rule: from Modal's start time only; a Pending container costs nothing.
+        _, totals = self.replay(countFrom='start')
+        self.assertSeconds(totals, [600, 630, 660 + 15, 690 + 45, 690 + 75])
+
+    def test_a_pending_container_counts_from_first_sight_even_once_its_start_arrives(self):
+        dog, totals = self.replay()
+        # C1 counts from first sight (+0), not from its later start (+45); C2, already running when first seen, counts
+        # from Modal's start time.
+        self.assertSeconds(totals, [600, 630 + 30, 660 + 60, 690 + 90, 690 + 120])
+        c1, c2 = dog.state['containers'][C1], dog.state['containers'][C2]
+        self.assertEqual((c1['firstSeenAt'], c1['modalStartedAt'], c1['startedAt']),
+                         (wd.iso(T0), wd.iso(T0 + timedelta(seconds=45)), wd.iso(T0)))
+        self.assertEqual((c2['firstSeenAt'], c2['modalStartedAt'], c2['startedAt']),
+                         (wd.iso(T0), wd.iso(T0 - timedelta(seconds=600)), wd.iso(T0 - timedelta(seconds=600))))
+
+    def test_the_start_allowance_is_added_once_per_container(self):
+        _, plain = self.replay()
+        self.setUp()
+        _, allowed = self.replay(startAllowanceS=30)
+        # Two containers, 30 s each, at every check: never more as checks go on.
+        self.assertSeconds(allowed, [600 + 60, 660 + 60, 720 + 60, 780 + 60, 810 + 60])
+        for before, after in zip(plain, allowed):
+            self.assertAlmostEqual(after - before, 60 / 3600 * 10, places=5)   # ledger figures have 6 decimals
+
+    def test_pending_containers_count_in_the_total(self):
+        self.world.app(SERVE, SERVE_NAME)
+        self.world.container(C2, SERVE, None)
+        dog = self.dog()
+        first = dog.check()
+        self.assertEqual(first['running'][0]['startedAt'], wd.iso(T0))
+        self.assertIsNone(first['running'][0]['modalStartedAt'])
+        self.world.advance(60)
+        record = dog.check()
+        self.assertAlmostEqual(record['meteredUsd'], 60 / 3600 * 10, places=6)
+        self.assertAlmostEqual(record['totalUsd'], 60 / 3600 * 10, places=6)
+        self.assertAlmostEqual(record['projectedUsd'], (60 + 90) / 3600 * 10, places=6,
+                               msg='the look-ahead still adds one interval and the stop margin')
+
+    def test_an_old_state_file_loads_and_continues_by_the_old_rule(self):
+        # State written before `modalStartedAt` existed: its entries keep counting from Modal's start time (no
+        # first sight, no allowance), so a total never jumps when the watchdog is updated. New containers follow
+        # the config.
+        world = self.world
+        world.app(SERVE, SERVE_NAME)
+        world.container(C1, SERVE, T0 - timedelta(minutes=5))      # first seen Pending 10 minutes ago
+        world.container(C2, SERVE, None)                           # first seen Pending 2 minutes ago, still Pending
+        world.container(C3, SERVE, None)                           # new
+        old = {'appId': SERVE, 'appName': SERVE_NAME, 'usdPerHour': 10.0, 'endedAt': None,
+               'lastSeenAt': wd.iso(T0 - timedelta(seconds=30))}
+        state = {'schema': wd.STATE_SCHEMA, 'since': wd.iso(SINCE), 'createdAt': wd.iso(T0 - timedelta(hours=1)),
+                 'updatedAt': wd.iso(T0 - timedelta(seconds=30)), 'lastCheckAt': wd.iso(T0 - timedelta(seconds=30)),
+                 'containers': {C1: {**old, 'startedAt': wd.iso(T0 - timedelta(minutes=5)),
+                                     'firstSeenAt': wd.iso(T0 - timedelta(minutes=10))},
+                                C2: {**old, 'startedAt': None, 'firstSeenAt': wd.iso(T0 - timedelta(minutes=2))}},
+                 'apps': {SERVE: {'appName': SERVE_NAME, 'usdPerHour': 10.0, 'state': 'deployed',
+                                  'firstSeenAt': wd.iso(T0 - timedelta(hours=1))}},
+                 'billing': None, 'warnedAt': None, 'stops': []}
+        (self.tmp / 'state.json').write_text(json.dumps(state), encoding='utf-8')
+        path = self.config(startAllowanceS=30)
+        self.assertEqual(wd.main(['--config', str(path), '--once'], ops=world), wd.EXIT_OK)
+        # C1: 5 minutes; C2: nothing yet; C3: 30 s allowance from first sight now.
+        self.assertAlmostEqual(world.out_lines[-1]['meteredUsd'], (300 + 30) / 3600 * 10, places=6)
+        saved = json.loads((self.tmp / 'state.json').read_text(encoding='utf-8'))['containers']
+        self.assertEqual((saved[C1]['countFrom'], saved[C1]['modalStartedAt'], saved[C1]['allowanceS']),
+                         ('start', wd.iso(T0 - timedelta(minutes=5)), 0))
+        self.assertEqual((saved[C2]['countFrom'], saved[C2]['startedAt']), ('start', None))
+        self.assertEqual((saved[C3]['countFrom'], saved[C3]['allowanceS'], saved[C3]['startedAt']),
+                         ('earliest', 30, wd.iso(T0 - timedelta(seconds=30))))
+        # Loaded again, the upgraded file continues the same way.
+        world.advance(30)
+        dog = self.dog(startAllowanceS=30)
+        self.assertAlmostEqual(dog.check()['meteredUsd'], (330 + 60) / 3600 * 10, places=6)
+        self.assertEqual(dog.state['containers'][C1]['countFrom'], 'start')
 
 
 class Billing(Base):
@@ -970,6 +1220,366 @@ class FailClosed(Base):
         self.assertEqual(self.ledger()[-1]['action'], 'exit')
 
 
+class StopCommands(Base):
+    """`stopLocal.commands`: run after the pid files, confirmed by their own check, filtered by stop reason."""
+
+    def setUp(self):
+        super().setUp()
+        self.world.app(SERVE, SERVE_NAME)
+        self.world.container(C1, SERVE, T0 - timedelta(minutes=130))     # over the limit of 20 at once
+        self.world.docker_running = {'runner'}
+        self.pid_file = self.tmp / 'controller.pid'
+        self.pid_file.write_text('4321\n', encoding='utf-8')
+
+    def over_limit(self, *commands, **changes):
+        return self.config(limitUsd=20, warnUsd=15, stopLocal={'dockerContainers': ['runner'],
+                                                               'pidFiles': [str(self.pid_file)],
+                                                               'commands': list(commands)}, **changes)
+
+    def test_commands_run_after_modal_docker_and_pid_files_in_list_order(self):
+        first, tool_a = self.tool('fleet-a', timeout_s=120)
+        second, tool_b = self.tool('fleet-b')
+        self.assertEqual(wd.main(['--config', str(self.over_limit(first, second))], ops=self.world), wd.EXIT_LIMIT)
+        self.assertEqual(self.world.order, ['modal-stop:' + SERVE, 'docker-stop:runner', 'kill:4321',
+                                            'run:fleet-a', 'run:fleet-b', 'confirm:fleet-a', 'confirm:fleet-b'])
+        self.assertEqual((tool_a.runs, tool_a.checks, tool_b.runs), ([120], [120], [300]), 'each with its own time limit')
+        stop = self.ledger()[-1]['stop']
+        self.assertTrue(stop['confirmed'])
+        self.assertEqual(stop['remainingCommands'], [])
+        self.assertEqual([(c['name'], c['step'], c['result'], c['exitCode']) for c in stop['commands']],
+                         [('fleet-a', 'run', 'ok', 0), ('fleet-b', 'run', 'ok', 0),
+                          ('fleet-a', 'confirm', 'ok', 0), ('fleet-b', 'confirm', 'ok', 0)])
+        for entry in stop['commands']:
+            self.assertIsInstance(entry['seconds'], (int, float))
+
+    def test_a_failing_or_broken_command_does_not_skip_the_next(self):
+        broken, _ = self.tool('broken', raises=RuntimeError('boom'))
+        failing, _ = self.tool('failing', run=(1,))
+        last, tool_last = self.tool('last')
+        dog = wd.Watchdog(wd.load_config(self.over_limit(broken, failing, last), T0), self.world)
+        report = dog.stop_all('limit')
+        self.assertEqual(tool_last.runs, [300])
+        runs = [(c['name'], c['result']) for c in report['commands'] if c['step'] == 'run']
+        self.assertEqual(runs, [('broken', 'failed'), ('failing', 'failed'), ('last', 'ok')])
+        self.assertIn('RuntimeError', report['commands'][0]['output'])
+        # The run's own exit code does not decide: each command's check does, and every check passed.
+        self.assertTrue(report['confirmed'])
+
+    def test_a_command_timeout_is_a_failure(self):
+        slow, tool = self.tool('slow', timeout_s=60, run=(124, 0), check=(1, 0), seconds=60,
+                               stderr='no answer within 60 s')
+        dog = wd.Watchdog(wd.load_config(self.over_limit(slow), T0), self.world)
+        report = dog.stop_all('limit')
+        first = report['commands'][0]
+        self.assertEqual((first['step'], first['result'], first['exitCode'], first['seconds']), ('run', 'failed', 124, 60))
+        self.assertEqual(tool.runs[0], 60)
+        self.assertTrue(report['confirmed'], 'confirmed once its check passed after the run was tried again')
+
+    def test_a_stop_is_confirmed_only_when_every_check_passes_and_runs_again_until_then(self):
+        fleet, tool = self.tool('fleet', check=(1, 1, 0))
+        quick, tool_quick = self.tool('quick')
+        dog = wd.Watchdog(wd.load_config(self.over_limit(fleet, quick), T0), self.world)
+        report = dog.stop_all('limit')
+        self.assertTrue(report['confirmed'])
+        self.assertEqual([entry for entry in self.world.order if entry.endswith('fleet')],
+                         ['run:fleet', 'confirm:fleet', 'run:fleet', 'confirm:fleet', 'run:fleet', 'confirm:fleet'])
+        self.assertEqual((len(tool_quick.runs), len(tool_quick.checks)), (1, 1), 'a confirmed command is left alone')
+        self.assertEqual([c['step'] for c in report['commands'] if c['name'] == 'fleet'],
+                         ['run', 'confirm', 'rerun', 'confirm', 'rerun', 'confirm'])
+        self.assertEqual([s for s, _ in self.world.sleeps], [wd.STOP_CONFIRM_EVERY_S] * 2)
+
+    def test_a_check_that_keeps_failing_leaves_the_stop_unconfirmed(self):
+        fleet, tool = self.tool('fleet', check=(1,))
+        dog = wd.Watchdog(wd.load_config(self.over_limit(fleet), T0), self.world)
+        report = dog.stop_all('limit')
+        self.assertFalse(report['confirmed'])
+        self.assertEqual((report['remaining'], report['remainingCommands']), ([], ['fleet']))
+        tries = wd.STOP_CONFIRM_S // wd.STOP_CONFIRM_EVERY_S
+        self.assertEqual((len(tool.runs), len(tool.checks)), (tries + 1, tries + 1))
+        self.assertEqual(dog.state['stops'][-1]['remainingCommands'], ['fleet'])
+        message = self.world.err_lines[-1]
+        self.assertIn('stop them by hand', message)
+        self.assertIn('fleet', message)
+
+    def test_a_command_runs_only_for_its_stop_reasons(self):
+        fleet, tool = self.tool('fleet', reasons=['limit', 'deadline'], check=(1, 0))
+        always, tool_always = self.tool('always')
+        dog = wd.Watchdog(wd.load_config(self.over_limit(fleet, always), T0), self.world)
+        # A fail-closed stop leaves it out: not run, not checked, not needed for the confirmation (its check would fail).
+        report = dog.stop_all('fail-closed')
+        self.assertEqual((tool.runs, tool.checks), ([], []))
+        self.assertEqual((len(tool_always.runs), len(tool_always.checks)), (1, 1))
+        self.assertEqual([(c['name'], c['step'], c['result']) for c in report['commands'] if c['name'] == 'fleet'],
+                         [('fleet', 'skipped', 'skipped')])
+        self.assertTrue(report['confirmed'])
+        self.assertEqual(report['remainingCommands'], [])
+        for reason in ('limit', 'deadline'):
+            with self.subTest(reason):
+                tool.runs.clear()
+                tool.check_codes = [0]
+                report = dog.stop_all(reason)
+                self.assertEqual(len(tool.runs), 1)
+                self.assertTrue(report['confirmed'])
+                self.assertNotIn('skipped', [c['step'] for c in report['commands']])
+
+    def test_once_never_runs_commands(self):
+        fleet, tool = self.tool('fleet')
+        path = self.over_limit(fleet, stopAtUtc=wd.iso(T0 - timedelta(minutes=1)))
+        self.assertEqual(wd.main(['--config', str(path), '--once'], ops=self.world), wd.EXIT_LIMIT)
+        self.assertEqual((tool.runs, tool.checks, self.world.order), ([], [], []))
+
+    def test_command_output_is_masked_and_kept_short(self):
+        canary = os.urandom(24).hex()
+        forms = f'FLY_API_TOKEN={canary} Authorization: Bearer {canary} {canary} token: {canary}'
+        # At the start of a long output the shortening alone would drop it; at the end and in a short output only
+        # the masking can hide it.
+        noise = forms + ' ' + 'detail ' * 400 + forms
+        fleet, _ = self.tool('fleet', run=(1, 0), check=(1, 0), stdout=noise, stderr=noise)
+        short, _ = self.tool('short', run=(1, 0), check=(1, 0), stderr=forms)
+        quiet, _ = self.tool('quiet', run=(1, 0), check=(1, 0), stdout=f'done, token: {canary}')
+        self.assertEqual(wd.main(['--config', str(self.over_limit(fleet, short, quiet))], ops=self.world), wd.EXIT_LIMIT)
+        outputs = {entry['name']: entry['output'] for entry in self.ledger()[-1]['stop']['commands'] if 'output' in entry}
+        self.assertEqual(sorted(outputs), ['fleet', 'quiet', 'short'], 'the output is kept, masked')
+        self.assertIn('[redacted]', outputs['short'])
+        written = '\n'.join([(self.tmp / 'spend.jsonl').read_text(encoding='utf-8'),
+                             (self.tmp / 'state.json').read_text(encoding='utf-8'),
+                             json.dumps(self.world.out_lines), *self.world.err_lines])
+        self.assertNotIn(canary, written)
+        for entry in self.ledger()[-1]['stop']['commands']:
+            self.assertLessEqual(len(entry.get('output', '')), wd.MAX_ERROR_CHARS + 3)
+
+    def test_a_slow_command_never_holds_back_the_next_modal_stop(self):
+        # Modal refuses the first stop; the command runs into its 300 s limit and its check is slow and fails.
+        # Modal's stop is still tried again every 15 s while the command runs, as without commands.
+        self.world.stop_failures[SERVE] = 1
+        fleet, tool = self.tool('fleet', run=(124,), check=(1,), seconds=300, check_seconds=5)
+        dog = wd.Watchdog(wd.load_config(self.over_limit(fleet), T0), self.world)
+        began = self.world.mono
+        report = dog.stop_all('limit')
+        times = [moment - began for ident, moment in self.world.stop_times if ident == SERVE]
+        self.assertGreaterEqual(len(times), 2)
+        self.assertLessEqual(times[1], 2 * wd.STOP_CONFIRM_EVERY_S, 'the second Modal stop comes within about 30 s')
+        self.assertEqual(report['remaining'], [])
+        self.assertEqual(report['remainingCommands'], ['fleet'])
+        self.assertFalse(report['confirmed'])
+        # The 5-minute window starts before the commands: a stop never takes much longer than it plus one run.
+        self.assertLessEqual(self.world.mono - began, wd.STOP_CONFIRM_S + 300 + 5 + wd.STOP_CONFIRM_EVERY_S)
+        self.assertEqual(tool.runs[0], 300)
+
+    def test_a_modal_stop_that_breaks_while_a_command_runs_never_ends_the_stop(self):
+        fleet, tool = self.tool('fleet', seconds=40)
+        dog = wd.Watchdog(wd.load_config(self.over_limit(fleet), T0), self.world)
+        self.world.stop_failures[SERVE] = 1
+        original, calls = dog.stop_app, []
+
+        def stop_app(app_id):
+            calls.append(app_id)
+            if len(calls) == 2:
+                raise RuntimeError('unexpected')
+            return original(app_id)
+        dog.stop_app = stop_app
+        report = dog.stop_all('limit')
+        self.assertTrue(report['confirmed'])
+        self.assertEqual([(c['name'], c['step'], c['result']) for c in report['commands']],
+                         [('fleet', 'run', 'ok'), ('fleet', 'confirm', 'ok')])
+
+    def test_an_unconfirmed_command_is_run_again_after_the_limit_no_longer_holds(self):
+        # Just over the limit with the look-ahead (19.83 now, 20.08 ahead). Modal stops at once, but the command's
+        # check fails through the whole first stop. With the containers gone the limit no longer holds; the
+        # command must still be run again until its check passes, then the watchdog exits as a limit stop.
+        self.world.containers[C1]['start'] = T0 - timedelta(minutes=119)
+        tries = wd.STOP_CONFIRM_S // wd.STOP_CONFIRM_EVERY_S + 1
+        fleet, tool = self.tool('fleet', reasons=['limit', 'deadline'], check=(1,) * tries + (0,))
+
+        def ctrl_c_after_many_checks(seconds):
+            if len(self.ledger()) >= 12:
+                raise KeyboardInterrupt
+        self.world.sleep_hook = ctrl_c_after_many_checks
+        self.assertEqual(wd.main(['--config', str(self.over_limit(fleet))], ops=self.world), wd.EXIT_LIMIT)
+        stops = self.stops()
+        self.assertEqual([(r['action'], r['stop']['reason'], r['stop']['confirmed']) for r in stops],
+                         [('stopped', 'limit', False), ('stopped', 'limit', True)])
+        self.assertEqual(stops[0]['stop']['remainingCommands'], ['fleet'])
+        self.assertEqual(stops[1]['level'], 'warn', 'the limit itself no longer held')
+        self.assertEqual(len(tool.runs), tries + 1)
+        self.assertEqual(wd.parse_iso(stops[1]['stop']['startedAt']) - wd.parse_iso(stops[0]['stop']['endedAt']),
+                         timedelta(seconds=30))
+        state = json.loads((self.tmp / 'state.json').read_text(encoding='utf-8'))
+        self.assertEqual([(s['reason'], s['confirmed']) for s in state['stops']], [('limit', False), ('limit', True)])
+
+    def test_the_start_line_names_the_commands_and_the_deadline(self):
+        fleet, _ = self.tool('fleet', reasons=['limit'])
+        path = self.over_limit(fleet, deadlineFile=str(self.deadline_path), countFrom='start', startAllowanceS=15)
+        self.assertEqual(wd.main(['--config', str(path)], ops=self.world), wd.EXIT_LIMIT)
+        started = self.world.out_lines[0]
+        self.assertEqual(started['commands'], [{'name': 'fleet', 'reasons': ['limit']}])
+        self.assertEqual((started['deadlineFile'], started['stopAtUtc']), (str(self.deadline_path), None))
+        self.assertEqual((started['countFrom'], started['startAllowanceS']), ('start', 15))
+        self.assertNotIn('tools', json.dumps(started), 'command lines stay out of the output')
+
+
+class Deadline(Base):
+    """`stopAtUtc` and the re-read `deadlineFile`: a stop with reason `deadline`, exit 5 once confirmed."""
+
+    def setUp(self):
+        super().setUp()
+        self.world.app(SERVE, SERVE_NAME)
+        self.world.container(C1, SERVE, T0 - timedelta(minutes=5))
+
+    def at(self, seconds):
+        return T0 + timedelta(seconds=seconds)
+
+    def test_stop_at_utc_stops_with_reason_deadline(self):
+        path = self.config(stopAtUtc=wd.iso(self.at(90)))
+        self.assertEqual(wd.EXIT_DEADLINE, 5)
+        self.assertEqual(wd.main(['--config', str(path)], ops=self.world), wd.EXIT_DEADLINE)
+        records = self.ledger()
+        self.assertEqual([r['action'] for r in records], ['none', 'none', 'none', 'deadline'])
+        last = records[-1]
+        self.assertEqual((last['at'], last['stopAtUtc'], last['deadlineFrom']), (wd.iso(self.at(90)), wd.iso(self.at(90)), 'config'))
+        self.assertEqual((last['stop']['reason'], last['stop']['confirmed']), ('deadline', True))
+        self.assertEqual(self.world.stop_calls(), [SERVE])
+        state = json.loads((self.tmp / 'state.json').read_text(encoding='utf-8'))
+        self.assertEqual([(s['reason'], s['confirmed']) for s in state['stops']], [('deadline', True)])
+
+    def test_once_reports_a_passed_deadline_and_stops_nothing(self):
+        path = self.config(stopAtUtc=wd.iso(self.at(-1)))
+        self.assertEqual(wd.main(['--config', str(path), '--once'], ops=self.world), wd.EXIT_DEADLINE)
+        self.assertEqual(self.world.out_lines[-1]['action'], 'deadline')
+        self.assertEqual(self.world.stop_calls(), [])
+        self.assertNotIn('stop', self.ledger()[-1])
+
+    def test_the_earlier_of_the_file_and_stop_at_utc_applies(self):
+        for config_s, file_s, expected_s, source in ((300, 90, 90, 'file'), (120, 600, 120, 'config')):
+            with self.subTest(config=config_s, file=file_s):
+                self.setUp()
+                self.write_deadline(self.at(file_s))
+                path = self.config(stopAtUtc=wd.iso(self.at(config_s)), deadlineFile=str(self.deadline_path))
+                self.assertEqual(wd.main(['--config', str(path)], ops=self.world), wd.EXIT_DEADLINE)
+                last = self.ledger()[-1]
+                self.assertEqual((last['at'], last['stopAtUtc'], last['deadlineFrom']),
+                                 (wd.iso(self.at(expected_s)), wd.iso(self.at(expected_s)), source))
+
+    def test_the_file_is_read_at_every_check(self):
+        dog = self.dog(deadlineFile=str(self.deadline_path))
+        first = dog.check()
+        self.assertEqual((first['action'], first['stopAtUtc'], first['deadlineFrom']), ('none', None, None),
+                         'a missing file means no deadline from it')
+        self.write_deadline(self.at(10))
+        self.world.advance(30)
+        record = dog.check()
+        self.assertEqual((record['action'], record['stop']['reason']), ('deadline', 'deadline'))
+
+    def test_a_later_value_in_the_file_moves_the_deadline(self):
+        self.write_deadline(self.at(60))
+        dog = self.dog(deadlineFile=str(self.deadline_path))
+        dog.check()
+        self.write_deadline(self.at(600))
+        self.world.advance(90)
+        record = dog.check()
+        self.assertEqual((record['action'], record['stopAtUtc']), ('none', wd.iso(self.at(600))))
+
+    def test_removing_the_file_clears_its_deadline(self):
+        self.write_deadline(self.at(90))
+        path = self.config(deadlineFile=str(self.deadline_path))
+
+        def remove_after_two_checks_then_ctrl_c(seconds):
+            count = len(self.ledger())
+            if count == 2 and self.deadline_path.exists():
+                self.deadline_path.unlink()
+            if count >= 10:
+                raise KeyboardInterrupt
+        self.world.sleep_hook = remove_after_two_checks_then_ctrl_c
+        self.assertEqual(wd.main(['--config', str(path)], ops=self.world), wd.EXIT_OK)
+        self.assertEqual(self.stops(), [])
+        self.assertEqual(self.world.stop_calls(), [])
+        checks = [r for r in self.ledger() if r['action'] != 'exit']
+        self.assertEqual(len(checks), 10)
+        self.assertEqual([r['stopAtUtc'] for r in checks], [wd.iso(self.at(90))] * 2 + [None] * 8)
+        self.assertGreater(wd.parse_iso(checks[-1]['at']), self.at(90), 'the old deadline time has passed')
+
+    def test_a_malformed_file_keeps_the_last_good_value(self):
+        broken = ['not json', json.dumps({'schema': 'other/1', 'stopAtUtc': wd.iso(self.at(600))}),
+                  json.dumps({'schema': 'factory.watchdog-deadline/1', 'stopAtUtc': 'soon'}),
+                  json.dumps({'schema': 'factory.watchdog-deadline/1', 'stopAtUtc': '2026-01-05T12:00:00'}),
+                  json.dumps({'schema': 'factory.watchdog-deadline/1'}), '[]',
+                  # Valid ISO times that fall off the end of the date range once turned into UTC.
+                  json.dumps({'schema': 'factory.watchdog-deadline/1', 'stopAtUtc': '9999-12-31T23:59:59-01:00'}),
+                  json.dumps({'schema': 'factory.watchdog-deadline/1', 'stopAtUtc': '0001-01-01T00:00:00+01:00'})]
+        for text in broken:
+            with self.subTest(text=text[:40]):
+                self.setUp()
+                self.write_deadline(self.at(90))
+                path = self.config(deadlineFile=str(self.deadline_path))
+
+                def break_the_file(seconds, text=text):
+                    self.write_deadline(text=text)
+                self.world.sleep_hook = break_the_file
+                self.assertEqual(wd.main(['--config', str(path)], ops=self.world), wd.EXIT_DEADLINE)
+                records = self.ledger()
+                self.assertEqual(records[-1]['at'], wd.iso(self.at(90)))
+                self.assertEqual(records[-1]['stopAtUtc'], wd.iso(self.at(90)))
+                self.assertTrue(any(e['call'] == 'deadline file' for r in records[1:] for e in r['errors']))
+
+    def test_a_malformed_file_without_a_good_value_gives_no_deadline(self):
+        self.write_deadline(text='{"schema": "factory.watchdog-deadline/1", "stopAtUtc": ')
+        dog = self.dog(deadlineFile=str(self.deadline_path))
+        record = dog.check()
+        self.assertEqual((record['action'], record['stopAtUtc']), ('none', None))
+        self.assertEqual([e['call'] for e in record['errors']], ['deadline file'])
+        # A file written by Windows PowerShell may start with a byte-order mark.
+        self.write_deadline(text='﻿' + json.dumps({'schema': 'factory.watchdog-deadline/1',
+                                                        'stopAtUtc': wd.iso(self.at(600))}))
+        self.world.advance(30)
+        self.assertEqual(dog.check()['stopAtUtc'], wd.iso(self.at(600)))
+
+    def test_an_unconfirmed_deadline_stop_is_tried_again_until_confirmed(self):
+        path = self.config(stopAtUtc=wd.iso(self.at(0)))
+        self.world.stop_failures[SERVE] = 10_000
+
+        def modal_answers_after_two_stops(seconds):
+            if len(self.stops()) == 2:
+                self.world.stop_failures[SERVE] = 0
+        self.world.sleep_hook = modal_answers_after_two_stops
+        self.assertEqual(wd.main(['--config', str(path)], ops=self.world), wd.EXIT_DEADLINE)
+        self.assertEqual([(r['action'], r['stop']['reason'], r['stop']['confirmed']) for r in self.stops()],
+                         [('deadline', 'deadline', False), ('deadline', 'deadline', False), ('deadline', 'deadline', True)])
+
+    def test_a_pending_deadline_stop_ends_when_the_file_is_removed(self):
+        self.write_deadline(self.at(0))
+        path = self.config(deadlineFile=str(self.deadline_path))
+        self.world.stop_failures[SERVE] = 10_000
+
+        def remove_after_first_stop_then_ctrl_c(seconds):
+            if self.stops() and self.deadline_path.exists():
+                self.deadline_path.unlink()
+            if len(self.ledger()) >= 6:
+                raise KeyboardInterrupt
+        self.world.sleep_hook = remove_after_first_stop_then_ctrl_c
+        self.assertEqual(wd.main(['--config', str(path)], ops=self.world), wd.EXIT_OK)
+        self.assertEqual([r['stop']['confirmed'] for r in self.stops()], [False])
+        self.assertEqual(self.ledger()[-2]['action'], 'none')
+
+    def test_a_deadline_passing_while_checks_break_still_stops(self):
+        dog = self.dog(stopAtUtc=wd.iso(self.at(60)))
+        dog.check()
+
+        def broken_billing(errors, force=False):
+            raise RuntimeError('unexpected')
+        dog.read_billing = broken_billing
+        self.assertEqual(dog.watch(), wd.EXIT_DEADLINE)
+        stops = self.stops()
+        self.assertEqual([(r['action'], r['stop']['reason'], r['stop']['confirmed']) for r in stops],
+                         [('deadline', 'deadline', True)])
+        self.assertEqual(wd.parse_iso(stops[0]['stop']['startedAt']), self.at(60))
+
+    def test_a_limit_and_a_deadline_together_stop_as_a_limit(self):
+        self.world.container(C2, SERVE, T0 - timedelta(hours=11))
+        path = self.config(stopAtUtc=wd.iso(self.at(-60)))
+        self.assertEqual(wd.main(['--config', str(path)], ops=self.world), wd.EXIT_LIMIT)
+        self.assertEqual(self.stops()[-1]['stop']['reason'], 'limit')
+
+
 class Once(Base):
     def test_once_prints_one_line_and_stops_nothing(self):
         self.world.app(SERVE, SERVE_NAME)
@@ -1020,6 +1630,58 @@ class RealCommands(unittest.TestCase):
         self.assertEqual((done.code, done.stdout), (0, 'é 400'))
         self.assertEqual(ops.run(['factory-no-such-command-x'], 10).code, 127)
         self.assertEqual(ops.run([sys.executable, '-c', 'import time; time.sleep(30)'], 0.5).code, 124)
+        # No input (stdin is closed) and no shell (every word reaches the program as written).
+        self.assertEqual(ops.run([sys.executable, '-c', 'import sys; print(repr(sys.stdin.read()))'], 30).stdout.strip(),
+                         "''")
+        # Started from a process whose own input has data: the command still reads nothing.
+        helper = ('import importlib.util, sys\n'
+                  f'spec = importlib.util.spec_from_file_location("factory_spend_watchdog", {str(HERE / "watchdog.py")!r})\n'
+                  'wd = importlib.util.module_from_spec(spec); spec.loader.exec_module(wd)\n'
+                  'done = wd.SystemOps().run([sys.executable, "-c", "import sys; print(repr(sys.stdin.read()))"], 30)\n'
+                  'sys.stdout.write(done.stdout)\n')
+        fed = subprocess.run([sys.executable, '-c', helper], input='data for the watchdog\n', capture_output=True,
+                             text=True, timeout=60, check=False)
+        self.assertEqual((fed.returncode, fed.stdout.strip()), (0, "''"), fed.stderr)
+        literal = '$HOME & echo x | more %PATH% ; "quoted"'
+        self.assertEqual(ops.run([sys.executable, '-c', 'import sys; sys.stdout.write(sys.argv[1])', literal], 30).stdout,
+                         literal)
+
+    def test_a_command_started_in_the_background(self):
+        # Stop commands run in the background so Modal can be stopped again meanwhile.
+        ops = wd.SystemOps()
+        job = ops.start([sys.executable, '-c', 'import time; time.sleep(1); print("done")'], 30)
+        self.assertIsNone(job.wait(0), 'still running')
+        result = job.wait(30)
+        self.assertEqual((result.code, result.stdout.strip()), (0, 'done'))
+        self.assertIs(job.wait(0), result, 'asking again gives the same result')
+        self.assertEqual(ops.start([sys.executable, '-c', 'import time; time.sleep(30)'], 0.5).wait(30).code, 124)
+        broken = wd.SystemOps()
+
+        def run(argv, timeout):
+            raise RuntimeError('cannot start')
+        broken.run = run
+        with self.assertRaises(RuntimeError):
+            broken.start(['x'], 5).wait(10)
+
+    def test_a_timeout_ends_the_command_and_what_it_started(self):
+        # A stop command (for example node running another program) may start a child that keeps the output open.
+        # At the time limit both end, and the call returns at once instead of waiting for the child.
+        with tempfile.TemporaryDirectory() as folder:
+            pid_file = Path(folder) / 'child.pid'
+            code = ('import subprocess, sys, time\n'
+                    'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])\n'
+                    f'open({str(pid_file)!r}, "w").write(str(child.pid))\n'
+                    'time.sleep(60)\n')
+            began = time.monotonic()
+            done = wd.SystemOps().run([sys.executable, '-c', code], 5)
+            self.assertEqual(done.code, 124)
+            self.assertLess(time.monotonic() - began, 25)
+            child = int(pid_file.read_text(encoding='ascii'))
+            for _ in range(50):
+                if not process_alive(child):
+                    break
+                time.sleep(0.1)
+            self.assertFalse(process_alive(child), 'the child of the ended command is gone too')
 
     def test_process_start_times(self):
         ops = wd.SystemOps()
