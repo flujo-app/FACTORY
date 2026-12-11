@@ -2,8 +2,12 @@
 import { readFileSync } from 'node:fs';
 
 const [command, database, ...rest] = process.argv.slice(2);
-const usage = 'Usage: factory <create|agent|task|claim|status|pause|resume|template-list|template-read|template-create|template-update|template-delete|template-build|workflow> <database-path> [JSON | @file | -]\nWorkflow input: {"tool":"factory_workflow", "arguments":{"action":"list"}}; also factory_artifact, factory_knowledge, factory_workflow_templates, factory_workflow_events, factory_verification.\nBest-of-k attempts (experimental): factory swarm <info|strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck> [JSON | @file | -]\n';
-if (command === 'swarm') {
+const usage = 'Usage: factory <create|agent|task|claim|status|pause|resume|template-list|template-read|template-create|template-update|template-delete|template-build|workflow> <database-path> [JSON | @file | -]\nWorkflow input: {"tool":"factory_workflow", "arguments":{"action":"list"}}; also factory_artifact, factory_knowledge, factory_workflow_templates, factory_workflow_events, factory_verification.\nBest-of-k attempts (experimental): factory swarm <info|strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck> [JSON | @file | -]\nModel router (experimental): factory router --config <file | @file | ->\n';
+if (command === 'router') {
+  // Loads only the router modules; runs until SIGINT or SIGTERM.
+  const { runRouterCli } = await import('../src/router-cli.mjs');
+  process.exitCode = await runRouterCli(process.argv.slice(3));
+} else if (command === 'swarm') {
   // Loads only the swarm modules, not the database or workflow code.
   const { runSwarmCli } = await import('../src/swarm-cli.mjs');
   process.exitCode = await runSwarmCli(process.argv.slice(3));

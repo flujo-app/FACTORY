@@ -417,3 +417,113 @@ test('a wall-clock jump during a call changes neither the measured time nor the 
   assert.ok(record.totalMs >= 600 && record.totalMs < 60_000, `totalMs ${record.totalMs}`);
   assert.ok(record.firstByteMs >= 0 && record.firstByteMs <= record.totalMs, `firstByteMs ${record.firstByteMs}`);
 });
+
+// Fakes and one router with both hooks; the usage records and exchange events arrive in call order.
+async function setupExchange(t, plan = {}) {
+  const fake = await startFakeUpstream({ key: GPU_KEY, ...plan });
+  t.after(() => fake.close());
+  const gpus = [{ id: 'gpu0', url: fake.url, key: GPU_KEY }];
+  const registry = createPinRegistry({ gpus });
+  const order = [], usage = [], exchanges = [];
+  const router = await startModelRouter({ gpus, registry: registry.reader(), clientKeys: [CLIENT_KEY],
+    onUsage: record => { order.push('usage'); usage.push(record); }, onExchange: event => { order.push('exchange'); exchanges.push(event); } });
+  t.after(() => router.close());
+  const settle = async count => { for (let tries = 0; tries < 200 && exchanges.length < count; tries++) await new Promise(resolve => setTimeout(resolve, 10)); };
+  return { fake, router, order, usage, exchanges, settle, base: task => `${router.url}/t/${task}/v1` };
+}
+// The answer a streaming client would get, collected from the exact bytes the fake sent.
+const collectSent = (api, sent) => {
+  const events = [];
+  for (const frame of Buffer.concat(sent).toString('utf8').split(/\r?\n\r?\n/)) {
+    const lines = frame.split(/\r?\n/), data = lines.filter(line => line.startsWith('data: ')).map(line => line.slice(6));
+    if (data.length) events.push({ event: lines.find(line => line.startsWith('event: '))?.slice(7) ?? 'message', data: data.join('\n') });
+  }
+  return collectStream(api, events);
+};
+
+test('onExchange gets the request and the collected answer for every API, streaming or not', async t => {
+  const { fake, base, order, usage, exchanges, settle } = await setupExchange(t, { reply: 'tool', tickMs: 5, delayMs: 20 });
+  const calls = [
+    ['chat', 'chat/completions', chatBody({ temperature: 0.1 })],
+    ['responses', 'responses', { model: 'fake-model', input: [{ role: 'user', content: 'hi' }] }],
+    ['anthropic', 'messages', { model: 'fake-model', max_tokens: 9, system: 'Be brief.', messages: [{ role: 'user', content: 'hi' }] }],
+  ];
+  let count = 0;
+  for (const [api, path, body] of calls) {
+    for (const stream of [false, true]) {
+      const request = stream ? { ...body, stream: true } : body;
+      const answer = await call(`${base('task-x')}/${path}`, { headers: auth, body: request });
+      assert.equal(answer.status, 200, `${api} ${stream}`);
+      await settle(++count);
+      const event = exchanges.at(-1), record = usage.at(-1);
+      assert.deepEqual(Object.keys(event).sort(), ['api', 'clientStream', 'error', 'firstByteMs', 'gpuId', 'request', 'response', 'startedAt', 'status', 'taskId', 'totalMs']);
+      assert.deepEqual([event.taskId, event.gpuId, event.api, event.clientStream, event.status, event.error], ['task-x', 'gpu0', api, stream, 200, null]);
+      assert.deepEqual([event.startedAt, event.firstByteMs, event.totalMs], [record.at, record.firstByteMs, record.totalMs]);
+      assert.equal(new Date(event.startedAt).toISOString(), event.startedAt);
+      assert.deepEqual(event.request, request, 'the parsed client body, not the upstream one');
+      if (stream) assert.deepEqual(event.response, collectSent(api, fake.requests.at(-1).sent), 'a streamed answer is collected too');
+      else assert.deepEqual(event.response, answer.json, 'the same answer the client got');
+    }
+  }
+  assert.deepEqual(exchanges[0].response.choices[0].message.tool_calls[0].function.name, 'run');
+  assert.deepEqual(exchanges[1].response.choices[0].message.reasoning_content, 'Thinking about it.');
+  assert.equal(exchanges[3].response.status, 'completed');
+  assert.deepEqual(exchanges[5].response.content.map(block => block.type), ['thinking', 'text', 'tool_use']);
+  assert.deepEqual(exchanges[5].response.content[2].input, FAKE_TOOL_INPUT);
+  assert.deepEqual(order, Array.from({ length: 6 }, () => ['usage', 'exchange']).flat(), 'onUsage first, then onExchange, once each');
+
+  const models = await call(`${base('task-x')}/models`, { method: 'GET', headers: auth });
+  assert.equal(models.status, 200);
+  await settle(7);
+  assert.deepEqual([exchanges[6].api, exchanges[6].request, exchanges[6].response, exchanges[6].error], ['models', null, null, null]);
+});
+
+test('onExchange reports refused, failed and broken requests once, with what arrived', async t => {
+  const { fake, base, router, exchanges, settle } = await setupExchange(t);
+  assert.equal((await call(`${router.url}/t/task-e/v1/chat/completions`, { body: chatBody() })).status, 401);
+  assert.equal((await call(`${router.url}/v1/chat/completions`, { headers: auth, body: chatBody() })).status, 404);
+  assert.equal((await call(`${base('task-e')}/chat/completions`, { headers: auth, body: '{"model":' })).status, 400);
+  assert.equal((await call(`${base('task-e')}/chat/completions`, { headers: auth, body: '[1]' })).status, 400);
+  await settle(2);
+  assert.equal(exchanges.length, 2, 'requests that name no task are not reported');
+  assert.deepEqual(exchanges.map(event => [event.status, event.error, event.request, event.response, event.gpuId]), [[400, 'ROUTER_BAD_REQUEST', null, null, null], [400, 'ROUTER_BAD_REQUEST', null, null, null]]);
+
+  fake.options.status = 400;
+  assert.equal((await call(`${base('task-e')}/chat/completions`, { headers: auth, body: chatBody({ stream: true }) })).status, 400);
+  await settle(3);
+  assert.deepEqual([exchanges[2].status, exchanges[2].error, exchanges[2].response], [400, null, null], 'an error answer from the GPU is not an answer');
+  assert.deepEqual(exchanges[2].request, chatBody({ stream: true }));
+
+  fake.options.status = 200;
+  fake.options.breakAfter = 4;
+  for (const stream of [false, true]) await call(`${base('task-e')}/chat/completions`, { headers: auth, body: chatBody({ stream }) });
+  await settle(5);
+  for (const event of exchanges.slice(3, 5)) {
+    assert.equal(event.error, 'ROUTER_UPSTREAM_BROKE');
+    assert.equal(event.response.choices[0].finish_reason, null, 'the part that arrived, without an end');
+    assert.equal(event.response.choices[0].message.content, fakeText(2), 'two of three deltas came before the break');
+  }
+
+  fake.options.breakAfter = null;
+  fake.options.status = 503;
+  assert.equal((await call(`${base('task-e')}/chat/completions`, { headers: auth, body: chatBody() })).status, 502);
+  await settle(6);
+  assert.deepEqual([exchanges[5].status, exchanges[5].error, exchanges[5].response, exchanges[5].firstByteMs], [502, 'ROUTER_UPSTREAM_FAILED', null, null]);
+  assert.equal(exchanges.length, 6);
+});
+
+test('an exchange callback that throws or rejects never breaks a request, and a wrong one is refused', async t => {
+  const fake = await startFakeUpstream({ key: GPU_KEY });
+  t.after(() => fake.close());
+  const gpus = [{ id: 'gpu0', url: fake.url, key: GPU_KEY }];
+  const registry = createPinRegistry({ gpus });
+  const seen = [];
+  for (const onExchange of [async () => { throw new Error('log down'); }, () => { throw new Error('log down'); }]) {
+    const router = await startModelRouter({ gpus, registry: registry.reader(), clientKeys: [CLIENT_KEY], onExchange: event => { seen.push(event.status); return onExchange(); } });
+    t.after(() => router.close());
+    for (const stream of [false, true]) assert.equal((await call(`${router.url}/t/task-l/v1/chat/completions`, { headers: auth, body: chatBody({ stream }) })).status, 200);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(seen, [200, 200, 200, 200]);
+  for (const onExchange of [null, 'log', {}]) await assert.rejects(startModelRouter({ gpus, registry: registry.reader(), clientKeys: [CLIENT_KEY], onExchange }), TypeError);
+});

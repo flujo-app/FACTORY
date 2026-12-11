@@ -580,3 +580,98 @@ spent or the deadline has passed, and the decision then says `incomplete`.
 `stuck` reads the agent's turns (`factory.swarm.turns/1`) and says whether it
 is stuck: the same command 3 times in a row, no file changed in 15 turns, or
 more than 80% of the context window used.
+
+## Model router (experimental)
+
+`factory router` runs a small router in front of one or more model servers
+that speak the OpenAI API, such as the self-hosted vLLM endpoints from
+[selfhost/README.md](selfhost/README.md). Each agent gets its own address,
+`http://<router>/t/<task>/v1` (Anthropic-style clients use
+`http://<router>/t/<task>`), where `<task>` is 1 to 128 letters, digits, dots,
+dashes or underscores. The router:
+
+- sends every call of one task to the same GPU, so that GPU keeps the task's
+  conversation in its prompt cache,
+- moves a task to another GPU only before any byte of an answer has arrived,
+  and keeps long answers alive,
+- always streams from the GPU, and gives a client that did not ask for
+  streaming the whole answer at the end,
+- records every call in up to three logs.
+
+**Experimental.** The command, its config and its log formats may change in a
+minor release; a changed format gets a new id. The router is not part of the
+SDK.
+
+```
+factory router --config <file | @file | ->
+```
+
+The config is one JSON object, `factory.router.config/1`:
+
+```json
+{ "schema": "factory.router.config/1", "host": "127.0.0.1", "port": 8080,
+  "gpus": [ { "id": "gpu-1", "url": "https://<model host>/v1", "keyEnv": "GPU_KEY" } ],
+  "clientKeyEnv": "ROUTER_KEY",
+  "timeouts": { "connectMs": 10000, "firstByteMs": 1800000, "idleMs": 600000 },
+  "usageLog": "/abs/usage.jsonl", "requestLog": "/abs/requests.jsonl", "responseLog": "/abs/responses.jsonl" }
+```
+
+- `host` defaults to `127.0.0.1` and `port` to 8080 (0 picks a free port).
+  Each GPU `url` is an http or https address that ends in `/v1`.
+- Keys come only from environment variables: `clientKeyEnv` names the
+  variable with the key your agents must send (as `Authorization: Bearer` or
+  `x-api-key`), and `keyEnv` the one with a GPU's key (leave it out for a
+  server without a key). Each key needs at least 32 characters and no spaces.
+  Unknown config fields are refused, so a key can never sit in the file.
+- `timeouts` (all optional, in milliseconds): `connectMs` to reach a GPU,
+  `firstByteMs` until the answer starts, `idleMs` of silence inside an answer,
+  `downMs` that a failed GPU is skipped.
+- Each log is optional and needs an absolute path of its own; missing folders
+  are created.
+
+Once it listens, the router prints one line
+`{"schema":"factory.router.started/1","url":...,"gpus":[...]}` and keeps
+running. It stops on SIGINT or SIGTERM (SIGBREAK on Windows), or on the message
+`{"schema":"factory.router.stop/1"}` when it was started with an IPC channel
+(on Windows a parent process cannot send a SIGTERM that Node can catch, so use
+the message there). It then finishes the logs and prints
+`{"schema":"factory.router.stopped/1","requests":N}` with exit code 0. An error
+is one line `{"code": "...", "message": "..."}` on standard error with exit
+code 1: `ROUTER_USAGE`, `ROUTER_CONFIG`, `ROUTER_KEY` (a key is missing, too
+short or holds spaces; the message names the variable, never the key),
+`ROUTER_LOG` or `ROUTER_LISTEN`. If a log cannot be written while it runs, it
+prints one `factory.router.warning/1` line per log and goes on.
+
+Agents get the GPU's answer as it is, or a router error
+`{"error": {"type": "router_error", "code", "message"}}`, for example
+`ROUTER_AUTH` (401, wrong or missing key), `ROUTER_NO_TASK` (404),
+`ROUTER_BAD_REQUEST` (400), `ROUTER_UPSTREAM_FAILED` (502) or
+`ROUTER_NO_UPSTREAM` (503).
+
+The logs are JSON lines. Each line is written at once and the files are synced
+to disk when the router stops. Any text equal to a key is replaced by
+`[redacted]` before a line is written. The request and response logs hold the
+full prompts and answers, so keep them as private as the code itself.
+
+- Usage log: one `factory.router.usage/1` record per call: `at`, `taskId`,
+  `gpuId`, `api` (`chat`, `responses`, `anthropic` or `models`), `model`,
+  `clientStream`, `status`, `inputTokens`, `outputTokens`,
+  `cachedInputTokens`, `firstByteMs`, `totalMs`, `tries`, `pinned` and `error`
+  when there was one.
+- Request log: `factory.router.request/1`
+  `{seq, at, taskId, api, base, messages, params}`. `seq` counts the calls of
+  this process from 1 in the order they end, since a line is written when its
+  call is over (`at` is when the call came in). Agents send their whole
+  conversation again with every call, so the log keeps only what is new: when
+  the previous call of the same task and API sent a list of messages that is
+  the exact start of this call's list, `base` is that call's `seq` and
+  `messages` holds only the new messages. Otherwise `base` is null and
+  `messages` is the whole list. For the Responses API the list is `input` (a
+  text input counts as one user message). `params` is the rest of the request
+  (model, tools, settings; for Anthropic also `system`).
+- Response log: `factory.router.response/1`
+  `{seq, at, taskId, gpuId, api, status, clientStream, firstByteMs, totalMs,
+  usage, response, error}`, with the same `seq` as the request. `response` is
+  the whole answer (a Chat Completions, Responses or Anthropic answer, also
+  for streaming clients; for a broken stream the part that arrived), and
+  `usage` holds `inputTokens`, `outputTokens` and `cachedInputTokens`.
