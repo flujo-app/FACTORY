@@ -6,8 +6,12 @@
   "fallback": false,
   "incomplete": false,
   "order": ["a3", "a2", "a1", "a4"],
+  "decidedBy": "judge",
+  "tieSet": ["a3"],
+  "ties": [{ "above": "a2", "below": "a1", "decidedBy": "smaller-change" }, { "above": "a1", "below": "a3", "decidedBy": "group-size" }],
+  "tieBreak": null,
   "passingStrategies": ["minimal-change", "repeat", "review-own-diff"],
   "judge": { "enabled": true, "applied": true, "margin": 487 },
   "needsJudge": [],
-  "decisionDigest": "71b3ca345c4c17bbc1028c1d855cefe573e03123b55fe502bbce42f037a0cafd"
+  "decisionDigest": "3aee9007a4dfe859187fe3ba332a3e0802d707b29b95a6b88c332ab2eb6868ce"
 }

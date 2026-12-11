@@ -1,0 +1,340 @@
+{
+  "schema": "factory.swarm.candidates/1",
+  "taskId": "example/cross-group-tie",
+  "seed": "fixture-seed-cross",
+  "base": {
+    "build": [
+      {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 3000
+      },
+      {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 3100
+      }
+    ],
+    "oldTests": [
+      {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 9001,
+        "results": {
+          "table/TestLoad": "pass",
+          "table/TestDump": "pass"
+        }
+      },
+      {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 9002,
+        "results": {
+          "table/TestLoad": "pass",
+          "table/TestDump": "pass"
+        }
+      }
+    ],
+    "writerTests": {
+      "w1": [
+        {
+          "exitCode": null,
+          "timedOut": false,
+          "wallMs": 801,
+          "results": {
+            "nested-table": "fail",
+            "inline-array": "fail"
+          }
+        },
+        {
+          "exitCode": null,
+          "timedOut": false,
+          "wallMs": 802,
+          "results": {
+            "nested-table": "fail",
+            "inline-array": "fail"
+          }
+        },
+        {
+          "exitCode": null,
+          "timedOut": false,
+          "wallMs": 803,
+          "results": {
+            "nested-table": "fail",
+            "inline-array": "fail"
+          }
+        }
+      ]
+    }
+  },
+  "writers": [
+    {
+      "id": "w1",
+      "leak": "clean",
+      "tests": [
+        "nested-table",
+        "inline-array"
+      ]
+    }
+  ],
+  "attempts": [
+    {
+      "id": "a1",
+      "strategy": "repeat",
+      "wave": 1,
+      "status": "submitted",
+      "patch": {
+        "sha256": "406f22ee125e2ae5f9c07fc89bf2938e50014730610a5ff8d7925401499ec509",
+        "bytes": 900,
+        "treeId": "7c3ba1891b745de1007419601473c00572a7b627",
+        "commitId": "3ba12e50a103998de2a6d8561ebaa0c8f9ebbcd4"
+      },
+      "brokeRule": false,
+      "leak": "clean",
+      "applies": true,
+      "build": {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 3001
+      },
+      "oldTests": [
+        {
+          "exitCode": 0,
+          "timedOut": false,
+          "wallMs": 9101,
+          "results": {
+            "table/TestLoad": "pass",
+            "table/TestDump": "pass"
+          }
+        }
+      ],
+      "writerTests": {
+        "w1": [
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 822,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          },
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 823,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          },
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 824,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          }
+        ]
+      },
+      "behaviour": {
+        "outcome": "same",
+        "cases": 12,
+        "differing": 0
+      }
+    },
+    {
+      "id": "a2",
+      "strategy": "small-steps",
+      "wave": 1,
+      "status": "submitted",
+      "patch": {
+        "sha256": "3b3d6487e2b914c1f2ccb0ccda46c03f1f0f449d8a086cac4420532603889b06",
+        "bytes": 1500,
+        "treeId": "de69099c90978cf38696ec024c40d90f3a533ab0",
+        "commitId": "30b2b9c66a1778788748ba1079a43cc3ef402d81"
+      },
+      "brokeRule": false,
+      "leak": "clean",
+      "applies": true,
+      "build": {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 3002
+      },
+      "oldTests": [
+        {
+          "exitCode": 0,
+          "timedOut": false,
+          "wallMs": 9102,
+          "results": {
+            "table/TestLoad": "pass",
+            "table/TestDump": "pass"
+          }
+        }
+      ],
+      "writerTests": {
+        "w1": [
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 823,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          },
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 824,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          },
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 825,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          }
+        ]
+      },
+      "behaviour": {
+        "outcome": "same",
+        "cases": 12,
+        "differing": 0
+      }
+    },
+    {
+      "id": "a3",
+      "strategy": "data-first",
+      "wave": 1,
+      "status": "submitted",
+      "patch": {
+        "sha256": "ff33d372c1e9ea3ae6f3babe58dfc540a35475bdbacaa25729d02686d34241f7",
+        "bytes": 1000,
+        "treeId": "244c6c6ad2965a825730e5c8afc49ebacde8f434",
+        "commitId": "a121baa228c0d94529f7e1ccafd7701d4f81f715"
+      },
+      "brokeRule": false,
+      "leak": "clean",
+      "applies": true,
+      "build": {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 3003
+      },
+      "oldTests": [
+        {
+          "exitCode": 0,
+          "timedOut": false,
+          "wallMs": 9103,
+          "results": {
+            "table/TestLoad": "pass",
+            "table/TestDump": "pass"
+          }
+        }
+      ],
+      "writerTests": {
+        "w1": [
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 824,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          },
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 825,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          },
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 826,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "a4",
+      "strategy": "minimal-change",
+      "wave": 1,
+      "status": "submitted",
+      "patch": {
+        "sha256": "cd7e7f9fbb7aba6fcc4559cd06524191bf0bfee23481127e3ad980f518f1ffea",
+        "bytes": 1600,
+        "treeId": "92db4a5289cbeaea122e253ef36331934c643295",
+        "commitId": "10c473ede3600e47e9e738f261208a58b74252be"
+      },
+      "brokeRule": false,
+      "leak": "clean",
+      "applies": true,
+      "build": {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 3004
+      },
+      "oldTests": [
+        {
+          "exitCode": 0,
+          "timedOut": false,
+          "wallMs": 9104,
+          "results": {
+            "table/TestLoad": "pass",
+            "table/TestDump": "pass"
+          }
+        }
+      ],
+      "writerTests": {
+        "w1": [
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 825,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          },
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 826,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          },
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 827,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

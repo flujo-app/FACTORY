@@ -1,5 +1,6 @@
 {
-  "decisionDigest": "96668aac543192604c505f828f19b53d8a4c075fcd981f315254150b44cc8f8d",
+  "decisionDigest": "a6387d25cd4cc7414a0fef31eb28eefeb46c656a0fca2b4fb53716b555aa6aa6",
+  "decidedBy": "only-candidate",
   "pick": "a1",
   "confidence": "low",
   "fallback": true,

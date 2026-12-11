@@ -1,0 +1,206 @@
+{
+  "schema": "factory.swarm.candidates/1",
+  "taskId": "example/size-tie",
+  "seed": "fixture-seed-size-3",
+  "base": {
+    "build": [
+      {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 3000
+      },
+      {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 3100
+      }
+    ],
+    "oldTests": [
+      {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 9001,
+        "results": {
+          "table/TestLoad": "pass",
+          "table/TestDump": "pass"
+        }
+      },
+      {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 9002,
+        "results": {
+          "table/TestLoad": "pass",
+          "table/TestDump": "pass"
+        }
+      }
+    ],
+    "writerTests": {
+      "w1": [
+        {
+          "exitCode": null,
+          "timedOut": false,
+          "wallMs": 801,
+          "results": {
+            "nested-table": "fail",
+            "inline-array": "fail"
+          }
+        },
+        {
+          "exitCode": null,
+          "timedOut": false,
+          "wallMs": 802,
+          "results": {
+            "nested-table": "fail",
+            "inline-array": "fail"
+          }
+        },
+        {
+          "exitCode": null,
+          "timedOut": false,
+          "wallMs": 803,
+          "results": {
+            "nested-table": "fail",
+            "inline-array": "fail"
+          }
+        }
+      ]
+    }
+  },
+  "writers": [
+    {
+      "id": "w1",
+      "leak": "clean",
+      "tests": [
+        "nested-table",
+        "inline-array"
+      ]
+    }
+  ],
+  "attempts": [
+    {
+      "id": "a1",
+      "strategy": "interface-first",
+      "wave": 1,
+      "status": "submitted",
+      "patch": {
+        "sha256": "406f22ee125e2ae5f9c07fc89bf2938e50014730610a5ff8d7925401499ec509",
+        "bytes": 1800,
+        "treeId": "7c3ba1891b745de1007419601473c00572a7b627",
+        "commitId": "3ba12e50a103998de2a6d8561ebaa0c8f9ebbcd4"
+      },
+      "brokeRule": false,
+      "leak": "clean",
+      "applies": true,
+      "build": {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 3001
+      },
+      "oldTests": [
+        {
+          "exitCode": 0,
+          "timedOut": false,
+          "wallMs": 9101,
+          "results": {
+            "table/TestLoad": "pass",
+            "table/TestDump": "pass"
+          }
+        }
+      ],
+      "writerTests": {
+        "w1": [
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 822,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          },
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 823,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          },
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 824,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "a2",
+      "strategy": "review-own-diff",
+      "wave": 1,
+      "status": "submitted",
+      "patch": {
+        "sha256": "3b3d6487e2b914c1f2ccb0ccda46c03f1f0f449d8a086cac4420532603889b06",
+        "bytes": 1200,
+        "treeId": "de69099c90978cf38696ec024c40d90f3a533ab0",
+        "commitId": "30b2b9c66a1778788748ba1079a43cc3ef402d81"
+      },
+      "brokeRule": false,
+      "leak": "clean",
+      "applies": true,
+      "build": {
+        "exitCode": 0,
+        "timedOut": false,
+        "wallMs": 3002
+      },
+      "oldTests": [
+        {
+          "exitCode": 0,
+          "timedOut": false,
+          "wallMs": 9102,
+          "results": {
+            "table/TestLoad": "pass",
+            "table/TestDump": "pass"
+          }
+        }
+      ],
+      "writerTests": {
+        "w1": [
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 823,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          },
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 824,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          },
+          {
+            "exitCode": null,
+            "timedOut": false,
+            "wallMs": 825,
+            "results": {
+              "nested-table": "pass",
+              "inline-array": "pass"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

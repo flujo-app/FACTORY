@@ -3,9 +3,10 @@ import { contentDigest, sha256 } from './artifacts.mjs';
 // The picker: one pure function ranks the attempts at one task and picks one whole attempt.
 // Scores are whole numbers in thousandths, so the output is the same on every Node version and platform.
 export const SELECT_RULE = Object.freeze({
-  version: 'select/1',
+  version: 'select/2',
   weights: Object.freeze({ writer: 10, oldPass: 1, newFailure: 5, newFailureCap: 4, behaviour: 10 }),
-  nearTie: 0.5, judgeTop: 4, judgeMinMargin: 0.1 });
+  nearTie: 0.5, judgeTop: 4, judgeMinMargin: 0.1,
+  tieOrder: Object.freeze(['rankValue', 'groupSize', 'patchBytes', 'tieHash']) });
 
 const TIER_STEP = 100 * 1000;   // 100 points between tiers, more than any score can make up
 const ID = /^[a-z][a-z0-9_-]{0,31}$/, TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
@@ -200,8 +201,25 @@ export function selectAttempt(candidates) {
   }
   for (const r of rows) r.groupSize = r.excluded ? 0 : sizes.get(r.signature);
 
-  // 10. Order: rank value, then group size, then the seeded hash. Never input order.
-  const order = [...eligible].sort((x, y) => y.rankValue - x.rankValue || y.groupSize - x.groupSize || byText(x.tieHash, y.tieHash));
+  // 10. Order: rank value, then group size, then the smaller change (fewer bytes in the stripped patch), then the
+  // seeded hash. Never input order. Eligible attempts always have a patch.
+  const order = [...eligible].sort((x, y) => y.rankValue - x.rankValue || y.groupSize - x.groupSize
+    || x.a.patch.bytes - y.a.patch.bytes || byText(x.tieHash, y.tieHash));
+  // The tie log describes this order, before any judge re-ordering: every neighbour pair with equal rank value and
+  // the first key after the rank value that tells them apart.
+  const tieKey = (x, y) => x.groupSize !== y.groupSize ? 'group-size' : x.a.patch.bytes !== y.a.patch.bytes ? 'smaller-change' : 'seeded-hash';
+  const tiePairs = [];
+  for (let index = 0; index + 1 < order.length; index++) {
+    const [above, below] = [order[index], order[index + 1]];
+    if (above.rankValue === below.rankValue) tiePairs.push({ above, below, decidedBy: tieKey(above, below) });
+  }
+  for (const { above, below, decidedBy } of tiePairs) {
+    above.tieLine = {
+      'group-size': `It ties with ${below.id} on score and has the larger group (${above.groupSize} against ${below.groupSize}).`,
+      'smaller-change': `It ties with ${below.id} on score and group size and has the smaller change (${above.a.patch.bytes} bytes against ${below.a.patch.bytes}).`,
+      'seeded-hash': `It ties with ${below.id} on score, group size and change size; the seeded tie-break puts it first.`,
+    }[decidedBy];
+  }
 
   // 9. Judge (off unless enabled): re-orders the near-tie block only with every vote in both orders and a clear margin.
   const judgeOn = c.judge?.enabled === true, judge = { enabled: judgeOn, applied: false, margin: null }, needsJudge = [];
@@ -247,6 +265,24 @@ export function selectAttempt(candidates) {
     const clear = mates.length >= 2 && new Set(mates.map(r => r.a.strategy)).size >= 2 && (!judgeOn || judge.applied && kept);
     confidence = clear ? 'high' : 'medium';
   }
+
+  // What put the pick first. A tie-break against a runner-up of another behaviour group caps confidence at medium.
+  let decidedBy = null, tieBreak = null;
+  if (pick && !runnerUp) decidedBy = 'only-candidate';
+  else if (pick && judge.applied) decidedBy = 'judge';
+  else if (pick && pick.rankValue !== runnerUp.rankValue) decidedBy = pick.rankValue - runnerUp.rankValue >= TIER_STEP ? 'tier' : 'score';
+  else if (pick) {
+    decidedBy = tieKey(pick, runnerUp);
+    const both = value => [value(pick), value(runnerUp)];
+    tieBreak = { pick: pick.id, runnerUp: runnerUp.id, decidedBy, sameGroup: pick.signature === runnerUp.signature,
+      groupSize: both(r => r.groupSize), patchBytes: both(r => r.a.patch.bytes), tieHash: both(r => r.tieHash) };
+  }
+  if (tieBreak && !tieBreak.sameGroup && ['smaller-change', 'seeded-hash'].includes(decidedBy) && confidence !== 'low') {
+    confidence = 'medium';
+    pick.capLine = 'Confidence is at most medium because a tie-break chose between attempts that behave differently on the checks.';
+  }
+  const tieSet = pick ? order.filter(r => r.rankValue === pick.rankValue && r.groupSize === pick.groupSize
+    && r.a.patch.bytes === pick.a.patch.bytes).map(r => r.id).sort(byText) : [];
   const passingStrategies = [...new Set(order.filter(r => r.tier === 0 && r.passesAll).map(r => r.a.strategy))].sort(byText);
 
   const reasons = r => {
@@ -260,19 +296,23 @@ export function selectAttempt(candidates) {
     if (old.status === 'active') out.push(n ? `It breaks ${n} old test${n === 1 ? ' that passes' : 's that pass'} on the original code.` : 'It keeps every old test that passes on the original code.');
     out.push(valid.length ? `It passes ${passed} of ${valid.length} valid writer tests.` : 'There is no valid writer test to check it with.');
     if (r.different) out.push(`It behaves differently on ${a.behaviour.differing} of ${a.behaviour.cases} compared cases.`);
+    if (r.tieLine) out.push(r.tieLine);
     if (r.judgePlace) out.push(`The judge put it in place ${r.judgePlace} of the ${block.length} closest attempts.`);
+    if (r.capLine) out.push(r.capLine);
     return out;
   };
   const entry = r => ({ id: r.id, eligible: !r.excluded, ...(r.excluded ? { excludedBecause: r.excluded } : {}),
     tier: r.tier, score: r.score, rankValue: r.rankValue, passesAll: r.passesAll, newFailures: r.newFailures, writerShare: r.writerShare,
-    group: r.group, groupSize: r.groupSize, tieHash: r.tieHash, reasons: reasons(r) });
+    group: r.group, groupSize: r.groupSize, patchBytes: r.a.patch?.bytes ?? null, tieHash: r.tieHash, reasons: reasons(r) });
 
   const selection = {
     schema: 'factory.swarm.selection/1', taskId: c.taskId,
-    rule: { ...SELECT_RULE, weights: { ...SELECT_RULE.weights } },
+    rule: { ...SELECT_RULE, weights: { ...SELECT_RULE.weights }, tieOrder: [...SELECT_RULE.tieOrder] },
     pick: pick && { id: pick.id, patchSha256: pick.a.patch.sha256, patchBytes: pick.a.patch.bytes, treeId: pick.a.patch.treeId, commitId: pick.a.patch.commitId },
     runnerUp: runnerUp && { id: runnerUp.id, patchSha256: runnerUp.a.patch.sha256 },
     margin: runnerUp ? pick.rankValue - runnerUp.rankValue : null,   // below 0 only when the judge re-ordered
+    decidedBy, tieSet,
+    ties: tiePairs.map(({ above, below, decidedBy: key }) => ({ above: above.id, below: below.id, decidedBy: key })), tieBreak,
     confidence, fallback, incomplete: c.limitsHit === true,
     checks: {
       build: buildActive ? 'active' : 'skipped',

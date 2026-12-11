@@ -16,5 +16,12 @@
       "dropped": [{ "id": "w1:feature-works", "reason": "No attempt that builds passes it." }]
     }
   },
-  "decisionDigest": "9bfa8ccc23ac5ecc0bd78201054950ebb6b35e9988aed85762f030ead17630ec"
+  "decidedBy": "smaller-change",
+  "tieSet": ["a1"],
+  "ties": [{ "above": "a1", "below": "a2", "decidedBy": "smaller-change" }],
+  "tieBreak": {
+    "pick": "a1", "runnerUp": "a2", "decidedBy": "smaller-change", "sameGroup": true, "groupSize": [2, 2], "patchBytes": [900, 1300],
+    "tieHash": ["bb7178124abea656f77e3d1f5923c68f890b434bb44c88653773b9dfebc44a6e", "f21265e84d69ecc427e679792ab74fc2d674cc8b7be08850c3b7c046d26983dc"]
+  },
+  "decisionDigest": "92d4ed85ec625f0c6e60f1461daf6fa72a1447537134f161dd4d46e10e89eb5a"
 }

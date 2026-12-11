@@ -1,5 +1,6 @@
 {
-  "decisionDigest": "011249146fa70c7e8a5adaea54fd1c66ff2f9598c95de74503ca9a9485512afa",
+  "decisionDigest": "78b0e3bf120e75d3c00c3f29e52f900704d9c34cbf7e05d45352be8a0ba4a051",
+  "decidedBy": "seeded-hash",
   "pick": "a7",
   "confidence": "high",
   "fallback": false,

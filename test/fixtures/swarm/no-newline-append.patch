@@ -1,0 +1,23 @@
+diff --git a/tests/test_end.py b/tests/test_end.py
+index 5555555..6666666 100644
+--- a/tests/test_end.py
++++ b/tests/test_end.py
+@@ -1,2 +1,5 @@
+ def test_one():
+-    assert True
+\ No newline at end of file
++    assert True
++
++def test_two():
++    assert 1 == 1
+diff --git a/tests/test_tail.py b/tests/test_tail.py
+index 7777777..8888888 100644
+--- a/tests/test_tail.py
++++ b/tests/test_tail.py
+@@ -1,2 +1,3 @@
+ def test_one():
+-    assert True
+\ No newline at end of file
++    assert False
++    assert True
+\ No newline at end of file

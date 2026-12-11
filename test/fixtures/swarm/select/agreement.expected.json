@@ -1,11 +1,18 @@
 {
-  "pick": "a2",
-  "runnerUp": "a1",
+  "pick": "a1",
+  "runnerUp": "a2",
   "margin": 0,
   "confidence": "high",
   "fallback": false,
   "incomplete": false,
-  "order": ["a2", "a1", "a3", "a4"],
+  "order": ["a1", "a2", "a3", "a4"],
+  "decidedBy": "smaller-change",
+  "tieSet": ["a1"],
+  "ties": [{ "above": "a1", "below": "a2", "decidedBy": "smaller-change" }],
+  "tieBreak": {
+    "pick": "a1", "runnerUp": "a2", "decidedBy": "smaller-change", "sameGroup": true, "groupSize": [2, 2], "patchBytes": [2048, 2311],
+    "tieHash": ["855287f76f36dcbfd94a1e6fcda08dabfa5dbbf01af4dfd14c936689e1862b9c", "6ef3bb6d10d91023d9a424de7a8c9cbb9f672f8f6d63dbe3b22f90118f741284"]
+  },
   "passingStrategies": ["repeat", "reproduce-first"],
   "checks": {
     "build": "active",
@@ -16,5 +23,5 @@
       "dropped": [{ "id": "w2:slice-zero-step", "reason": "It passes on the original code." }]
     }
   },
-  "decisionDigest": "4a6f3ec62ecadcef3964ba48081d7baf7ed4399efeea0508d8c8845cf78d2c8a"
+  "decisionDigest": "e6a708cd9b5d6ae2175546b5ac7b095603b9485ca285514f5f9facc628dae296"
 }
