@@ -208,13 +208,18 @@ export function pickStrategies({ count, used = [], stats = null, seed, floor = 0
     .slice(0, count).map(entry => entry.id);
 }
 
+// Turns without a changed file before the no-change rule stops an agent, unless the input names its own limit.
+const NO_CHANGE_TURNS = 15;
+
 /** factory.swarm.turns/1 -> factory.swarm.stuck/1. First matching rule wins. */
 export function isStuck(input) {
   if (!isObject(input)) throw new TypeError('The turns input must be an object.');
-  fields(input, 'turns input', ['turns'], ['schema', 'contextWindow']);
+  fields(input, 'turns input', ['turns'], ['schema', 'contextWindow', 'noChangeTurns']);
   need(input.schema === undefined || input.schema === 'factory.swarm.turns/1', 'turns input schema must be factory.swarm.turns/1.');
   const contextWindow = input.contextWindow ?? null;
   need(contextWindow === null || Number.isSafeInteger(contextWindow) && contextWindow > 0, 'contextWindow must be a whole number above 0, or null.');
+  const noChange = input.noChangeTurns === undefined ? NO_CHANGE_TURNS : input.noChangeTurns;
+  need(Number.isSafeInteger(noChange) && noChange >= 0, 'noChangeTurns must be a whole number of at least 0 (0 turns the no-change rule off).');
   need(Array.isArray(input.turns), 'turns must be a list.');
   input.turns.forEach((turn, index) => {
     fields(turn, `turns[${index}]`, ['command', 'changed', 'promptTokens']);
@@ -226,8 +231,8 @@ export function isStuck(input) {
   const lastThree = turns.slice(-3).map(turn => turn.command?.trim() ?? '');
   if (lastThree.length === 3 && lastThree[0] !== '' && lastThree.every(command => command === lastThree[0]))
     return result(true, 'same-command', 'The last 3 turns ran the same command.');
-  if (turns.length >= 15 && turns.slice(-15).every(turn => turn.changed === false))
-    return result(true, 'no-change', 'The last 15 turns changed no file.');
+  if (noChange > 0 && turns.length >= noChange && turns.slice(-noChange).every(turn => turn.changed === false))
+    return result(true, 'no-change', `The last ${noChange} turns changed no file.`);
   const tokens = turns.at(-1)?.promptTokens ?? null;
   if (contextWindow !== null && tokens !== null && tokens * 5 > contextWindow * 4)
     return result(true, 'context-full', `The last prompt used ${tokens} of ${contextWindow} context tokens, more than 80%.`);
