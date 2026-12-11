@@ -7,15 +7,16 @@ import { LEAK_RULES, checkLeaks, fingerprintReferences } from './workflows/leak-
 import { SELECT_RULE, selectAttempt } from './workflows/select.mjs';
 import { appendSeal, verifySealLog } from './workflows/seal.mjs';
 import { BEST_OF_K_RULES, STRATEGIES, WRITER_BRIEF, isStuck, nextStep } from './workflows/best-of-k.mjs';
+import { JUDGE_RULES, buildJudgePrompt, scoreJudgeAnswer } from './workflows/judge.mjs';
 
 export const FILE_LIMIT = 256 * 1024 * 1024;
 export const LITERAL_LIMIT = 1024 * 1024;
 export const SWARM_USAGE = 'Usage: factory swarm info\n'
-  + '       factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck> <JSON | @file | ->\n'
+  + '       factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck|judge-prompt|judge-score> <JSON | @file | ->\n'
   + 'Experimental. The request and result formats are described in WORKFLOWS.md, "Best-of-k attempts (experimental)".\n';
 const FORMATS = ['factory.swarm.candidates/1', 'factory.swarm.decision/1', 'factory.swarm.fingerprint-result/1', 'factory.swarm.fingerprints/1',
-  'factory.swarm.info/1', 'factory.swarm.leaks/1', 'factory.swarm.seal-check/1', 'factory.swarm.seal/1', 'factory.swarm.selection/1',
-  'factory.swarm.state/1', 'factory.swarm.strip/1', 'factory.swarm.stuck/1', 'factory.swarm.turns/1'];
+  'factory.swarm.info/1', 'factory.swarm.judge-prompt/1', 'factory.swarm.judge-score/1', 'factory.swarm.leaks/1', 'factory.swarm.seal-check/1',
+  'factory.swarm.seal/1', 'factory.swarm.selection/1', 'factory.swarm.state/1', 'factory.swarm.strip/1', 'factory.swarm.stuck/1', 'factory.swarm.turns/1'];
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -115,7 +116,7 @@ function list(value, name) {
 function info() {
   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   return { schema: 'factory.swarm.info/1', package: 'flujo-factory', version, formats: FORMATS,
-    rules: { strip: STRIP_RULES, leak: LEAK_RULES, select: SELECT_RULE.version, bestOfK: BEST_OF_K_RULES },
+    rules: { strip: STRIP_RULES, leak: LEAK_RULES, select: SELECT_RULE.version, bestOfK: BEST_OF_K_RULES, judge: JUDGE_RULES },
     strategies: STRATEGIES.map(({ id, brief }) => ({ id, brief })), writerBrief: WRITER_BRIEF };
 }
 
@@ -164,7 +165,22 @@ function sealVerify(input) {
   return verifySealLog(expect === undefined ? { logPath } : { logPath, expect });
 }
 
-const COMMANDS = { info, strip, fingerprint, 'leak-check': leakCheck, select: selectAttempt, seal, 'seal-verify': sealVerify, next: nextStep, stuck: isStuck };
+// The judge prompt reads the task and both changes as UTF-8 text; bytes that are not UTF-8 become U+FFFD.
+function judgePrompt(input) {
+  const { taskPath, firstPatchPath, secondPatchPath, maxPatchChars } = request(input, 'judge-prompt', ['taskPath', 'firstPatchPath', 'secondPatchPath'], ['maxPatchChars']);
+  const text = (path, name) => readBytes(filePath(path, name)).toString('utf8');
+  const task = text(taskPath, 'taskPath').replace(/^\uFEFF/, '');
+  const first = { patch: text(firstPatchPath, 'firstPatchPath') }, second = { patch: text(secondPatchPath, 'secondPatchPath') };
+  return buildJudgePrompt(maxPatchChars === undefined ? { task, first, second } : { task, first, second, maxPatchChars });
+}
+
+function judgeScore(input) {
+  const { topLogprobs } = request(input, 'judge-score', ['topLogprobs']);
+  return { schema: 'factory.swarm.judge-score/1', rules: JUDGE_RULES, ...scoreJudgeAnswer({ topLogprobs }) };
+}
+
+const COMMANDS = { info, strip, fingerprint, 'leak-check': leakCheck, select: selectAttempt, seal, 'seal-verify': sealVerify, next: nextStep, stuck: isStuck,
+  'judge-prompt': judgePrompt, 'judge-score': judgeScore };
 
 /** Error codes on stderr: SWARM_* codes as thrown, TypeError as SWARM_BAD_INPUT, file system errors as SWARM_FILE. */
 export function errorCode(error) {
