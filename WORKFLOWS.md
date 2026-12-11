@@ -1031,12 +1031,16 @@ factory fly-jobs stop-all --app tmp-jobs --app-pattern '^tmp-[a-z0-9-]+$' --chec
 **The Fly login.** The token comes from `FLY_API_TOKEN` when it is set, else
 from `flyctl auth token --quiet` (flyctl calls that command old, and its token
 may expire during a long run). It is kept in memory only: never written,
-logged or put into an error. When Fly answers 401, the token is read again (at
-most once a minute) and the call is tried once more; a second 401 within a
-minute fails with `JOB_MACHINES_AUTH`. Treat that as "Fly cannot be reached
-for now", never as a sign that a machine is lost. flyctl itself is used only
-for `apps create`, `auth token`, `ssh sftp` and `ssh console`; everything else
-goes to the Machines API.
+logged or put into an error. When Fly refuses the token (401 or 403; a
+flyctl token can start getting 403 partway through a run), the token is read
+again (at most once a minute) and the call is tried once more; a second refusal
+within a minute fails with `JOB_MACHINES_AUTH`. Treat `JOB_MACHINES_AUTH` as
+"Fly cannot be reached for now", never as a sign that a machine is lost. A
+token from `FLY_API_TOKEN` cannot be read again, so a 403 for it fails with
+`JOB_MACHINES_AUTH` at once: set a working token, or unset `FLY_API_TOKEN` to
+use the flyctl login. flyctl itself is used only for `apps create`,
+`auth token`, `ssh sftp` and `ssh console`; everything else goes to the
+Machines API.
 
 ### The module
 
