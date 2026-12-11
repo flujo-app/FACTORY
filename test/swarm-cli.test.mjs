@@ -9,6 +9,7 @@ import { tempDir } from './support/temp-dir.mjs';
 import { FILE_LIMIT, LITERAL_LIMIT, errorCode, readInput, runSwarmCli } from '../src/swarm-cli.mjs';
 import { splitPatch } from '../src/workflows/strip.mjs';
 import { sha256 } from '../src/workflows/artifacts.mjs';
+import { buildJudgePrompt, scoreJudgeAnswer } from '../src/workflows/judge.mjs';
 
 const cliPath = fileURLToPath(new URL('../bin/factory-public.mjs', import.meta.url));
 const swarmCliPath = fileURLToPath(new URL('../src/swarm-cli.mjs', import.meta.url));
@@ -97,15 +98,16 @@ async function threeWays(sub, request) {
 test('factory --help lists swarm, and swarm info reports the package version, formats, rules and briefs', () => {
   const help = bin(['--help']);
   assert.equal(help.status, 0);
-  assert.match(String(help.stdout), /factory swarm <info\|strip\|fingerprint\|leak-check\|select\|seal\|seal-verify\|next\|stuck>/);
+  assert.match(String(help.stdout), /factory swarm <info\|strip\|fingerprint\|leak-check\|select\|seal\|seal-verify\|next\|stuck\|judge-prompt\|judge-score>/);
   const result = bin(['swarm', 'info']);
   assert.equal(result.status, 0, String(result.stderr));
   const info = json(String(result.stdout));
   assert.equal(info.schema, 'factory.swarm.info/1');
   assert.equal(info.package, packageJson.name);
   assert.equal(info.version, packageJson.version);
-  assert.deepEqual(info.rules, { strip: 'strip/1', leak: 'leak/2', select: 'select/1', bestOfK: 'best-of-k/1' });
-  for (const format of ['candidates', 'selection', 'seal', 'seal-check', 'fingerprints', 'fingerprint-result', 'leaks', 'strip', 'state', 'decision', 'turns', 'stuck'])
+  assert.deepEqual(info.rules, { strip: 'strip/1', leak: 'leak/2', select: 'select/1', bestOfK: 'best-of-k/1', judge: 'judge/1' });
+  for (const format of ['candidates', 'selection', 'seal', 'seal-check', 'fingerprints', 'fingerprint-result', 'leaks', 'strip', 'state', 'decision', 'turns', 'stuck',
+    'judge-prompt', 'judge-score'])
     assert.ok(info.formats.includes(`factory.swarm.${format}/1`), format);
   assert.equal(info.strategies.length, 11);
   assert.deepEqual(info.strategies[0], { id: 'repeat', brief: '' });
@@ -113,6 +115,7 @@ test('factory --help lists swarm, and swarm info reports the package version, fo
   const swarmHelp = bin(['swarm', '--help']);
   assert.equal(swarmHelp.status, 0);
   assert.match(String(swarmHelp.stdout), /factory swarm info/);
+  assert.match(String(swarmHelp.stdout), /\|judge-prompt\|judge-score> /);
 });
 
 test('a swarm call never loads the database or workflow modules', () => {
@@ -120,7 +123,7 @@ test('a swarm call never loads the database or workflow modules', () => {
   assert.doesNotMatch(source, /^import .*(public-sdk|workflows\/local)/m, 'the old modules are imported only on the old path');
   const swarm = readFileSync(new URL('../src/swarm-cli.mjs', import.meta.url), 'utf8');
   for (const [, path] of swarm.matchAll(/^import .* from '([^']+)';$/gm))
-    assert.ok(path.startsWith('node:') || /^\.\/workflows\/(artifacts|strip|leak-guard|select|seal|best-of-k)\.mjs$/.test(path), path);
+    assert.ok(path.startsWith('node:') || /^\.\/workflows\/(artifacts|strip|leak-guard|select|seal|best-of-k|judge)\.mjs$/.test(path), path);
 });
 
 test('strip keeps the bytes of a binary patch and of text that is not UTF-8', async () => {
@@ -240,6 +243,57 @@ test('next and stuck', async () => {
   const turn = command => ({ command, changed: true, promptTokens: 100 });
   const stuck = await threeWays('stuck', { schema: 'factory.swarm.turns/1', contextWindow: null, turns: [turn('ls'), turn('ls'), turn('ls')] });
   assert.deepEqual([stuck.schema, stuck.stuck, stuck.rule], ['factory.swarm.stuck/1', true, 'same-command']);
+});
+
+test('judge-prompt reads the task and both changes from files and builds the same prompt as the library', async () => {
+  // The attempt patch holds a binary file and bytes that are not UTF-8; the task file starts with a byte order mark.
+  const taskText = 'Add `steppedSlice` to src so a list can be cut with a step.\n';
+  const taskFile = file('judge-task.md', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(taskText)]));
+  const forward = await threeWays('judge-prompt', { taskPath: taskFile, firstPatchPath: patchFile, secondPatchPath: solutionFile });
+  const library = buildJudgePrompt({ task: taskText, first: { patch: attemptPatch.toString('utf8') }, second: { patch: solutionPatch.toString('utf8') } });
+  assert.deepEqual(forward, library);
+  assert.equal(forward.schema, 'factory.swarm.judge-prompt/1');
+  assert.equal(forward.rules, 'judge/1');
+  const user = forward.messages[1].content;
+  assert.ok(user.includes('[Binary file src/logo.bin (added): its contents are not shown.]\n'));
+  assert.ok(user.includes('+// caf\uFFFD\uFFFD\n'), 'bytes that are not UTF-8 become U+FFFD');
+  assert.ok(user.startsWith('The task:\n```\n' + taskText + '```\n'), 'the byte order mark is not part of the task');
+  // The other order swaps only the two changes.
+  const backward = await threeWays('judge-prompt', { taskPath: taskFile, firstPatchPath: solutionFile, secondPatchPath: patchFile });
+  assert.deepEqual(backward, buildJudgePrompt({ task: taskText, first: { patch: solutionPatch.toString('utf8') }, second: { patch: attemptPatch.toString('utf8') } }));
+  // maxPatchChars cuts each change with a note; the real command prints the same line.
+  const request = { taskPath: taskFile, firstPatchPath: solutionFile, secondPatchPath: patchFile, maxPatchChars: 400 };
+  const cut = await threeWays('judge-prompt', request);
+  assert.match(cut.messages[1].content, /\[The change is cut here: \d+ more characters in \d+ more lines? are not shown\.\]\n`{3}\n\nChange B:/);
+  const viaBin = bin(['swarm', 'judge-prompt', '-'], JSON.stringify(request));
+  assert.equal(viaBin.status, 0, String(viaBin.stderr));
+  assert.deepEqual(json(String(viaBin.stdout)), cut);
+
+  failed(await cli(['judge-prompt', JSON.stringify({ taskPath: taskFile, firstPatchPath: patchFile })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-prompt', JSON.stringify({ taskPath: taskFile, firstPatchPath: patchFile, secondPatchPath: solutionFile, strategy: 'repeat' })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-prompt', JSON.stringify({ taskPath: taskFile, firstPatchPath: patchFile, secondPatchPath: join(root, 'missing.patch') })]), 'SWARM_FILE');
+  failed(await cli(['judge-prompt', JSON.stringify({ taskPath: 7, firstPatchPath: patchFile, secondPatchPath: solutionFile })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-prompt', JSON.stringify({ taskPath: taskFile, firstPatchPath: patchFile, secondPatchPath: solutionFile, maxPatchChars: 0 })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-prompt', JSON.stringify({ taskPath: file('empty-task.md', '\n'), firstPatchPath: patchFile, secondPatchPath: solutionFile })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-prompt', JSON.stringify({ taskPath: taskFile, firstPatchPath: taskFile, secondPatchPath: solutionFile })]), 'SWARM_PATCH_HEADER');
+});
+
+test('judge-score turns the first token\'s top log probabilities into pFirst, mass and ok', async () => {
+  const topLogprobs = [{ token: 'A', logprob: Math.log(0.6), bytes: [65] }, { token: ' B', logprob: Math.log(0.3), bytes: [32, 66] }, { token: 'The', logprob: Math.log(0.05) }];
+  const score = await threeWays('judge-score', { topLogprobs });
+  assert.deepEqual(score, { schema: 'factory.swarm.judge-score/1', rules: 'judge/1', ...scoreJudgeAnswer({ topLogprobs }) });
+  assert.deepEqual([score.pFirst, score.mass, score.ok], [0.667, 0.9, true]);
+  assert.deepEqual(await threeWays('judge-score', { topLogprobs: [{ token: 'Sure', logprob: -0.01 }] }),
+    { schema: 'factory.swarm.judge-score/1', rules: 'judge/1', pFirst: 0.5, mass: 0, ok: false });
+  const viaBin = bin(['swarm', 'judge-score', JSON.stringify({ topLogprobs })]);
+  assert.equal(viaBin.status, 0, String(viaBin.stderr));
+  assert.deepEqual(json(String(viaBin.stdout)), score);
+  failed(await cli(['judge-score', '{}']), 'SWARM_SCHEMA');
+  failed(await cli(['judge-score', JSON.stringify({ topLogprobs, first: 'a1' })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-score', JSON.stringify({ topLogprobs: 'A' })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-score', JSON.stringify({ topLogprobs: [{ token: 'A' }] })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-score', '[]']), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-score']), 'SWARM_USAGE');
 });
 
 test('a 5 MiB request works through @file and through standard input', () => {

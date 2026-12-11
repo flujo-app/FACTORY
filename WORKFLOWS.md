@@ -354,10 +354,13 @@ gives a harness the pieces it needs to pick one result fairly:
 - check whether an attempt copied hidden reference material (`fingerprint`, `leak-check`),
 - rank the attempts and pick one whole attempt (`select`),
 - seal the pick in a tamper-evident log before anyone grades it (`seal`, `seal-verify`),
-- decide whether to start more attempts or stop (`next`, `stuck`).
+- decide whether to start more attempts or stop (`next`, `stuck`),
+- ask a model which of two close attempts looks better (`judge-prompt`, `judge-score`; not yet tried on a real model).
 
 FACTORY does not run the agents here. Your harness runs them, collects their
 committed changes as patch files, runs the checks, and calls these commands.
+To send every model call of one attempt to the same GPU and keep a record of
+them, run `factory router` (see [Model router](#model-router-experimental)).
 
 **Experimental.** The command, its subcommands and the `factory.swarm.*/1`
 formats may change in a minor release. A changed format gets a new id (for
@@ -369,7 +372,7 @@ the SDK yet. Run `factory swarm info` to see which versions you have.
 
 ```
 factory swarm info
-factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck> <JSON | @file | ->
+factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck|judge-prompt|judge-score> <JSON | @file | ->
 ```
 
 - The request is one JSON value: written on the command line (up to 1 MiB),
@@ -396,6 +399,8 @@ factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck> 
 | `seal-verify` | `{logPath, expect?}` | `factory.swarm.seal-check/1` (exit 0 even when `ok` is false) |
 | `next` | `factory.swarm.state/1` | `factory.swarm.decision/1` |
 | `stuck` | `factory.swarm.turns/1` | `factory.swarm.stuck/1` |
+| `judge-prompt` | `{taskPath, firstPatchPath, secondPatchPath, maxPatchChars?}` | `factory.swarm.judge-prompt/1` |
+| `judge-score` | `{topLogprobs}` | `factory.swarm.judge-score/1` |
 
 Error codes: `SWARM_USAGE` (wrong subcommand or arguments), `SWARM_BAD_INPUT`
 (a value has the wrong type or range), `SWARM_BAD_JSON`, `SWARM_INPUT_TOO_LARGE`,
@@ -580,6 +585,51 @@ spent or the deadline has passed, and the decision then says `incomplete`.
 `stuck` reads the agent's turns (`factory.swarm.turns/1`) and says whether it
 is stuck: the same command 3 times in a row, no file changed in 15 turns, or
 more than 80% of the context window used.
+
+### Judge: `judge-prompt` and `judge-score`
+
+**Experimental, and not yet tried on a real model.** When the tests cannot
+tell the best attempts apart, a model can be asked which of two changes more
+likely does the task and passes the project's tests. FACTORY writes the
+question and reads the answer; your harness sends the question to the model.
+
+- `judge-prompt` reads the task text and two patch files (git patches, for
+  example the kept patches from `strip`) and returns
+  `factory.swarm.judge-prompt/1`: `messages` (one system and one user message)
+  and `request`, the settings to send with them (`max_tokens: 1`,
+  `temperature: 0`, `logprobs: true`, `top_logprobs: 20` and
+  `chat_template_kwargs: {enable_thinking: false}`). Add `model` and send both
+  as one Chat Completions request. Each patch file must be a git patch (or
+  empty): text before the first `diff --git` line fails with
+  `SWARM_PATCH_HEADER`.
+- The question is neutral. It holds the task and the two changes, called
+  "Change A" and "Change B", and nothing else: no attempt ids, strategy names,
+  claims or test results. Unknown request fields are refused, so none of these
+  can slip in. A binary file shows as one line. A change longer than
+  `maxPatchChars` (default 120,000 characters) is cut at a line end, with a
+  note that says how much was left out.
+- Ask for both orders of every pair (A then B, and B then A), so a habit of
+  preferring the first change cancels out.
+- `judge-score` reads `{topLogprobs}`: the `{token, logprob}` list of the
+  first answer token (`choices[0].logprobs.content[0].top_logprobs` in a Chat
+  Completions answer). It adds up the chances of "A" and of "B" (spaces, one
+  trailing "." or ")", and a leading "Ġ" or "▁" that some servers send instead
+  of a space are ignored) and returns `factory.swarm.judge-score/1`:
+  `pFirst` (the chance for Change A, rounded to thousandths), `mass` (how much
+  of the answer went to A or B) and `ok` (true when `mass` is at least 0.5).
+  When neither letter shows up, `pFirst` is 0.5 and `ok` is false.
+- Give the answers to `select` as `judge: {enabled: true, votes: [{first,
+  second, pFirst}]}` in `factory.swarm.candidates/1`, where `first` is the
+  attempt shown as Change A. Leave out answers whose `ok` is false. Only the
+  closest attempts at the top (at most 4) are judged. The judge changes their
+  order only when it has a vote for every pair in both orders and its margin is
+  at least 0.1; otherwise `needsJudge` in the result lists the missing pairs.
+  The result's `judge` field says whether the judge changed the order.
+
+```
+factory swarm judge-prompt '{"taskPath":"task.md","firstPatchPath":"a1.kept.patch","secondPatchPath":"a2.kept.patch"}'
+factory swarm judge-score '{"topLogprobs":[{"token":"A","logprob":-0.11},{"token":"B","logprob":-2.3}]}'
+```
 
 ## Model router (experimental)
 
