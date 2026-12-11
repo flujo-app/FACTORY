@@ -296,6 +296,31 @@ class Rules(unittest.TestCase):
         result = I.check_answer(empty_args, LATIN_ONLY)
         self.assertEqual((result['verdict'], [n['rule'] for n in result['notes']]), ('clean', ['tool_args_empty']))
 
+    def test_answers_cut_short_by_a_break(self):
+        # cut=True: the answer broke off at an unknown point (no finish reason). Signs that need a whole answer
+        # (an empty answer, the last tool call's JSON or name, one unfinished tool-call tag) are notes.
+        rules = lambda found: ([r['rule'] for r in found['reasons']], [n['rule'] for n in found['notes']])  # noqa: E731
+        cut_call = answer('Let me look.', tool_calls=[{'name': 'bash', 'arguments': '{"command": "grep -rn \\"def'}],
+                          finish_reason=None)
+        self.assertEqual(rules(I.check_answer(cut_call, LATIN_ONLY)), (['tool_call'], []))
+        self.assertEqual(rules(I.check_answer(cut_call, LATIN_ONLY, cut=True)), ([], ['tool_call_cut']))
+        self.assertEqual(rules(I.check_answer(answer('', finish_reason=None), LATIN_ONLY, cut=True)), ([], ['empty']))
+        nameless = answer('', tool_calls=[{'name': '', 'arguments': ''}], finish_reason=None)
+        self.assertEqual(I.check_answer(nameless, LATIN_ONLY, cut=True)['verdict'], 'clean')
+        partial_name = answer('', tool_calls=[{'name': 'ba', 'arguments': '{"comm'}], finish_reason=None)
+        self.assertEqual(I.check_answer(partial_name, LATIN_ONLY, cut=True)['verdict'], 'clean')
+        unfinished = answer('I will run it.\n<tool_call>\n<function=bash>\n<parameter=command>\nls', finish_reason=None)
+        self.assertEqual(rules(I.check_answer(unfinished, LATIN_ONLY, cut=True)), ([], ['tool_call_cut']))
+        # Signs that do not depend on a whole answer stay reasons.
+        early = answer('', tool_calls=[{'name': 'bash', 'arguments': '{"command'}, bash('ls')], finish_reason=None)
+        self.assertEqual(rules(I.check_answer(early, LATIN_ONLY, cut=True))[0], ['tool_call'])
+        unknown = answer('', tool_calls=[{'name': 'python', 'arguments': '{"code": "pri'}], finish_reason=None)
+        self.assertEqual(rules(I.check_answer(unknown, LATIN_ONLY, cut=True))[0], ['tool_call'])
+        for text, rule in (('Let me fix this. ' + '!' * 390, 'char_run'),
+                           ('Hmm. ' + 'and again and again and again. ' * 80, 'loop'),
+                           ('Done.<|im_end|>\n<|im_start|>user\nmore', 'chat_markup')):
+            self.assertEqual(rules(I.check_answer(answer(text, finish_reason=None), LATIN_ONLY, cut=True))[0], [rule], text[:20])
+
     def test_context(self):
         # Without a context, tool names are not checked and every non-Latin script counts as new.
         self.assertEqual(I.check_answer(answer('', tool_calls=[{'name': 'other', 'arguments': '{}'}],
@@ -465,7 +490,10 @@ class Scan(unittest.TestCase):
         write_jsonl(self.dir / 'responses.jsonl.gz', responses + [{'schema': 'other'}], gz=True)
         (self.dir / 'responses.jsonl.gz').write_bytes((self.dir / 'responses.jsonl.gz').read_bytes())
         found = I.scan(self.dir / 'responses.jsonl.gz', self.dir / 'requests.jsonl')
-        self.assertEqual(found['counts'], {'answers': 3, 'clean': 2, 'flagged': 1, 'unreadable': 1, 'noAnswer': 1, 'noContext': 0})
+        # The failed request (seq 3, an upstream error without an answer) is incomplete, not a missing answer.
+        self.assertEqual(found['counts'], {'answers': 3, 'clean': 2, 'flagged': 1, 'unreadable': 1, 'noAnswer': 0,
+                                           'noContext': 0, 'incomplete': 1, 'incompleteWithSigns': 0})
+        self.assertEqual(found['incompleteByError'], {'ROUTER_UPSTREAM_BROKE': 1})
         self.assertEqual(found['rules'], {'char_run': 1, 'loop': 1})
         self.assertEqual(found['flagged'][0]['ref']['seq'], 4)
         # Without the request log, the Russian quote is a script switch candidate.
@@ -483,6 +511,77 @@ class Scan(unittest.TestCase):
         write_jsonl(self.dir / 'responses.jsonl', responses)
         found = I.scan(self.dir / 'responses.jsonl', self.dir / 'requests.jsonl')
         self.assertEqual((found['counts']['clean'], found['counts']['flagged']), (1, 0), found['flagged'])
+
+    def test_scan_leaves_answers_with_a_router_error_unchecked(self):
+        # The client closed the connection mid-answer: the router logs the part that arrived, with no finish
+        # reason and a tool call cut mid-arguments. That is an incomplete answer, not a garbled one.
+        base = {'schema': I.REQUEST_SCHEMA, 'api': 'chat', 'base': None, 'params': {'model': 'm', 'tools': [BASH]},
+                'messages': [{'role': 'user', 'content': 'Fix it.'}]}
+        requests = [dict(base, seq=n, taskId=f't.a{n}') for n in range(1, 6)]
+        rbase = {'schema': I.RESPONSE_SCHEMA, 'api': 'chat', 'gpuId': 'g', 'status': 200, 'clientStream': True,
+                 'firstByteMs': 5, 'totalMs': 9, 'usage': None}
+        cut_call = [{'name': 'bash', 'arguments': '{"command": "grep -rn \\"def scan'}]
+        responses = [
+            dict(rbase, seq=1, taskId='t.a1', error='ROUTER_CLIENT_CLOSED',
+                 response=chat_response('Let me look.', calls=cut_call, finish=None)),
+            dict(rbase, seq=2, taskId='t.a2', status=502, error='ROUTER_UPSTREAM_BROKE',
+                 response=chat_response('Let me fix this. ' + '!' * 2400, finish=None)),
+            dict(rbase, seq=3, taskId='t.a3', status=502, error='ROUTER_UPSTREAM_FAILED', response=None),
+            # No error: checked as before, even without a finish reason.
+            dict(rbase, seq=4, taskId='t.a4', error=None,
+                 response=chat_response('Let me look.', calls=cut_call, finish=None)),
+            dict(rbase, seq=5, taskId='t.a5', error='', response=chat_response('Done.', finish=None)),
+        ]
+        write_jsonl(self.dir / 'requests.jsonl', requests)
+        write_jsonl(self.dir / 'responses.jsonl', responses)
+        found = I.scan(self.dir / 'responses.jsonl', self.dir / 'requests.jsonl')
+        self.assertEqual(found['counts'], {'answers': 2, 'clean': 1, 'flagged': 1, 'unreadable': 0, 'noAnswer': 0,
+                                           'noContext': 0, 'incomplete': 3, 'incompleteWithSigns': 1})
+        self.assertEqual(found['incompleteByError'], {'ROUTER_CLIENT_CLOSED': 1, 'ROUTER_UPSTREAM_BROKE': 1,
+                                                      'ROUTER_UPSTREAM_FAILED': 1})
+        self.assertEqual([item['ref']['seq'] for item in found['flagged']], [4])
+        self.assertEqual(found['rules'], {'tool_call': 1})
+        self.assertEqual([(item['ref']['seq'], item['error']) for item in found['incomplete']],
+                         [(1, 'ROUTER_CLIENT_CLOSED'), (2, 'ROUTER_UPSTREAM_BROKE'), (3, 'ROUTER_UPSTREAM_FAILED')])
+        # Their partial answers are still read for signs that do not need a whole answer: the cut tool call of
+        # seq 1 is only a note, the run of '!' in seq 2 is a sign (a run and a loop), seq 3 has nothing to read.
+        entries = {item['ref']['seq']: item for item in found['incomplete']}
+        self.assertEqual([(s, [r['rule'] for r in entries[s]['signs']]) for s in (1, 2, 3)],
+                         [(1, []), (2, ['char_run', 'loop']), (3, [])])
+        self.assertEqual((entries[1]['partialChars'], entries[3]['partialChars']), (len('Let me look.') + len(cut_call[0]['arguments']), 0))
+        self.assertNotIn('answers', entries[1])
+        self.assertEqual(entries[2]['answers'][0]['content'], 'Let me fix this. ' + '!' * 2400)
+        # The command line prints the new count and writes it, with the incomplete answers, to the flagged file.
+        out = self.dir / 'flagged.json'
+        done = subprocess.run([sys.executable, '-I', '-B', str(HERE / 'integrity.py'), 'scan', str(self.dir / 'responses.jsonl'),
+                               '--requests', str(self.dir / 'requests.jsonl'), '--out', str(out)],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        summary = json.loads(done.stdout)
+        self.assertEqual((summary['answers'], summary['flagged'], summary['incomplete'], summary['incompleteWithSigns']),
+                         (2, 1, 3, 1))
+        self.assertEqual(summary['incompleteByError']['ROUTER_CLIENT_CLOSED'], 1)
+        flagged = json.loads(out.read_text(encoding='utf-8'))
+        self.assertEqual((flagged['counts']['incomplete'], len(flagged['incomplete'])), (3, 3))
+        self.assertEqual(flagged['incompleteByError'], found['incompleteByError'])
+
+    def test_scan_incomplete_records_keep_the_segments_in_step(self):
+        # The router restarted on the same log: seq 1 comes again. The first seq 1 broke (an error record), and
+        # the answer to the second seq 1 quotes Russian that its own request holds. Pairing it with the first
+        # request's context would call the quote a script switch.
+        base = {'schema': I.REQUEST_SCHEMA, 'api': 'chat', 'base': None, 'params': {'model': 'm', 'tools': [BASH]}}
+        requests = [dict(base, seq=1, taskId='t.a1', messages=[{'role': 'user', 'content': 'Fix it.'}]),
+                    dict(base, seq=1, taskId='t.a1', messages=[{'role': 'user', 'content': f'Keep "{RUSSIAN}".'}])]
+        rbase = {'schema': I.RESPONSE_SCHEMA, 'api': 'chat', 'gpuId': 'g', 'status': 200, 'clientStream': True,
+                 'firstByteMs': 5, 'totalMs': 9, 'usage': None}
+        responses = [dict(rbase, seq=1, taskId='t.a1', error='ROUTER_CLIENT_CLOSED', response=chat_response('Let me', finish=None)),
+                     dict(rbase, seq=1, taskId='t.a1', error=None,
+                          response=chat_response(f'Kept: {RUSSIAN}. Next I run the whole test suite again.'))]
+        write_jsonl(self.dir / 'requests.jsonl', requests)
+        write_jsonl(self.dir / 'responses.jsonl', responses)
+        found = I.scan(self.dir / 'responses.jsonl', self.dir / 'requests.jsonl')
+        self.assertEqual((found['counts']['clean'], found['counts']['flagged'], found['counts']['noContext'],
+                          found['counts']['incomplete']), (1, 0, 0, 1), found['flagged'])
 
     def test_cli_on_replay_answers(self):
         rows = [{'schema': I.ANSWER_SCHEMA, 'n': i + 1, 'ref': {'conversation': 't.a1', 'request': i},

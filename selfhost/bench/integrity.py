@@ -57,6 +57,20 @@ matching request log gives each answer its request's writing systems and tools) 
 of the replay client (`factory.replay.answer/1` lines). The scan prints counts as one JSON line and
 writes the flagged answers to `--out` (default: next to the input, `<name>.flagged.json`).
 
+A router response record with an error (for example ROUTER_CLIENT_CLOSED: the agent closed the
+connection, or an upstream failure) is counted as `incomplete`, by its error code
+(`incompleteByError`), and never flagged or counted among the answers. Its answer, if any, is only the
+part that arrived before the break, so a cut-off tool call or a missing finish reason says nothing
+there. That part is still read (check_answer with cut=True) for the signs that do not need a whole
+answer (a run of one character, a loop, chat markup, salad, a script switch); an incomplete record
+with such signs counts under `incompleteWithSigns` and its entry in `--out` carries the signs and the
+partial answer. A ROUTER_UPSTREAM_BROKE or ROUTER_IDLE_TIMEOUT record without an answer can also hide
+an answer the router got but could not collect (an error event in the stream, an Anthropic tool call
+whose input is not JSON), so these are worth a look. Records without an error are checked as usual,
+also when their finish_reason is null. The replay client already leaves failed requests out: their
+lines carry no answer and count as `noAnswer` (the replay's own error kind `incomplete`, a stream
+without [DONE] or a finish reason, is one of them, not this count).
+
 Standard library only, Python 3.11+. Answers are data: nothing here runs or follows them.
 """
 import argparse
@@ -480,19 +494,26 @@ def _scripts(field, text, request_scripts):
     return reasons, notes
 
 
-def _tool_calls(calls, context, finish_reason):
+def _cut_detail(finish_reason, what):
+    return f'{what} cut by the token limit' if finish_reason == 'length' else f'{what} cut off when the answer broke'
+
+
+def _tool_calls(calls, context, finish_reason, broke=False):
+    """`broke`: the answer broke off at an unknown point, so its last call may be cut like at the token limit."""
     reasons, notes = [], []
     offered = None
     if isinstance(context, dict) and context.get('tools') is not None:
         offered = set(context['tools'])
     for i, call in enumerate(calls):
         name, args = call.get('name'), call.get('arguments')
-        cut = finish_reason == 'length' and i == len(calls) - 1
+        cut = (finish_reason == 'length' or broke) and i == len(calls) - 1
         if not name:
             (notes if cut else reasons).append({'rule': 'tool_call', 'call': i, 'detail': 'a tool call without a name'})
         elif offered is not None and name not in offered:
-            reasons.append({'rule': 'tool_call', 'call': i, 'detail': f'tool {_excerpt(name, 80)!r} was not offered',
-                            'offered': sorted(offered)[:20]})
+            item = {'rule': 'tool_call', 'call': i, 'detail': f'tool {_excerpt(name, 80)!r} was not offered',
+                    'offered': sorted(offered)[:20]}
+            # A name cut off by a break is the start of an offered name.
+            (notes if broke and cut and any(tool.startswith(name) for tool in offered) else reasons).append(item)
         if isinstance(args, (dict, list)):
             parsed = args
         elif args is None or (isinstance(args, str) and not args.strip()):
@@ -505,7 +526,7 @@ def _tool_calls(calls, context, finish_reason):
                 item = {'rule': 'tool_call', 'call': i, 'detail': 'arguments are not valid JSON',
                         'sample': _excerpt(args)}
                 if cut:
-                    notes.append({**item, 'rule': 'tool_call_cut', 'detail': 'the last tool call was cut by the token limit'})
+                    notes.append({**item, 'rule': 'tool_call_cut', 'detail': _cut_detail(finish_reason, 'the last tool call was')})
                 else:
                     reasons.append(item)
                 continue
@@ -514,7 +535,7 @@ def _tool_calls(calls, context, finish_reason):
     return reasons, notes
 
 
-def _markup(content, finish_reason):
+def _markup(content, finish_reason, broke=False):
     reasons, notes = [], []
     if '<' not in content:
         return reasons, notes
@@ -526,8 +547,8 @@ def _markup(content, finish_reason):
     if tools:
         item = {'rule': 'tool_call', 'field': 'content', 'detail': 'tool-call markup left in the content: ' + ', '.join(tools),
                 'sample': _excerpt(prose[max(0, prose.find(tools[0]) - 40):])}
-        if finish_reason == 'length' and prose.count('<tool_call>') == 1 and '</tool_call>' not in prose:
-            notes.append({**item, 'rule': 'tool_call_cut', 'detail': 'an unfinished tool call cut by the token limit'})
+        if (finish_reason == 'length' or broke) and prose.count('<tool_call>') == 1 and '</tool_call>' not in prose:
+            notes.append({**item, 'rule': 'tool_call_cut', 'detail': _cut_detail(finish_reason, 'an unfinished tool call')})
         else:
             reasons.append(item)
     return reasons, notes
@@ -545,20 +566,22 @@ def _think_ends(content, reasoning):
              'detail': f'the end-of-thinking tag {THINK_END} {total} times'}]
 
 
-def check_answer(answer, context=None):
+def check_answer(answer, context=None, cut=False):
     """Verdict for one answer: {'verdict': 'clean'|'flagged', 'reasons': [...], 'notes': [...]}.
 
     `answer` holds content, reasoning, tool_calls ([{name, arguments}] as returned) and finish_reason.
     `context` (optional) holds `request_scripts` (writing systems of the request, see scripts_in) and
     `tools` (names the request offered); without it every writing system but Latin counts as new and
-    tool names are not checked."""
+    tool names are not checked. `cut=True` reads the part of an answer that broke off (a router record
+    with an error): what only a whole answer shows (empty, no_answer, the last tool call's JSON or a name
+    that starts an offered one, one unfinished tool-call tag) becomes a note."""
     a = normalize_answer(answer)
     context = context if isinstance(context, dict) else None
     content, reasoning, calls, finish = a['content'], a['reasoning'], a['tool_calls'], a['finish_reason']
     reasons, notes = [], []
     if not content.strip() and not reasoning.strip() and not calls:
-        reasons.append({'rule': 'empty', 'detail': 'no content, no reasoning and no tool call'})
-    elif not content.strip() and not calls and finish not in (None, 'length') and context and context.get('tools'):
+        (notes if cut else reasons).append({'rule': 'empty', 'detail': 'no content, no reasoning and no tool call'})
+    elif not cut and not content.strip() and not calls and finish not in (None, 'length') and context and context.get('tools'):
         reasons.append({'rule': 'no_answer', 'detail': 'only reasoning: no content and no tool call, although tools were offered',
                         'finishReason': finish})
     scripts = context.get('request_scripts') if context else None
@@ -579,10 +602,10 @@ def check_answer(answer, context=None):
                          LENGTH_MIN_REPEATS, 'stopped at the token limit with a repeated tail')
             if loop:
                 reasons.append(loop)
-    r, n = _tool_calls(calls, context, finish)
+    r, n = _tool_calls(calls, context, finish, cut)
     reasons += r + _argument_runs(calls)
     notes += n
-    r, n = _markup(content, finish)
+    r, n = _markup(content, finish, cut)
     reasons += r + _think_ends(content, reasoning)
     notes += n
     return {'verdict': 'flagged' if reasons else 'clean', 'reasons': reasons, 'notes': notes}
@@ -744,11 +767,47 @@ def request_contexts(path):
     return contexts
 
 
+def error_code(error):
+    """The error code of a router response record ('' when it has none): the router writes null or a
+    code such as ROUTER_CLIENT_CLOSED; an object gives its code or kind."""
+    if error is None or error is False:
+        return ''
+    if isinstance(error, dict):
+        error = error.get('code') or error.get('kind') or error.get('type') or (json.dumps(error, sort_keys=True) if error else '')
+    return _excerpt(str(error).strip(), 80)
+
+
+def answer_size(answer):
+    """Characters of content, reasoning and tool-call arguments in a normalized answer."""
+    size = len(answer['content']) + len(answer['reasoning'])
+    for call in answer['tool_calls']:
+        args = call.get('arguments')
+        size += len(args) if isinstance(args, str) else len(json.dumps(args)) if args is not None else 0
+    return size
+
+
+def incomplete_entry(ref, code, status, items, context):
+    """An incomplete router record: its error, the size of the partial answer and the signs of garbling
+    that do not need a whole answer (check_answer with cut=True). The partial answers come along only
+    when there are signs."""
+    signs, size = [], 0
+    for i, answer in enumerate(items):
+        size += answer_size(answer)
+        signs += [dict(item, choice=i) for item in check_answer(answer, context, cut=True)['reasons']]
+    entry = {'ref': ref, 'error': code, 'status': status, 'partialChars': size, 'signs': signs}
+    if signs:
+        entry['answers'] = items
+    return entry
+
+
 def scan(path, requests=None):
-    """Check every answer in a router response log or a replay answers file."""
+    """Check every answer in a router response log or a replay answers file. A router record with an
+    error is incomplete: counted by error code, never flagged, and its partial answer is only read for
+    signs that do not need a whole answer (see incomplete_entry)."""
     contexts = request_contexts(requests) if requests else None
-    counts = {'answers': 0, 'clean': 0, 'flagged': 0, 'unreadable': 0, 'noAnswer': 0, 'noContext': 0}
-    rules, notes, flagged = {}, {}, []
+    counts = {'answers': 0, 'clean': 0, 'flagged': 0, 'unreadable': 0, 'noAnswer': 0, 'noContext': 0, 'incomplete': 0,
+              'incompleteWithSigns': 0}
+    rules, notes, flagged, incomplete, by_error = {}, {}, [], [], {}
     segments = Segments()
     for number, rec in read_jsonl(path):
         if not isinstance(rec, dict):
@@ -756,16 +815,28 @@ def scan(path, requests=None):
             continue
         schema = rec.get('schema')
         if schema == RESPONSE_SCHEMA:
-            key = segments.key(rec.get('seq'))
+            key = segments.key(rec.get('seq'))  # also for an incomplete record, so later lines stay paired
             context = None
             if contexts is not None:
                 task, context = contexts.get(key, (None, None))
                 if task != rec.get('taskId'):
                     context = None
-                if context is None:
-                    counts['noContext'] += 1
-            items = answers_from_response(rec.get('api'), rec.get('response'))
             ref = {'line': number, 'seq': rec.get('seq'), 'taskId': rec.get('taskId'), 'api': rec.get('api')}
+            code = error_code(rec.get('error'))
+            if code:
+                try:
+                    partial = answers_from_response(rec.get('api'), rec.get('response'))
+                except (AttributeError, TypeError):  # a partial response of an odd shape
+                    partial = []
+                entry = incomplete_entry(ref, code, rec.get('status'), partial, context)
+                counts['incomplete'] += 1
+                counts['incompleteWithSigns'] += bool(entry['signs'])
+                by_error[code] = by_error.get(code, 0) + 1
+                incomplete.append(entry)
+                continue
+            if contexts is not None and context is None:
+                counts['noContext'] += 1
+            items = answers_from_response(rec.get('api'), rec.get('response'))
             pairs = [(dict(ref, choice=i), answer, context) for i, answer in enumerate(items)]
         elif schema == ANSWER_SCHEMA:
             answer = rec.get('answer')
@@ -786,7 +857,8 @@ def scan(path, requests=None):
                 notes[item['rule']] = notes.get(item['rule'], 0) + 1
             if result['verdict'] == 'flagged':
                 flagged.append({'ref': ref, 'answer': normalize_answer(answer), **result})
-    return {'counts': counts, 'rules': rules, 'notes': notes, 'flagged': flagged}
+    return {'counts': counts, 'rules': rules, 'notes': notes, 'incompleteByError': by_error,
+            'flagged': flagged, 'incomplete': incomplete}
 
 
 def main(argv=None):
@@ -809,7 +881,8 @@ def main(argv=None):
     out.write_text(json.dumps({'schema': FLAGGED_SCHEMA, 'rules': RULES, 'source': source.name, **found},
                               ensure_ascii=False, indent=1), encoding='utf-8')
     print(json.dumps({'schema': SCAN_SCHEMA, 'rules': RULES, 'source': source.name, **found['counts'],
-                      'byRule': found['rules'], 'notes': found['notes'], 'out': str(out)}))
+                      'byRule': found['rules'], 'notes': found['notes'], 'incompleteByError': found['incompleteByError'],
+                      'out': str(out)}))
     return 0
 
 
