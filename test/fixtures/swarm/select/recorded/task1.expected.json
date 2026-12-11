@@ -1,5 +1,6 @@
 {
-  "decisionDigest": "408144b4bde1ea3dc372ceef0b7327745707414c6051632a5be9d2c5c3b9bc5c",
+  "decisionDigest": "8a1f732231b4b00382ab55621441e332848dab78c2bece63c1e9b2d1339c056d",
+  "decidedBy": "score",
   "pick": "a1",
   "confidence": "medium",
   "fallback": false,

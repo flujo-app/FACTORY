@@ -1,0 +1,60 @@
+{
+  "pick": "a1",
+  "runnerUp": "a3",
+  "margin": 0,
+  "confidence": "medium",
+  "fallback": false,
+  "incomplete": false,
+  "order": [
+    "a1",
+    "a3",
+    "a2",
+    "a4"
+  ],
+  "passingStrategies": [
+    "data-first",
+    "minimal-change",
+    "repeat",
+    "small-steps"
+  ],
+  "decidedBy": "smaller-change",
+  "tieSet": [
+    "a1"
+  ],
+  "ties": [
+    {
+      "above": "a1",
+      "below": "a3",
+      "decidedBy": "smaller-change"
+    },
+    {
+      "above": "a3",
+      "below": "a2",
+      "decidedBy": "smaller-change"
+    },
+    {
+      "above": "a2",
+      "below": "a4",
+      "decidedBy": "smaller-change"
+    }
+  ],
+  "tieBreak": {
+    "pick": "a1",
+    "runnerUp": "a3",
+    "decidedBy": "smaller-change",
+    "sameGroup": false,
+    "groupSize": [
+      2,
+      2
+    ],
+    "patchBytes": [
+      900,
+      1000
+    ],
+    "tieHash": [
+      "3fe1296d6221c9c95c225f3cf95c7a1dafef0e7b02e01469e5b0ac64277805d6",
+      "1eb79fe57b39590a77e1c2d27127b1a6b0847f6fad81db11771c2b869695e066"
+    ]
+  },
+  "decisionDigest": "63496e449dc6a03460ff2c6d290b1e5a056d46971edbfe9498aac0ef9be4ea62"
+}

@@ -1,6 +1,6 @@
 // Splits a git patch into one block per file and drops edits to test files. Experimental, internal.
 // The JavaScript side never runs git; the caller proves the result with `git apply`.
-export const STRIP_RULES = 'strip/1';
+export const STRIP_RULES = 'strip/2';
 
 const DIFF = Buffer.from('diff --git ');
 const NEXT_DIFF = Buffer.from('\ndiff --git ');
@@ -139,20 +139,94 @@ function touchesTestSettings(block) {
   return first !== -1 && lines.slice(first).some(line => (line[0] === '+' || line[0] === '-') && TEST_SETTINGS.test(line));
 }
 
+// Header lines are the lines after `diff --git ` up to the first line that is not a header line.
+function hasModePair(bytes) {
+  const lines = bytes.toString('latin1').split('\n');
+  for (let at = 1; at < lines.length; at++) {
+    const line = lines[at].endsWith('\r') ? lines[at].slice(0, -1) : lines[at];
+    if (!HEADER.test(line)) return false;
+    if (line.startsWith('old mode ')) return true;
+  }
+  return false;
+}
+
+/**
+ * Counts the added and removed lines of one file block: `{added, removed}`, or null for a binary block. Takes a block
+ * from splitPatch or the bytes of exactly one block. Lines are read as latin1, so every comparison is byte exact.
+ * Every hunk line after the first `@@` starts with ' ', '+', '-' or '\'; an empty line is context. The first
+ * character alone decides, so `---x` is a removed line and `+--- y` an added one.
+ * Newline exception: a run whose removed lines are exactly one line R followed by `\ No newline at end of file`, and
+ * whose added lines begin with the same line R without that note, only adds the missing final newline: that pair
+ * counts as neither removed nor added. In a file with Windows line ends that first added line is R plus a CR (git
+ * keeps the CR in the line), which counts the same way, unless R itself already ends with a CR.
+ */
+export function countLines(block) {
+  let found = block;
+  if (Buffer.isBuffer(block) || block instanceof Uint8Array) {
+    const blocks = splitPatch(block);
+    if (blocks.length !== 1) throw new TypeError('countLines takes exactly one file block.');
+    found = blocks[0];
+  }
+  if (found === null || typeof found !== 'object' || !Buffer.isBuffer(found.bytes) || typeof found.binary !== 'boolean')
+    throw new TypeError('countLines takes a block from splitPatch or the bytes of one file block.');
+  if (found.binary) return null;
+  const lines = found.bytes.toString('latin1').split('\n');
+  let added = 0, removed = 0, minus = [], plus = [], last = null;
+  const close = () => {
+    const r = minus.length === 1 && minus[0].noted ? minus[0].text : null;
+    const exception = r !== null && plus.length >= 1 && !plus[0].noted
+      && (plus[0].text === r || !r.endsWith('\r') && plus[0].text === r + '\r');
+    removed += exception ? 0 : minus.length;
+    added += exception ? plus.length - 1 : plus.length;
+    minus = []; plus = []; last = null;
+  };
+  for (let at = lines.findIndex(line => line.startsWith('@@')); at !== -1 && at < lines.length; at++) {
+    const line = lines[at], first = line[0];
+    if (first === '-') {
+      if (plus.length) close();
+      minus.push(last = { text: line.slice(1), noted: false });
+    } else if (first === '+') plus.push(last = { text: line.slice(1), noted: false });
+    else if (first === '\\') { if (last) last.noted = true; }
+    else close();   // context, an empty line or the next '@@'
+  }
+  close();
+  return { added, removed };
+}
+
+// strip/2 for attempts: a dropped block breaks the rule when it touches runner or CI settings at all, or takes away
+// or changes something of an existing test file. New test files and lines added to existing ones do not count.
+function attemptBreak(block, kind) {
+  if (kind === 'runner-config' || kind === 'build-server') return kind;
+  if (block.status === 'added' || block.status === 'copied') return null;
+  if (block.status === 'deleted') return 'deleted-test';
+  if (block.status === 'renamed') return 'renamed-test';
+  if (block.status === 'mode' || hasModePair(block.bytes)) return 'test-mode-change';
+  if (block.binary) return 'binary-test-change';
+  return countLines(block).removed > 0 ? 'removed-or-changed-test-lines' : null;
+}
+
+// Writers keep the strip/1 rule: any dropped change to an existing file, and any runner or CI change, breaks it.
+function writerBreak(block, kind) {
+  if (kind === 'runner-config' || kind === 'build-server') return kind;
+  // A copy leaves its old file as it was.
+  return block.old !== null && block.status !== 'copied' ? 'changed-existing-file' : null;
+}
+
 /** keep 'source' (attempts) keeps source blocks; keep 'tests' (writers) keeps only new tests (added or copied) and the writer manifest. */
 export function stripTestEdits(patch, { keep = 'source' } = {}) {
   if (keep !== 'source' && keep !== 'tests') throw new TypeError('keep must be "source" or "tests".');
   const files = [], kept = [];
-  let brokeRule = false, sharedSettings = false;
+  let sharedSettings = false;
   for (const block of splitPatch(patch)) {
     const kind = blockClass(block);
     const keepIt = keep === 'source' ? kind === 'source'
       : (block.status === 'added' || block.status === 'copied') && (kind === 'test-file' || kind === 'writer-manifest');
     if (keepIt) { kept.push(block.bytes); sharedSettings ||= touchesTestSettings(block); }
-    // A copy leaves its old file as it was, so only changes to existing files and config files break the rule.
-    else if ((block.old !== null && block.status !== 'copied') || kind === 'runner-config' || kind === 'build-server') brokeRule = true;
-    files.push({ old: block.old, new: block.new, status: block.status, binary: block.binary, class: kind, kept: keepIt });
+    const why = keepIt ? null : keep === 'source' ? attemptBreak(block, kind) : writerBreak(block, kind);
+    const lines = block.status === 'mode' ? null : countLines(block);
+    files.push({ old: block.old, new: block.new, status: block.status, binary: block.binary, class: kind, kept: keepIt,
+      lines, breaks: why !== null, why });
   }
-  return { result: { schema: 'factory.swarm.strip/1', rules: STRIP_RULES, keep, files, brokeRule,
+  return { result: { schema: 'factory.swarm.strip/1', rules: STRIP_RULES, keep, files, brokeRule: files.some(file => file.breaks),
     flags: sharedSettings ? ['test-settings-in-shared-file'] : [] }, kept: Buffer.concat(kept) };
 }

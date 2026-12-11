@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { SELECT_RULE, selectAttempt } from '../src/workflows/select.mjs';
 import { contentDigest, sha256 } from '../src/workflows/artifacts.mjs';
+import { stripTestEdits } from '../src/workflows/strip.mjs';
 
 const fixtures = fileURLToPath(new URL('./fixtures/swarm/select/', import.meta.url));
 const ok = { exitCode: 0, timedOut: false, wallMs: 5 };
@@ -30,6 +31,8 @@ function input(attempts, overrides = {}, base = {}) {
       writerTests: writes({ t1: 'fail', t2: 'fail' }), ...base },
     writers: [{ id: 'w1', leak: 'clean', tests: ['t1', 't2'] }], attempts, ...overrides });
 }
+// An attempt like cand() whose stripped patch has the given size in bytes.
+const sized = (id, bytes, overrides = {}) => cand(id, { patch: { ...cand(id).patch, bytes }, ...overrides });
 const ids = selection => selection.ranking.map(entry => entry.id);
 const row = (selection, id) => selection.ranking.find(entry => entry.id === id);
 const byHash = seed => (x, y) => sha256(`${seed}\0${x}`) < sha256(`${seed}\0${y}`) ? -1 : 1;
@@ -250,9 +253,9 @@ test('step 7 (score and tier): whole thousandths, new failures capped at 4, 100 
   for (const entry of selection.ranking) for (const key of ['score', 'rankValue', 'writerShare', 'newFailures', 'tier'])
     assert.ok(Number.isSafeInteger(entry[key]), `${entry.id}.${key} is a whole number`);
   assert.ok(Number.isSafeInteger(selection.margin));
-  assert.deepEqual(selection.rule, { version: 'select/1', weights: { writer: 10, oldPass: 1, newFailure: 5, newFailureCap: 4, behaviour: 10 },
-    nearTie: 0.5, judgeTop: 4, judgeMinMargin: 0.1 });
-  assert.ok(Object.isFrozen(SELECT_RULE) && Object.isFrozen(SELECT_RULE.weights));
+  assert.deepEqual(selection.rule, { version: 'select/2', weights: { writer: 10, oldPass: 1, newFailure: 5, newFailureCap: 4, behaviour: 10 },
+    nearTie: 0.5, judgeTop: 4, judgeMinMargin: 0.1, tieOrder: ['rankValue', 'groupSize', 'patchBytes', 'tieHash'] });
+  assert.ok(Object.isFrozen(SELECT_RULE) && Object.isFrozen(SELECT_RULE.weights) && Object.isFrozen(SELECT_RULE.tieOrder));
 });
 
 test('step 8 (groups): equal pass/fail signatures over valid writer tests, broken old tests and behaviour form one group', () => {
@@ -346,7 +349,7 @@ test('step 9 (judge on): votes that disagree between the two orders, or a margin
     'judge scores 0.55 against 0.475');
 });
 
-test('step 10 (order and pick): rank value, then group size, then the seeded hash; one whole attempt goes out', () => {
+test('step 10 (order and pick): rank value, then group size, then the smaller change, then the seeded hash; one whole attempt goes out', () => {
   const attempts = [cand('a1'), cand('a2', { strategy: 'small-steps' }), cand('a3', { writerTests: writes({ t1: 'pass', t2: 'fail' }) }), cand('a4', { build: broken })];
   const selection = selectAttempt(input(attempts));
   const values = selection.ranking.map(entry => entry.rankValue);
@@ -509,6 +512,7 @@ test('hand-made fixtures give their stored results and decisionDigest', () => {
 // Picker inputs recorded by the first passing dry run (two DeepSWE tasks through Pier, a repeat of
 // task 1 and a single-attempt run). Each must still give the decision that was sealed for it.
 // Task 1 and its repeat differ in timings only, so they must share one decision fingerprint.
+// select/2 re-recorded every decisionDigest on purpose (new rule version and fields); every pick stayed the same.
 test('recorded dry-run inputs give the decision that was sealed for them', () => {
   const folder = fixtures + 'recorded/';
   const names = readdirSync(folder).filter(name => name.endsWith('.candidates.json.gz')).sort();
@@ -519,8 +523,167 @@ test('recorded dry-run inputs give the decision that was sealed for them', () =>
     const selection = selectAttempt(candidates);
     assert.equal(selection.decisionDigest, expected.decisionDigest, `${name}: decisionDigest`);
     assert.equal(selection.pick?.id ?? null, expected.pick, `${name}: pick`);
-    for (const key of ['confidence', 'fallback', 'incomplete']) assert.equal(selection[key], expected[key], `${name}: ${key}`);
+    for (const key of ['confidence', 'fallback', 'incomplete', 'decidedBy']) assert.equal(selection[key], expected[key], `${name}: ${key}`);
   }
   const digest = name => JSON.parse(readFileSync(folder + name, 'utf8')).decisionDigest;
   assert.equal(digest('task1.expected.json'), digest('task1-repeat.expected.json'));
+});
+
+// select/2: the tie order and the tie log.
+const SAME = { outcome: 'same', cases: 10, differing: 0 };
+const TIE_CAP = 'Confidence is at most medium because a tie-break chose between attempts that behave differently on the checks.';
+
+test('select/2: equal score and group size go to the smaller change, then the seeded hash', () => {
+  const base = input([sized('a1', 300), sized('a2', 200, { strategy: 'small-steps' }), sized('a3', 200, { strategy: 'data-first' })]);
+  const winners = new Set();
+  for (let n = 0; n < 10; n++) {
+    const seed = `size-${n}`, selection = selectAttempt({ ...base, seed });
+    const expected = [...['a2', 'a3'].sort(byHash(seed)), 'a1'];
+    assert.deepEqual(selection.ranking.map(entry => [entry.score, entry.groupSize]), [[11000, 3], [11000, 3], [11000, 3]]);
+    assert.deepEqual(ids(selection), expected);
+    assert.deepEqual(selection.ranking.map(entry => entry.patchBytes), [200, 200, 300]);
+    assert.deepEqual([selection.decidedBy, selection.tieSet], ['seeded-hash', ['a2', 'a3']]);
+    assert.deepEqual(selection.ties, [{ above: expected[0], below: expected[1], decidedBy: 'seeded-hash' }, { above: expected[1], below: 'a1', decidedBy: 'smaller-change' }]);
+    winners.add(selection.pick.id);
+  }
+  assert.deepEqual([...winners].sort(), ['a2', 'a3'], 'the larger change never wins, and the hash still decides between equal sizes');
+});
+
+test('select/2: group size still comes before change size, and a higher score never loses to a smaller change', () => {
+  // b1 and b2 pass t1 only, b3 passes t2 only: equal scores (see "groups only break ties"), but b3 is alone.
+  const grouped = selectAttempt(input([sized('b1', 500, { writerTests: writes({ t1: 'pass', t2: 'fail' }) }),
+    sized('b2', 400, { writerTests: writes({ t1: 'pass', t2: 'fail' }) }), sized('b3', 10, { writerTests: writes({ t1: 'fail', t2: 'pass' }) })]));
+  assert.deepEqual(ids(grouped), ['b2', 'b1', 'b3']);
+  assert.deepEqual(grouped.ties, [{ above: 'b2', below: 'b1', decidedBy: 'smaller-change' }, { above: 'b1', below: 'b3', decidedBy: 'group-size' }]);
+  assert.equal(grouped.decidedBy, 'smaller-change');
+  const higher = selectAttempt(input([sized('a1', 900), sized('a2', 50, { writerTests: writes({ t1: 'pass', t2: 'fail' }) })]));
+  assert.deepEqual([higher.pick.id, higher.decidedBy, higher.ties, higher.tieBreak, higher.tieSet], ['a1', 'score', [], null, ['a1']]);
+});
+
+test('select/2: ties lists every equal-score neighbour pair with the deciding key; tieBreak names the pick\'s tie with both values, and is null without a tie', () => {
+  const seed = 'tie-log', selection = selectAttempt(input([sized('a1', 300), sized('a2', 200), sized('a3', 200), sized('a4', 120, { writerTests: writes({ t1: 'pass', t2: 'fail' }) })], { seed }));
+  const [pick, runnerUp] = ['a2', 'a3'].sort(byHash(seed));
+  assert.deepEqual(ids(selection), [pick, runnerUp, 'a1', 'a4']);
+  assert.deepEqual(selection.ties, [{ above: pick, below: runnerUp, decidedBy: 'seeded-hash' }, { above: runnerUp, below: 'a1', decidedBy: 'smaller-change' }],
+    'a4 scores less, so a1 and a4 are no tie');
+  assert.deepEqual(selection.tieBreak, { pick, runnerUp, decidedBy: 'seeded-hash', sameGroup: true, groupSize: [3, 3], patchBytes: [200, 200],
+    tieHash: [sha256(`${seed}\0${pick}`), sha256(`${seed}\0${runnerUp}`)] });
+  assert.deepEqual([selection.margin, selection.confidence], [0, 'medium'], 'one strategy only, so not high');
+  // p and its mate m share a group, but m broke a rule; q passes the same checks with a checked behaviour (its own group).
+  const group = selectAttempt(input([sized('p', 900), sized('m', 100, { brokeRule: true }), sized('q', 100, { strategy: 'data-first', behaviour: SAME })]));
+  assert.deepEqual(ids(group), ['p', 'q', 'm']);
+  assert.deepEqual(group.tieBreak, { pick: 'p', runnerUp: 'q', decidedBy: 'group-size', sameGroup: false, groupSize: [2, 1], patchBytes: [900, 100],
+    tieHash: [sha256('demo-task\0p'), sha256('demo-task\0q')] });
+  assert.deepEqual(group.ties, [{ above: 'p', below: 'q', decidedBy: 'group-size' }]);
+  assert.equal(group.decidedBy, 'group-size');
+  assert.equal(group.confidence, 'medium', 'a larger group is a check-based signal, so no tie cap; one passing member is still only medium');
+  assert.ok(!row(group, 'p').reasons.includes(TIE_CAP));
+  const lone = selectAttempt(input([sized('a1', 300)]));
+  assert.deepEqual([lone.ties, lone.tieBreak, lone.tieSet, lone.decidedBy], [[], null, ['a1'], 'only-candidate']);
+});
+
+// j1 and j2 share a group, j3 is alone with the same score, j4 scores less (see judgeCase).
+test('select/2: a tie the judge re-ordered gives tieBreak null; ties still describe the order before the judge', () => {
+  const plain = selectAttempt(judgeCase({ enabled: false }));
+  const [first, second] = ids(plain);
+  const expectedTies = [{ above: first, below: second, decidedBy: 'seeded-hash' }, { above: second, below: 'j3', decidedBy: 'group-size' }];
+  assert.deepEqual(plain.ties, expectedTies);
+  assert.equal(plain.decidedBy, 'seeded-hash');
+  const judged = selectAttempt(judgeCase({ enabled: true, votes: votesFor(['j1', 'j2', 'j3'], 'j3') }));
+  assert.deepEqual([judged.pick.id, judged.judge.applied], ['j3', true]);
+  assert.deepEqual(judged.ties, expectedTies);
+  assert.deepEqual([judged.tieBreak, judged.decidedBy, judged.tieSet], [null, 'judge', ['j3']]);
+  const waiting = selectAttempt(judgeCase({ enabled: true }));
+  assert.deepEqual([waiting.judge.applied, waiting.decidedBy, waiting.tieBreak.decidedBy], [false, 'seeded-hash', 'seeded-hash'], 'a judge that did not apply changes nothing');
+});
+
+test('select/2: reasons say how each tie was decided', () => {
+  const seed = 'reasons', selection = selectAttempt(input([sized('a1', 300), sized('a2', 200), sized('a3', 200)], { seed }));
+  const [top, middle] = ['a2', 'a3'].sort(byHash(seed));
+  assert.deepEqual(row(selection, top).reasons, ['It builds.', 'It keeps every old test that passes on the original code.', 'It passes 2 of 2 valid writer tests.',
+    `It ties with ${middle} on score, group size and change size; the seeded tie-break puts it first.`]);
+  assert.equal(row(selection, middle).reasons.at(-1), 'It ties with a1 on score and group size and has the smaller change (200 bytes against 300).');
+  assert.equal(row(selection, 'a1').reasons.at(-1), 'It passes 2 of 2 valid writer tests.', 'the lower attempt of a tie gets no tie line');
+  const grouped = selectAttempt(input([sized('b1', 500, { writerTests: writes({ t1: 'pass', t2: 'fail' }) }),
+    sized('b2', 400, { writerTests: writes({ t1: 'pass', t2: 'fail' }) }), sized('b3', 10, { writerTests: writes({ t1: 'fail', t2: 'pass' }) })]));
+  assert.equal(row(grouped, 'b1').reasons.at(-1), 'It ties with b3 on score and has the larger group (2 against 1).');
+  assert.equal(row(grouped, 'b2').reasons.at(-1), 'It ties with b1 on score and group size and has the smaller change (400 bytes against 500).');
+});
+
+test('select/2: decidedBy names the first key that separates pick and runner-up', () => {
+  const decided = (attempts, overrides) => selectAttempt(input(attempts, overrides)).decidedBy;
+  assert.equal(decided([sized('a1', 300), cand('a2', { leak: 'leak' }), cand('a3', { patch: null, applies: false })]), 'only-candidate');
+  // 'tier' when the rank values differ by at least one tier step (100000); here by exactly one step.
+  const tier = selectAttempt(input([cand('a1'), cand('a2', { build: broken })]));
+  assert.deepEqual([tier.pick.id, row(tier, 'a1').rankValue - row(tier, 'a2').rankValue, tier.decidedBy], ['a1', 100000, 'tier']);
+  // 'score' when they differ by less, even across tiers: a1 breaks an old test (score 5500, tier 0), a2 does not build
+  // (score 11000, tier 1), so the gap is 94500.
+  const near = selectAttempt(input([cand('a1', { oldTests: [report({ 'pkg/TestA': 'fail', 'pkg/TestB': 'pass' })] }), cand('a2', { build: broken })]));
+  assert.deepEqual([near.pick.id, row(near, 'a1').tier, row(near, 'a2').tier, row(near, 'a1').rankValue - row(near, 'a2').rankValue, near.decidedBy],
+    ['a1', 0, 1, 94500, 'score']);
+  assert.equal(decided([cand('a1'), cand('a2', { writerTests: writes({ t1: 'pass', t2: 'fail' }) })]), 'score');
+  assert.equal(decided([sized('p', 900), sized('m', 100, { brokeRule: true }), sized('q', 100, { strategy: 'data-first', behaviour: SAME })]), 'group-size');
+  assert.equal(decided([sized('a1', 300), sized('a2', 200)]), 'smaller-change');
+  assert.equal(decided([sized('a1', 200), sized('a2', 200)]), 'seeded-hash');
+  assert.equal(decided(judgeCase({ enabled: true, votes: votesFor(['j1', 'j2', 'j3'], 'j3') }).attempts,
+    { judge: { enabled: true, votes: votesFor(['j1', 'j2', 'j3'], 'j3') } }), 'judge');
+  const none = selectAttempt(input([cand('a1', { leak: 'leak' })]));
+  assert.deepEqual([none.pick, none.decidedBy, none.tieSet, none.ties, none.tieBreak], [null, null, [], [], null]);
+});
+
+test('select/2: tieSet lists exactly the attempts equal to the pick on rank value, group size and bytes', () => {
+  const four = selectAttempt(input([sized('a4', 200), sized('a2', 200), sized('a1', 300), sized('a3', 200), sized('a5', 200, { writerTests: writes({ t1: 'pass', t2: 'fail' }) })]));
+  assert.deepEqual(four.tieSet, ['a2', 'a3', 'a4'], 'sorted by id, pick included, the larger change and the lower score left out');
+  assert.ok(four.tieSet.includes(four.pick.id));
+  const one = selectAttempt(input([sized('a1', 100), sized('a2', 200), sized('a3', 200)]));
+  assert.deepEqual([one.pick.id, one.tieSet], ['a1', ['a1']]);
+});
+
+test('select/2: a tie-break between different groups caps confidence at medium; a tie-break inside one passing group keeps high', () => {
+  // x1, x2 (checked behaviour) and y1, y2 (no behaviour check) all pass every check with the same score: two groups of 2.
+  const attempts = [sized('x1', 900, { behaviour: SAME }), sized('x2', 1500, { strategy: 'small-steps', behaviour: SAME }),
+    sized('y1', 1000, { strategy: 'data-first' }), sized('y2', 1600, { strategy: 'minimal-change' })];
+  const cross = selectAttempt(input(attempts));
+  assert.deepEqual(ids(cross), ['x1', 'y1', 'x2', 'y2']);
+  assert.deepEqual([cross.decidedBy, cross.tieBreak.sameGroup, cross.tieBreak.groupSize], ['smaller-change', false, [2, 2]]);
+  assert.equal(cross.confidence, 'medium', 'x1 and x2 alone would give high');
+  assert.equal(row(cross, 'x1').reasons.at(-1), TIE_CAP);
+  // The same attempts where the runner-up is the pick's group mate: high stays.
+  const inside = selectAttempt(input([attempts[0], { ...attempts[1], patch: { ...attempts[1].patch, bytes: 950 } }, attempts[2], attempts[3]]));
+  assert.deepEqual(ids(inside), ['x1', 'x2', 'y1', 'y2']);
+  assert.deepEqual([inside.decidedBy, inside.tieBreak.sameGroup, inside.confidence], ['smaller-change', true, 'high']);
+  assert.ok(!row(inside, 'x1').reasons.includes(TIE_CAP));
+  // Two lone attempts in different groups, equal in size: the seeded hash decides across groups.
+  const hashed = selectAttempt(input([sized('a1', 200, { behaviour: SAME }), sized('a2', 200, { strategy: 'small-steps' })]));
+  assert.deepEqual([hashed.decidedBy, hashed.tieBreak.sameGroup, hashed.confidence], ['seeded-hash', false, 'medium']);
+  assert.equal(row(hashed, hashed.pick.id).reasons.at(-1), TIE_CAP);
+  // A fallback stays low and gets no cap line.
+  const low = selectAttempt(input([sized('a1', 200, { behaviour: SAME, brokeRule: true }), sized('a2', 300, { brokeRule: true })]));
+  assert.deepEqual([low.decidedBy, low.tieBreak.sameGroup, low.confidence], ['smaller-change', false, 'low']);
+  assert.ok(!row(low, 'a1').reasons.includes(TIE_CAP));
+});
+
+test('select/2: tests added to existing files keep an attempt in tier 0, and the smaller of two equal attempts goes out', () => {
+  const patch = Buffer.from('diff --git a/src/eval.go b/src/eval.go\nindex 1111111..2222222 100644\n--- a/src/eval.go\n+++ b/src/eval.go\n'
+    + '@@ -1,2 +1,2 @@\n package src\n-var step = 1\n+var step = 2\n'
+    + 'diff --git a/src/eval_test.go b/src/eval_test.go\nindex 3333333..4444444 100644\n--- a/src/eval_test.go\n+++ b/src/eval_test.go\n'
+    + '@@ -3,2 +3,5 @@ import "testing"\n func TestOne(t *testing.T) {\n }\n+\n+func TestStep(t *testing.T) {\n+}\n');
+  const stripped = stripTestEdits(patch);
+  assert.equal(stripped.result.brokeRule, false);
+  const shaped = selectAttempt(input([sized('a1', stripped.kept.length, { brokeRule: stripped.result.brokeRule }), sized('a2', 50, { strategy: 'small-steps', brokeRule: true })]));
+  assert.deepEqual([row(shaped, 'a1').tier, shaped.pick.id], [0, 'a1']);
+  // Two attempts that pass every check: the smaller goes out for every seed, also where the hash puts the larger first.
+  let hashPrefersLarger = 0;
+  for (let n = 0; n < 10; n++) {
+    const seed = `size-${n}`, selection = selectAttempt(input([sized('a1', 1200), sized('a2', 1800, { strategy: 'data-first' })], { seed }));
+    if (sha256(`${seed}\0a2`) < sha256(`${seed}\0a1`)) hashPrefersLarger++;
+    assert.deepEqual([selection.pick.id, selection.decidedBy, selection.confidence, selection.tieBreak.sameGroup], ['a1', 'smaller-change', 'high', true]);
+    assert.deepEqual(selection.tieBreak.patchBytes, [1200, 1800]);
+  }
+  assert.ok(hashPrefersLarger > 0, 'some seed would have picked the larger change under select/1');
+});
+
+test('select/2: ranking entries carry the patch size, null when excluded without a patch', () => {
+  const selection = selectAttempt(input([sized('a1', 321), cand('a2', { patch: null, applies: false }), sized('a3', 0), sized('a4', 77, { leak: 'leak' })]));
+  assert.deepEqual(Object.fromEntries(selection.ranking.map(entry => [entry.id, entry.patchBytes])), { a1: 321, a2: null, a3: 0, a4: 77 });
 });

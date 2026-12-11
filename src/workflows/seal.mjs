@@ -23,8 +23,11 @@ const RULES = Object.freeze({ strip: STRIP_RULES, leak: LEAK_RULES, select: SELE
 const RULE_NAMES = Object.freeze({ strip: 'strip', leak: 'leak', select: 'select', bestOfK: 'best-of-k' });
 const isRules = value => hasKeys(value, Object.keys(RULE_NAMES))
   && Object.entries(RULE_NAMES).every(([key, name]) => typeof value[key] === 'string' && new RegExp(`^${name}/[1-9][0-9]{0,5}$`).test(value[key]));
-const SELECTION_KEYS = ['checks', 'confidence', 'decisionDigest', 'fallback', 'groups', 'incomplete', 'inputDigest', 'judge', 'margin',
-  'needsJudge', 'passingStrategies', 'pick', 'ranking', 'rule', 'runnerUp', 'schema', 'taskId'];
+// The fields of a factory.swarm.selection/1 object, by the picker rule that made it. select/2 adds the tie log.
+export const SELECTION_KEYS_V1 = Object.freeze(['checks', 'confidence', 'decisionDigest', 'fallback', 'groups', 'incomplete', 'inputDigest', 'judge', 'margin',
+  'needsJudge', 'passingStrategies', 'pick', 'ranking', 'rule', 'runnerUp', 'schema', 'taskId']);
+export const SELECTION_KEYS_V2 = Object.freeze([...SELECTION_KEYS_V1, 'decidedBy', 'tieSet', 'ties', 'tieBreak']);
+const SELECTION_KEYS = Object.freeze({ 'select/1': SELECTION_KEYS_V1, 'select/2': SELECTION_KEYS_V2 });
 const STALE_LOCK_MS = 10 * 60 * 1000, LOCK_RETRY_MS = 100;
 let factoryVersion, lockSpace;
 
@@ -144,14 +147,19 @@ export function verifySealLog({ logPath, expect = [] } = {}) {
 
 function pickBody(selection, taskId) {
   if (!isObject(selection) || selection.schema !== 'factory.swarm.selection/1') throw fail('SWARM_SCHEMA', 'A pick seal needs a factory.swarm.selection/1 object.');
-  if (!hasKeys(selection, SELECTION_KEYS)) throw fail('SWARM_SCHEMA', `A factory.swarm.selection/1 object has exactly the fields ${SELECTION_KEYS.join(', ')}.`);
+  const version = isObject(selection.rule) ? selection.rule.version : undefined;
+  if (typeof version !== 'string' || !Object.hasOwn(SELECTION_KEYS, version))
+    throw fail('SWARM_SCHEMA', `A pick seal needs a selection made by a known picker rule (${Object.keys(SELECTION_KEYS).join(' or ')}).`);
+  const keys = SELECTION_KEYS[version];
+  if (!hasKeys(selection, keys)) throw fail('SWARM_SCHEMA', `A ${version} selection has exactly the fields ${keys.join(', ')}.`);
   if (selection.taskId !== taskId) throw fail('SWARM_SEAL_MISMATCH', 'The selection belongs to another task.');
   const { inputDigest, decisionDigest, ...decision } = selection;
   if (!isHex(decisionDigest) || contentDigest(decision) !== decisionDigest) throw fail('SWARM_SEAL_MISMATCH', 'The selection does not match its decisionDigest.');
   const ranking = Array.isArray(selection.ranking) ? selection.ranking : [];
   const reasonsOf = ref => (ref && ranking.find(entry => entry?.id === ref.id)?.reasons) ?? [];
   factoryVersion ??= JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version;
-  const body = { decisionDigest, inputDigest, rules: { ...RULES }, factory: { version: factoryVersion },
+  // The pick names the picker rule the selection was made with; the other rules are the ones this release uses.
+  const body = { decisionDigest, inputDigest, rules: { ...RULES, select: version }, factory: { version: factoryVersion },
     pick: selection.pick, runnerUp: selection.runnerUp, margin: selection.margin, confidence: selection.confidence,
     fallback: selection.fallback, incomplete: selection.incomplete,
     reasons: { pick: reasonsOf(selection.pick), runnerUp: reasonsOf(selection.runnerUp) }, passingStrategies: selection.passingStrategies };

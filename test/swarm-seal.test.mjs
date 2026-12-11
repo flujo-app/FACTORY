@@ -18,13 +18,18 @@ const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.u
 const appender = fileURLToPath(new URL('./support/seal-appender.mjs', import.meta.url));
 const hex = digit => digit.repeat(64), git = digit => digit.repeat(40);
 
-function selection({ taskId = 'task-1', id = 'a1', sha = hex('1'), passingStrategies = ['plain'], margin = 1500, none = false } = {}) {
+// A select/2 selection by default; rule 'select/1' gives one with the select/1 fields only.
+function selection({ taskId = 'task-1', id = 'a1', sha = hex('1'), passingStrategies = ['plain'], margin = 1500, none = false, rule = 'select/2' } = {}) {
+  const weights = { writer: 10, oldPass: 1, newFailure: 5, newFailureCap: 4, behaviour: 10 };
   const value = {
     schema: 'factory.swarm.selection/1', taskId,
-    rule: { version: 'select/1', weights: { writer: 10, oldPass: 1, newFailure: 5, newFailureCap: 4, behaviour: 10 }, nearTie: 0.5, judgeTop: 4, judgeMinMargin: 0.1 },
+    rule: rule === 'select/1' ? { version: 'select/1', weights, nearTie: 0.5, judgeTop: 4, judgeMinMargin: 0.1 }
+      : { version: rule, weights, nearTie: 0.5, judgeTop: 4, judgeMinMargin: 0.1, tieOrder: ['rankValue', 'groupSize', 'patchBytes', 'tieHash'] },
     pick: none ? null : { id, patchSha256: sha, patchBytes: 120, treeId: git('a'), commitId: git('b') },
     runnerUp: none ? null : { id: 'a2', patchSha256: hex('2') },
-    margin: none ? null : margin, confidence: none ? 'low' : 'high', fallback: false, incomplete: false,
+    margin: none ? null : margin,
+    ...(rule === 'select/1' ? {} : { decidedBy: none ? null : 'score', tieSet: none ? [] : [id], ties: [], tieBreak: null }),
+    confidence: none ? 'low' : 'high', fallback: false, incomplete: false,
     checks: { build: 'active', oldTests: { status: 'active', stable: 3 }, writerTests: { failingOnBase: ['t1'], valid: ['t1'], dropped: [] } },
     ranking: none ? [] : [
       { id, eligible: true, tier: 0, score: 11000, rankValue: 11000, passesAll: true, newFailures: 0, writerShare: 1000, group: 'g1', groupSize: 1, tieHash: hex('3'), reasons: ['Passes every check.'] },
@@ -80,7 +85,7 @@ test('pick, commit and abort records form one canonical hash chain', () => {
   assert.equal(digest, contentDigest(rest));
   assert.deepEqual(record.body, {
     decisionDigest: selection().decisionDigest, inputDigest: hex('9'),
-    rules: { strip: 'strip/1', leak: 'leak/2', select: 'select/1', bestOfK: 'best-of-k/1' }, factory: { version },
+    rules: { strip: 'strip/2', leak: 'leak/2', select: 'select/2', bestOfK: BEST_OF_K_RULES }, factory: { version },
     pick: selection().pick, runnerUp: selection().runnerUp, margin: 1500, confidence: 'high', fallback: false, incomplete: false,
     reasons: { pick: ['Passes every check.'], runnerUp: ['Fails one writer test.'] }, passingStrategies: ['plain'] });
   // The pick names the rule versions that the modules really use.
@@ -438,4 +443,62 @@ test('strategy statistics come only from pick records', () => {
   strategies.forEach((passingStrategies, index) => seal(logPath, 'pick', `run-${index}`, { selection: selection({ passingStrategies }) }));
   seal(logPath, 'abort', 'run-9', { body: { pickSeq: null, code: 'X', message: '' } });
   assert.deepEqual(verifySealLog({ logPath }).strategyStats, { tasksDone: 5, uniqueSolves: { plain: 2, 'tests-first': 1 } });
+});
+
+test('seal keys follow the rule version: a select/2 selection needs decidedBy, tieSet, ties and tieBreak', () => {
+  const logPath = join(tempDir('factory-seal-'), 'seals.jsonl');
+  for (const key of ['decidedBy', 'tieSet', 'ties', 'tieBreak']) {
+    const { [key]: dropped, ...rest } = selection();
+    assert.throws(() => seal(logPath, 'pick', 'run-1', { selection: redigest(rest) }), error => error.code === 'SWARM_SCHEMA' && error.message.includes(key), key);
+  }
+  assert.equal(existsSync(logPath), false);
+  const { record } = seal(logPath, 'pick', 'run-1', { selection: selection() });
+  assert.equal(record.body.rules.select, 'select/2');
+  // The sealed pick body is the same for both versions; the tie shows in the reasons and the decisionDigest.
+  assert.deepEqual(Object.keys(record.body).sort(), ['confidence', 'decisionDigest', 'factory', 'fallback', 'incomplete', 'inputDigest', 'margin',
+    'passingStrategies', 'pick', 'reasons', 'rules', 'runnerUp']);
+});
+
+test('a select/1 selection with its own keys still seals and names select/1; select/2 fields on it are refused', () => {
+  const logPath = join(tempDir('factory-seal-'), 'seals.jsonl');
+  const old = selection({ rule: 'select/1' });
+  assert.equal(Object.hasOwn(old, 'ties'), false);
+  const { record } = seal(logPath, 'pick', 'run-1', { selection: old });
+  assert.deepEqual(record.body.rules, { strip: STRIP_RULES, leak: LEAK_RULES, select: 'select/1', bestOfK: BEST_OF_K_RULES }, 'the pick names the picker rule it was made with');
+  assert.throws(() => seal(logPath, 'pick', 'run-2', { selection: redigest({ ...selection({ rule: 'select/1' }), ties: [], tieBreak: null }) }), code('SWARM_SCHEMA'));
+  assert.equal(verifySealLog({ logPath }).ok, true);
+});
+
+test('an unknown picker rule version is refused', () => {
+  const logPath = join(tempDir('factory-seal-'), 'seals.jsonl');
+  for (const version of ['select/3', 'select/0', 'pick/2', '', 2]) {
+    const changed = selection({ rule: 'select/2' });
+    assert.throws(() => seal(logPath, 'pick', 'run-1', { selection: redigest({ ...changed, rule: { ...changed.rule, version } }) }), code('SWARM_SCHEMA'), String(version));
+  }
+  // The same versions on a selection with exactly the select/1 fields: only 'select/1' itself may use that list.
+  for (const version of ['select/3', 'select/0', 'pick/1', '', 1, undefined]) {
+    const old = selection({ rule: 'select/1' }), { version: _, ...rest } = old.rule;
+    const rule = version === undefined ? rest : { ...rest, version };
+    assert.throws(() => seal(logPath, 'pick', 'run-1', { selection: redigest({ ...old, rule }) }), code('SWARM_SCHEMA'), `select/1 fields, ${String(version)}`);
+  }
+  for (const rule of [null, 'select/2', ['select/2']]) assert.throws(() => seal(logPath, 'pick', 'run-1', { selection: redigest({ ...selection(), rule }) }), code('SWARM_SCHEMA'));
+  const { rule, ...noRule } = selection();
+  assert.throws(() => seal(logPath, 'pick', 'run-1', { selection: redigest(noRule) }), code('SWARM_SCHEMA'));
+  assert.equal(existsSync(logPath), false);
+});
+
+test('a log mixing select/1 and select/2 picks verifies and takes new records', () => {
+  const logPath = join(tempDir('factory-seal-'), 'seals.jsonl');
+  const first = seal(logPath, 'pick', 'run-1', { selection: selection({ rule: 'select/1' }) }).record;
+  seal(logPath, 'commit', 'run-1', { body: commitBody(first) });
+  const second = seal(logPath, 'pick', 'run-2', { selection: selection({ id: 'a3', sha: hex('5') }) }).record;
+  seal(logPath, 'commit', 'run-2', { body: commitBody(second, hex('5')) });
+  const real = selectAttempt(JSON.parse(readFileSync(new URL('./fixtures/swarm/select/cross-group-tie.candidates.json', import.meta.url), 'utf8')));
+  const third = appendSeal({ logPath, kind: 'pick', runId: 'run-3', taskId: real.taskId, selection: real }).record;
+  assert.equal(third.body.reasons.pick.at(-1), 'Confidence is at most medium because a tie-break chose between attempts that behave differently on the checks.');
+  assert.ok(third.body.reasons.pick.some(line => line.startsWith('It ties with a3 on score and group size and has the smaller change')));
+  const check = verifySealLog({ logPath, expect: [{ runId: 'run-1', taskId: 'task-1', patchSha256: hex('1') }, { runId: 'run-2', taskId: 'task-1', patchSha256: hex('5') },
+    { runId: 'run-3', taskId: real.taskId, patchSha256: real.pick.patchSha256 }] });
+  assert.deepEqual([check.ok, check.problems, check.count], [true, [], 5]);
+  assert.deepEqual(lines(logPath).map(line => JSON.parse(line)).filter(item => item.kind === 'pick').map(item => item.body.rules.select), ['select/1', 'select/2', 'select/2']);
 });

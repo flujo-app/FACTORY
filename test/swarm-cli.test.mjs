@@ -105,7 +105,7 @@ test('factory --help lists swarm, and swarm info reports the package version, fo
   assert.equal(info.schema, 'factory.swarm.info/1');
   assert.equal(info.package, packageJson.name);
   assert.equal(info.version, packageJson.version);
-  assert.deepEqual(info.rules, { strip: 'strip/1', leak: 'leak/2', select: 'select/1', bestOfK: 'best-of-k/1', judge: 'judge/1' });
+  assert.deepEqual(info.rules, { strip: 'strip/2', leak: 'leak/2', select: 'select/2', bestOfK: 'best-of-k/1', judge: 'judge/1' });
   for (const format of ['candidates', 'selection', 'seal', 'seal-check', 'fingerprints', 'fingerprint-result', 'leaks', 'strip', 'state', 'decision', 'turns', 'stuck',
     'judge-prompt', 'judge-score'])
     assert.ok(info.formats.includes(`factory.swarm.${format}/1`), format);

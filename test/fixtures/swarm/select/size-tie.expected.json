@@ -1,0 +1,46 @@
+{
+  "pick": "a2",
+  "runnerUp": "a1",
+  "margin": 0,
+  "confidence": "high",
+  "fallback": false,
+  "incomplete": false,
+  "order": [
+    "a2",
+    "a1"
+  ],
+  "passingStrategies": [
+    "interface-first",
+    "review-own-diff"
+  ],
+  "decidedBy": "smaller-change",
+  "tieSet": [
+    "a2"
+  ],
+  "ties": [
+    {
+      "above": "a2",
+      "below": "a1",
+      "decidedBy": "smaller-change"
+    }
+  ],
+  "tieBreak": {
+    "pick": "a2",
+    "runnerUp": "a1",
+    "decidedBy": "smaller-change",
+    "sameGroup": true,
+    "groupSize": [
+      2,
+      2
+    ],
+    "patchBytes": [
+      1200,
+      1800
+    ],
+    "tieHash": [
+      "c3f4fcca8574e0c078e355c89eb67aa71acfb2b8e3c9cfd165cc6e4adc9ebdac",
+      "23cccf9dc4a737b45f8fb6ac3ba77aca9daf25c0018176eebed5caf6cd85650e"
+    ]
+  },
+  "decisionDigest": "03c4a0afcb35e68f592690360e2078fa927a04af6506f84bc64fa3023f9ccdb0"
+}

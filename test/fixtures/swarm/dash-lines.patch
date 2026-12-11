@@ -1,0 +1,27 @@
+diff --git a/tests/test_dash.py b/tests/test_dash.py
+index 1212121..3434343 100644
+--- a/tests/test_dash.py
++++ b/tests/test_dash.py
+@@ -1,2 +1,5 @@
+ DOC = """
++--- not a header
+++++ not a header either
++-x starts with a dash
+ """
+diff --git a/tests/test_more.py b/tests/test_more.py
+index 5656565..7878787 100644
+--- a/tests/test_more.py
++++ b/tests/test_more.py
+@@ -1,3 +1,3 @@
+ A = 1
+----x = 2
+++-y = 3
+ B = 4
+diff --git a/tests/test_plus.py b/tests/test_plus.py
+index 9090909..abababa 100644
+--- a/tests/test_plus.py
++++ b/tests/test_plus.py
+@@ -1,3 +1,2 @@
+ A = 1
+-+++ z
+ B = 2
