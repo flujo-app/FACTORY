@@ -345,6 +345,23 @@ test('isStuck finds 15 turns without a change', () => {
   assert.equal(isStuck({ turns: [{ command: 'x', changed: true, promptTokens: null }, ...quiet] }).rule, 'no-change', 'only the last 15 count');
 });
 
+test('isStuck takes another no-change limit, and 0 turns that rule off', () => {
+  // Real agents read code for many turns before their first edit and run tests for many turns after their last.
+  const quiet = count => Array.from({ length: count }, (_, index) => ({ command: `cat file${index}`, changed: false, promptTokens: null }));
+  assert.equal(isStuck({ turns: quiet(15), noChangeTurns: 40 }).stuck, false, '15 quiet turns are fine under a limit of 40');
+  assert.deepEqual(isStuck({ turns: quiet(40), noChangeTurns: 40 }),
+    { schema: 'factory.swarm.stuck/1', stuck: true, rule: 'no-change', detail: 'The last 40 turns changed no file.' });
+  assert.equal(isStuck({ turns: quiet(39), noChangeTurns: 40 }).stuck, false);
+  assert.equal(isStuck({ turns: quiet(500), noChangeTurns: 0 }).stuck, false, '0 turns the rule off');
+  assert.equal(isStuck({ turns: quiet(15), noChangeTurns: undefined }).rule, 'no-change', 'the default stays 15');
+  const repeat = [...quiet(5), { command: 'go test', changed: false, promptTokens: null }, { command: 'go test', changed: false, promptTokens: null },
+    { command: 'go test', changed: false, promptTokens: null }];
+  assert.equal(isStuck({ turns: repeat, noChangeTurns: 0 }).rule, 'same-command', 'the other rules still apply');
+  for (const bad of [-1, 1.5, '15', null, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => isStuck({ turns: [], noChangeTurns: bad }), /noChangeTurns/);
+  }
+});
+
 test('isStuck finds a nearly full context window', () => {
   const turns = tokens => [{ command: 'a', changed: true, promptTokens: 10 }, { command: 'b', changed: true, promptTokens: tokens }];
   const full = isStuck({ contextWindow: 100_000, turns: turns(80_001) });

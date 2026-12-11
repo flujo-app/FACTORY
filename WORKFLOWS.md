@@ -584,7 +584,10 @@ spent or the deadline has passed, and the decision then says `incomplete`.
 
 `stuck` reads the agent's turns (`factory.swarm.turns/1`) and says whether it
 is stuck: the same command 3 times in a row, no file changed in 15 turns, or
-more than 80% of the context window used.
+more than 80% of the context window used. `noChangeTurns` (optional, a whole
+number) sets another limit for the no-change rule, and `0` turns that rule
+off: real agents can read code for many turns before their first edit, and
+run tests for many turns after their last.
 
 ### Judge: `judge-prompt` and `judge-score`
 
