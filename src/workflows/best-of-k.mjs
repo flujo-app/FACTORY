@@ -3,7 +3,7 @@ import { sha256 } from './artifacts.mjs';
 // Attempt control for best-of-k runs: how many attempts to start, when to add a wave and when to stop.
 // Every function here is pure: the same input always gives the same output, and no output holds a time.
 
-export const BEST_OF_K_RULES = 'best-of-k/1';
+export const BEST_OF_K_RULES = 'best-of-k/2';
 export const EFFORT = Object.freeze({
   low:    Object.freeze({ start: 1, max: 1,  wave: 0, writers: 0 }),
   medium: Object.freeze({ start: 4, max: 8,  wave: 4, writers: 2 }),
@@ -12,6 +12,10 @@ export const EFFORT = Object.freeze({
 export const CAP_WITHOUT_STRONG_CHECK = 8;
 export const CAP_WITHOUT_EXACT_CHECKER = 16;
 const CAP_WITH_EXACT_CHECKER = 32;
+// The writer brief names this limit; a harness runs only the first this many tests of a writer's list.
+export const WRITER_TEST_LIMIT = 50;
+// A plain attempt gets this strategy: no brief, only the agent's own prompt and the task text.
+export const PLAIN_STRATEGY = 'repeat';
 const GIVE_UP_AFTER = 8;
 const EQUAL_SHARES_UNTIL = 30;
 
@@ -33,9 +37,11 @@ const BRIEFS = new Map(STRATEGIES.map(entry => [entry.id, entry.brief]));
 export const WRITER_BRIEF = 'You write tests only. Read the task below and the current code. Add new test files that '
   + 'use the project\'s own test framework and check the behaviour the task asks for. Each test must fail on '
   + 'the current code and pass once the task is done. Do not change any existing file and do not build the '
-  + 'feature. List every test in `.factory/writer-tests.json` as `{"tests":[{"id":"...","command":"..."}]}`, '
+  + 'feature. List your tests in `.factory/writer-tests.json` as `{"tests":[{"id":"...","command":"..."}]}`, '
   + 'one shell command per test that exits 0 exactly when the behaviour is right (for example '
   + '`go test -count=1 -run \'^TestName$\' ./pkg` or `python -m pytest path/to/test_file.py::test_name`). '
+  + `List at most ${WRITER_TEST_LIMIT} tests; only the first ${WRITER_TEST_LIMIT} are run. Put first the edge `
+  + 'cases the task names (such as empty input, limits or the error messages it gives), then the main behaviour. '
   + 'Commit everything when you are done.';
 
 const ACTOR_ID = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -88,7 +94,7 @@ function readSelection(selection) {
 function readState(state) {
   if (!isObject(state)) throw new TypeError('The attempt state must be an object.');
   fields(state, 'state', ['schema', 'taskId', 'attempts', 'writers', 'selection', 'clock'],
-    ['effort', 'strongCheck', 'exactChecker', 'seed', 'budget', 'strategyStats']);
+    ['effort', 'strongCheck', 'exactChecker', 'seed', 'budget', 'strategyStats', 'pool']);
   need(state.schema === 'factory.swarm.state/1', 'state.schema must be factory.swarm.state/1.');
   need(typeof state.taskId === 'string' && TASK_ID.test(state.taskId), 'state.taskId is not a valid task id.');
   const effort = state.effort ?? 'medium';
@@ -108,9 +114,37 @@ function readState(state) {
   }
   const stats = state.strategyStats ?? null;
   if (stats !== null) readStats(stats, 'state.strategyStats', schemaError);
-  return { effort, strongCheck: state.strongCheck === true, exactChecker: state.exactChecker === true, seed: state.seed ?? state.taskId,
-    attempts, writers, selection, clock: state.clock, budget, stats };
+  const checks = { strongCheck: state.strongCheck === true, exactChecker: state.exactChecker === true };
+  const pool = readPool(state.pool ?? null, effort, checks);
+  return { effort, ...checks, seed: state.seed ?? state.taskId, attempts, writers, selection, clock: state.clock, budget, stats, pool };
 }
+
+// The pool splits the first wave into plain and briefed attempts, so it must fill that wave exactly.
+function readPool(pool, effort, { strongCheck, exactChecker }) {
+  if (pool === null) return null;
+  fields(pool, 'state.pool', ['plain', 'briefed']);
+  need(isCount(pool.plain) && isCount(pool.briefed), 'state.pool.plain and state.pool.briefed must be whole numbers of 0 or more.');
+  need(pool.plain + pool.briefed >= 1, 'state.pool must ask for at least one attempt.');
+  const briefs = STRATEGIES.length - 1;
+  need(pool.briefed <= briefs, `state.pool.briefed must be at most ${briefs}, one for each strategy other than ${PLAIN_STRATEGY}.`);
+  const size = Math.min(EFFORT[effort].start, attemptCap(effort, { strongCheck, exactChecker }));
+  const checks = exactChecker ? 'with an exact checker' : strongCheck ? 'with a strong check' : 'without a strong check';
+  need(pool.plain + pool.briefed === size, `state.pool must add up to the first wave's size (${size} at effort ${effort} ${checks}).`);
+  return { plain: pool.plain, briefed: pool.briefed };
+}
+
+// Plain attempts first, then the kinds take turns; the rest of the larger kind goes at the end.
+function poolLayout({ plain, briefed }) {
+  const kinds = [];
+  for (let index = 0; index < Math.max(plain, briefed); index++) {
+    if (index < plain) kinds.push('plain');
+    if (index < briefed) kinds.push('briefed');
+  }
+  return kinds;
+}
+
+// An attempt is plain exactly when it has no brief.
+const attemptItem = (id, strategyId, brief, wave, capMs) => ({ id, kind: brief === '' ? 'plain' : 'briefed', strategy: strategyId, brief, wave, capMs });
 
 function readStats(stats, where, fail) {
   if (!isObject(stats) || !isCount(stats.tasksDone) || !isObject(stats.uniqueSolves)
@@ -137,10 +171,17 @@ export function nextStep(input) {
 
   const cap = attemptCap(state.effort, state);
   if (state.attempts.length === 0) {
+    const writers = Array.from({ length: row.writers }, (_, index) => ({ id: `w${index + 1}`, brief: WRITER_BRIEF, capMs }));
+    if (state.pool) {
+      const briefed = pickStrategies({ count: state.pool.briefed, stats: state.stats, seed: state.seed, exclude: [PLAIN_STRATEGY] });
+      let next = 0;
+      return decide('run', 'start', poolLayout(state.pool).map((kind, index) => {
+        const id = kind === 'plain' ? PLAIN_STRATEGY : briefed[next++];
+        return attemptItem(`a${index + 1}`, id, BRIEFS.get(id), 1, capMs);
+      }), writers);
+    }
     const ids = pickStrategies({ count: Math.min(row.start, cap), stats: state.stats, seed: state.seed });
-    return decide('run', 'start',
-      ids.map((id, index) => ({ id: `a${index + 1}`, strategy: id, brief: BRIEFS.get(id), wave: 1, capMs })),
-      Array.from({ length: row.writers }, (_, index) => ({ id: `w${index + 1}`, brief: WRITER_BRIEF, capMs })));
+    return decide('run', 'start', ids.map((id, index) => attemptItem(`a${index + 1}`, id, BRIEFS.get(id), 1, capMs)), writers);
   }
 
   // A machine failure gets one restart under the id `<id>_r1`; it never counts as an attempt.
@@ -151,7 +192,7 @@ export function nextStep(input) {
   };
   const restartAttempts = restartable(state.attempts), restartWriters = restartable(state.writers);
   if (restartAttempts.length || restartWriters.length) return decide('run', 'restart',
-    restartAttempts.map(actor => ({ id: `${actor.id}_r1`, strategy: actor.strategy, brief: BRIEFS.get(actor.strategy) ?? '', wave: actor.wave, capMs })),
+    restartAttempts.map(actor => attemptItem(`${actor.id}_r1`, actor.strategy, BRIEFS.get(actor.strategy) ?? '', actor.wave, capMs)),
     restartWriters.map(actor => ({ id: `${actor.id}_r1`, brief: WRITER_BRIEF, capMs })));
 
   const selection = state.selection;
@@ -168,6 +209,8 @@ export function nextStep(input) {
   if (!doubt) return decide('stop', 'no-doubt');
   const size = Math.min(row.wave, cap - counted.length);
   if (size <= 0) return decide('stop', 'max-attempts');
+  // A pool is the whole run: a slot lost to machine failures stays empty instead of starting a doubt wave.
+  if (state.pool) return decide('stop', 'pool-done');
   // Only a spent budget or a passed deadline marks the run incomplete (rules 1 and 2); this is a plain stop.
   if (clock.nowMs > clock.latestWaveStartMs || clock.attemptCapMs > left) return decide('stop', 'no-time');
 
@@ -176,15 +219,18 @@ export function nextStep(input) {
   const ids = pickStrategies({ count: size, used, stats: state.stats, seed: state.seed });
   let next = Math.max(0, ...state.attempts.map(actor => Number(/^a(\d+)/.exec(actor.id)?.[1] ?? 0))) + 1;
   const wave = Math.max(0, ...state.attempts.map(actor => actor.wave)) + 1;
-  return decide('run', 'doubt', ids.map(id => ({ id: `a${next++}`, strategy: id, brief: BRIEFS.get(id), wave, capMs: clock.attemptCapMs })));
+  return decide('run', 'doubt', ids.map(id => attemptItem(`a${next++}`, id, BRIEFS.get(id), wave, clock.attemptCapMs)));
 }
 
 /**
  * Strategy ids for new attempts: unused first, weighted by past unique solves after 30 tasks, seeded.
  * `used` may name a strategy more than once; once none is unused, the ones used least come first.
+ * `exclude` names strategies never to return (unknown ids are ignored); the others keep their order.
  */
-export function pickStrategies({ count, used = [], stats = null, seed, floor = 0.07 } = {}) {
-  if (!Number.isSafeInteger(count) || count < 0 || count > STRATEGIES.length) throw new TypeError(`count must be a whole number from 0 to ${STRATEGIES.length}.`);
+export function pickStrategies({ count, used = [], stats = null, seed, floor = 0.07, exclude = [] } = {}) {
+  if (!Array.isArray(exclude) || !exclude.every(id => typeof id === 'string')) throw new TypeError('exclude must be a list of strategy ids.');
+  const left = STRATEGIES.filter(entry => !exclude.includes(entry.id)).length;
+  if (!Number.isSafeInteger(count) || count < 0 || count > left) throw new TypeError(`count must be a whole number from 0 to ${left}.`);
   if (!Array.isArray(used) || !used.every(id => typeof id === 'string')) throw new TypeError('used must be a list of strategy ids.');
   if (typeof seed !== 'string' || seed.length === 0) throw new TypeError('seed must be a non-empty string.');
   if (typeof floor !== 'number' || !(floor >= 0 && floor * STRATEGIES.length <= 1)) throw new TypeError('floor must be between 0 and one share of the strategies.');
@@ -203,7 +249,8 @@ export function pickStrategies({ count, used = [], stats = null, seed, floor = 0
   };
   const uses = new Map();
   for (const id of used) uses.set(id, (uses.get(id) ?? 0) + 1);
-  return STRATEGIES.map(entry => ({ id: entry.id, uses: uses.get(entry.id) ?? 0, key: key(entry.id) }))
+  return STRATEGIES.filter(entry => !exclude.includes(entry.id))
+    .map(entry => ({ id: entry.id, uses: uses.get(entry.id) ?? 0, key: key(entry.id) }))
     .sort((a, b) => (a.uses - b.uses) || (a.key - b.key) || (a.id < b.id ? -1 : 1))
     .slice(0, count).map(entry => entry.id);
 }
