@@ -17,6 +17,7 @@ container at most, and the container stops two minutes after the last call.
 import json
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -44,7 +45,11 @@ image = (modal.Image.from_registry(IMAGE)
          .add_local_file(str(HERE / 'loadgen.py'), '/root/loadgen.py')
          .add_local_file(str(HERE / 'quality.py'), '/root/quality.py'))
 
-app = modal.App('qwen4-bench')
+# The app name can be set per run (QWEN4_BENCH_APP), so a spend watchdog can watch exactly that run.
+APP_NAME = os.environ.get('QWEN4_BENCH_APP') or 'qwen4-bench'
+if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,62}', APP_NAME):
+    raise SystemExit('QWEN4_BENCH_APP must be letters, digits, dots, dashes or underscores, below 64 characters')
+app = modal.App(APP_NAME)
 weights = modal.Volume.from_name('qwen4-bench-hf', create_if_missing=True)
 compile_cache = modal.Volume.from_name('qwen4-bench-vllm', create_if_missing=True)
 results = modal.Volume.from_name('qwen4-bench-results', create_if_missing=True)
