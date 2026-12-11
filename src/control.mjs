@@ -227,6 +227,7 @@ export class FactoryControl {
       CREATE TABLE IF NOT EXISTS effect_bindings(target TEXT PRIMARY KEY, effect_key TEXT NOT NULL REFERENCES effects(key));
       CREATE TABLE IF NOT EXISTS messages(sender TEXT NOT NULL REFERENCES cells(id), message_id TEXT NOT NULL, recipient TEXT NOT NULL REFERENCES cells(id), task_id TEXT REFERENCES tasks(id), attempt INTEGER, payload TEXT NOT NULL, digest TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(sender,message_id));
       CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, subject TEXT NOT NULL, details TEXT NOT NULL, observed INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS message_reads(sender TEXT NOT NULL, message_id TEXT NOT NULL, recipient TEXT NOT NULL, read_at INTEGER NOT NULL, PRIMARY KEY(sender,message_id));
       PRAGMA user_version=${version || 1};
     `);
   }
@@ -1248,7 +1249,22 @@ export class FactoryControl {
       this.event('message_recorded',messageId,{sender,recipient,taskId,attempt}); return {duplicate:false};
     });
   }
-  inbox(cellId) { return this.db.prepare('SELECT * FROM messages WHERE recipient=? ORDER BY created,message_id').all(id(cellId)).map(row=>({...row,payload:JSON.parse(row.payload)})); }
+  /**
+   * Every message to one cell, oldest first. `unreadOnly` leaves out those already marked read and `markRead` marks
+   * the returned ones; without options this is the full inbox, as it always was.
+   */
+  inbox(cellId, { unreadOnly = false, markRead = false } = {}) {
+    id(cellId);
+    const reads = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_reads'").get());
+    const rows = this.db.prepare(`SELECT m.*${reads ? ',r.read_at' : ''} FROM messages m${reads ? ' LEFT JOIN message_reads r ON r.sender=m.sender AND r.message_id=m.message_id' : ''} WHERE m.recipient=?${reads && unreadOnly ? ' AND r.read_at IS NULL' : ''} ORDER BY m.created,m.message_id`).all(cellId)
+      .map(({ read_at: readAt, ...row }) => ({ ...row, payload: JSON.parse(row.payload), ...(unreadOnly || markRead ? { read: readAt != null } : {}) }));
+    if (markRead && reads && rows.length) this.transaction(() => {
+      const at = this.clock();
+      for (const row of rows) this.db.prepare('INSERT OR IGNORE INTO message_reads(sender,message_id,recipient,read_at) VALUES(?,?,?,?)').run(row.sender, row.message_id, cellId, at);
+      this.event('messages_read', cellId, { count: rows.length, messageIds: rows.slice(0, 50).map(row => row.message_id) });
+    });
+    return rows;
+  }
   pause() { return this.transaction(() => { const old=this.control(); if(old.status==='active'){this.db.prepare('UPDATE control SET status=?,epoch=? WHERE id=1').run('paused',integer(old.epoch+1,'factory epoch',1));this.event('paused','root');} return this.status(); }); }
   resume() { return this.transaction(() => {const old=this.control();if(old.status==='paused'){this.db.prepare('UPDATE control SET status=?,epoch=? WHERE id=1').run('active',integer(old.epoch+1,'factory epoch',1));this.event('resumed','root');}return this.status();}); }
   status() {

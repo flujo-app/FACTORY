@@ -6,10 +6,11 @@
 // A program run is one turn: `claude -p` and `codex exec` end when the agent stops for now. The runner,
 // not the model, then waits for the board: it starts the next turn when the agent has something new to
 // do (a review to make, findings to fix, child work to integrate) and ends when nothing assigned to the
-// agent, or to the lead of its team, is left open. Waiting costs no model turns.
+// agent, or to the lead of its team, is left open. New mail wakes it too. Waiting costs no model turns.
 import { spawn } from 'node:child_process';
 import { appendFileSync, closeSync, openSync, writeFileSync } from 'node:fs';
 import { FactoryWorkflow } from './workflows/engine.mjs';
+import { memberBoard, wakeReason } from './member-board.mjs';
 import { replaceFile } from './cloud-lite/replace-file.mjs';
 
 const [stateFile, logFile] = process.argv.slice(2);
@@ -21,25 +22,11 @@ const save = value => {
   replaceFile(stateFile + '.next', stateFile);
 };
 const sleep = ms => new Promise(done => setTimeout(done, ms));
-const isOpen = task => !['accepted', 'delivered'].includes(task.status);
 
-/** What is open for this agent on the board, what it can do now, and a fingerprint that changes with any progress. */
+/** What is open for this agent on the board, what it can do now (new mail too), and a fingerprint that changes with any progress. */
 function boardFor(database, agentId) {
   const workflow = new FactoryWorkflow(database);
-  try {
-    const tasks = workflow.listTasks();
-    const mine = tasks.filter(task => task.assignee === agentId || task.reviewerId === agentId);
-    // A member of a lead's team stays while the lead's own work is open: the lead hands out its tasks, and any fixes, later.
-    const lead = workflow.db.prepare('SELECT p.id, p.role FROM cells c JOIN cells p ON p.id = c.parent_id WHERE c.id = ?').get(agentId);
-    const team = lead?.role === 'coordinator' && lead.id !== 'root' ? tasks.filter(task => task.assignee === lead.id && isOpen(task)) : [];
-    const actions = workflow.nextActions(agentId, tasks);
-    return {
-      open: mine.filter(isOpen).length + team.length,
-      actions,
-      // The actions are part of it, so a lead wakes once all its child tasks are accepted and it can integrate them.
-      fingerprint: JSON.stringify([mine.map(task => [task.taskId, task.status, task.candidate?.id ?? null, task.review?.candidateId ?? null, task.paused]), actions]),
-    };
-  } finally { workflow.close(); }
+  try { return memberBoard(workflow, agentId); } finally { workflow.close(); }
 }
 
 // Many workers share one board, so a look at it can meet a passing lock: try again shortly instead of ending the worker.
@@ -75,7 +62,7 @@ async function main(spec) {
   let idle = 0, failed = 0, nudges = 0;
   for (let turns = 1; ; turns++) {
     const before = database ? await lookAt(database, agentId, pollMs) : null;
-    const woken = turns > 1 && before?.actions.length ? before.actions.map(item => `${item.action} ${item.taskId}`).join(', ') : null;
+    const woken = turns > 1 && before?.actions.length ? wakeReason(before.actions) : null;
     if (turns > 1) appendFileSync(logFile, JSON.stringify({ type: 'factory.wake', turn: turns, reason: woken ?? 'continue' }) + '\n');
     const ended = await turn(spec, woken ? `${prompt}\n\nYou were woken up because the board has something for you now: ${woken}.` : prompt);
     if (ended.error) return save({ state: 'failed', error: ended.error, turns, endedAt: Date.now() });
