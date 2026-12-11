@@ -742,6 +742,110 @@ test('the Fly token comes from flyctl auth token --quiet, is re-read on a 401 at
   await assert.rejects(setup({ flyctl: failing }).jobs.list(), { code: 'JOB_MACHINES_AUTH' });
 });
 
+/** A Fly fake that answers `status` to every request sent with one of the `refused` Authorization values. */
+function refuseTokens(s, status) {
+  const refused = new Set();
+  s.fly.hooks.push(async call => (refused.has(call.headers.Authorization) ? s.fly.reply(status, { error: 'token refused' }) : undefined));
+  return refused;
+}
+const tokenReads = s => s.events.filter(event => event.type === 'job-machines.token-read').length;
+
+test('a 403 is treated like a 401: the token is read again once and the call goes on', async () => {
+  const [tokenA, tokenB] = [fakeToken('a'), fakeToken('b')];
+  const s = setup({ flyctl: fakeFlyctl({ tokens: [tokenA, tokenB] }) });
+  const machine = s.fly.addMachine({ name: 'job-x' });
+  refuseTokens(s, 403).add(`Bearer ${tokenA}`);
+  const answer = await s.jobs.api('GET', `/machines/${machine.id}`);
+  assert.equal(answer.status, 200);
+  assert.equal(s.flyctl.calls.filter(c => c.args[0] === 'auth').length, 2);
+  assert.equal(tokenReads(s), 2);
+  assert.equal(s.fly.calls.at(-1).headers.Authorization, `Bearer ${tokenB}`);
+  // The machine list and a forced delete recover the same way after Fly starts refusing the new token too, a minute later.
+  s.clock.now += 61 * 1000;
+  const tokenC = fakeToken('c');
+  s.flyctl.tokens.push(tokenC);
+  refuseTokens(s, 403).add(`Bearer ${tokenB}`);
+  await s.jobs.list({ all: true });
+  assert.equal(tokenReads(s), 3);
+  assert.equal((await s.jobs.api('DELETE', `/machines/${machine.id}?force=true`)).status, 200);
+  assert.equal(s.fly.calls.at(-1).headers.Authorization, `Bearer ${tokenC}`);
+  for (const token of [tokenA, tokenB, tokenC]) assert.equal(JSON.stringify(s.events).includes(token) || s.journalText().includes(token), false);
+});
+
+test('a second 403 within a minute throws JOB_MACHINES_AUTH, not JOB_MACHINES_UNREACHABLE', async () => {
+  const [tokenA, tokenB] = [fakeToken('a'), fakeToken('b')];
+  const s = setup({ flyctl: fakeFlyctl({ tokens: [tokenA, tokenB] }) });
+  const refused = refuseTokens(s, 403);
+  refused.add(`Bearer ${tokenA}`);
+  refused.add(`Bearer ${tokenB}`);
+  const error = await s.jobs.api('GET', '/machines/m1').then(() => null, caught => caught);
+  assert.equal(error?.code, 'JOB_MACHINES_AUTH');
+  assert.equal(error.status, 403);
+  assert.equal(error.message.includes(tokenA) || error.message.includes(tokenB), false);
+  assert.equal(tokenReads(s), 2);
+  assert.equal(s.fly.calls.length, 2);
+  // The machine list ends the same way, and a 401 then a 403 count as the same refusal rule.
+  const t = setup({ flyctl: fakeFlyctl({ tokens: [tokenA, tokenB] }) });
+  refuseTokens(t, 401).add(`Bearer ${tokenA}`);
+  refuseTokens(t, 403).add(`Bearer ${tokenB}`);
+  await assert.rejects(t.jobs.list(), { code: 'JOB_MACHINES_AUTH' });
+  assert.equal(tokenReads(t), 2);
+});
+
+test('a 403 for a token from FLY_API_TOKEN throws JOB_MACHINES_AUTH at once: that token cannot be read again', async () => {
+  const envToken = fakeToken('env');
+  const s = setup({ env: { FLY_API_TOKEN: envToken } });
+  refuseTokens(s, 403).add(`Bearer ${envToken}`);
+  const error = await s.jobs.api('GET', '/machines/m1').then(() => null, caught => caught);
+  assert.equal(error?.code, 'JOB_MACHINES_AUTH');
+  assert.equal(error.status, 403);
+  assert.match(error.message, /FLY_API_TOKEN/);
+  assert.equal(error.message.includes(envToken), false);
+  assert.equal(tokenReads(s), 1);
+  assert.equal(s.flyctl.calls.length, 0);
+  assert.equal(s.fly.calls.length, 1, 'no second try with the same token');
+  await assert.rejects(s.jobs.list(), { code: 'JOB_MACHINES_AUTH' });
+  assert.equal(tokenReads(s), 1);
+});
+
+test('a request sent with a token already replaced after a 403 retries with the new token, without a new read', async () => {
+  const [tokenA, tokenB] = [fakeToken('a'), fakeToken('b')];
+  const s = setup({ flyctl: fakeFlyctl({ tokens: [tokenA, tokenB] }) });
+  await s.jobs.list();
+  assert.equal(tokenReads(s), 1);
+  let refusedOnce = false, openGate;
+  const gate = new Promise(resolve => { openGate = resolve; });
+  // Code that never sends the new token must fail this test, not hang it.
+  const stuck = setTimeout(() => openGate(), 2000);
+  gate.then(() => clearTimeout(stuck));
+  s.fly.hooks.push(async call => {
+    if (call.headers.Authorization === `Bearer ${tokenB}`) { openGate(); return undefined; }
+    if (call.headers.Authorization !== `Bearer ${tokenA}`) return undefined;
+    // The first refusal comes at once; the second only after a request with the new token went out.
+    if (refusedOnce) await gate;
+    refusedOnce = true;
+    return s.fly.reply(403, { error: 'token refused' });
+  });
+  const [machines, volumes] = await Promise.all([s.jobs.api('GET', '/machines'), s.jobs.api('GET', '/volumes')]);
+  assert.deepEqual([machines.status, volumes.status], [200, 200]);
+  assert.equal(tokenReads(s), 2);
+  assert.equal(s.fly.calls.filter(c => c.headers.Authorization === `Bearer ${tokenB}`).length, 2);
+});
+
+test('other refusals (400, 404, 409, 412, 422) keep their meaning and never read the token again', async () => {
+  const s = setup();
+  const statuses = [400, 404, 409, 412, 422];
+  s.fly.hooks.push(async call => {
+    const match = /\/machines\/answer-(\d+)$/.exec(call.path);
+    return match ? s.fly.reply(Number(match[1]), { error: 'no' }) : undefined;
+  });
+  for (const status of statuses) assert.equal((await s.jobs.api('GET', `/machines/answer-${status}`)).status, status);
+  assert.equal(await s.jobs.get('answer-404'), null);
+  await assert.rejects(s.jobs.get('answer-422'), { code: 'JOB_MACHINES_UNREACHABLE' });
+  assert.equal(tokenReads(s), 1);
+  assert.equal(s.fly.calls.length, statuses.length + 2);
+});
+
 test('ensureApp creates the app with flyctl only when Fly does not know it', async () => {
   const s = setup();
   assert.deepEqual(await s.jobs.ensureApp(), { app: APP, created: false });
@@ -1060,4 +1164,16 @@ test('stop-all --run without a journal finds the run\'s orphan volumes by name',
   assert.ok(s.fly.volumes.has(otherRun.id), 'another run\'s volume stays');
   assert.ok(s.fly.volumes.has(borrowed.id), 'a volume in use by another run\'s machine stays');
   assert.equal(await cli(['stop-all', '--check', ...base]), 0);
+});
+
+test('WORKFLOWS.md: the Fly login paragraph says to treat JOB_MACHINES_AUTH itself as Fly unreachable, before the FLY_API_TOKEN rule', () => {
+  const doc = readFileSync(fileURLToPath(new URL('../WORKFLOWS.md', import.meta.url)), 'utf8').replace(/\r\n/g, '\n');
+  const start = doc.indexOf('**The Fly login.**');
+  assert.ok(start >= 0, 'the Fly login paragraph exists');
+  const para = doc.slice(start, doc.indexOf('\n\n', start)).replace(/\s+/g, ' ');
+  const treat = para.indexOf('Treat `JOB_MACHINES_AUTH` as "Fly cannot be reached for now", never as a sign that a machine is lost.');
+  assert.ok(treat >= 0, 'the advice names JOB_MACHINES_AUTH, not a vague "that"');
+  assert.equal(para.includes('Treat that as'), false);
+  const envRule = para.indexOf('A token from `FLY_API_TOKEN` cannot be read again');
+  assert.ok(envRule > treat, 'the FLY_API_TOKEN rule follows the general advice');
 });
