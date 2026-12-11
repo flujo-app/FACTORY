@@ -52,6 +52,10 @@
     "./observatory": {
       "types": "./src/observatory-client.d.mts",
       "default": "./src/observatory-client.mjs"
+    },
+    "./team": {
+      "types": "./src/team-host.d.mts",
+      "default": "./src/team-host.mjs"
     }
   },
   "bin": {

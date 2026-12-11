@@ -391,7 +391,7 @@ An app that runs its agents itself (FLUJO does) can host the board in its own pr
 of starting one `factory-mcp` per agent:
 
 ```js
-import { FactoryTeam } from 'flujo-factory';
+import { FactoryTeam } from 'flujo-factory/team';   // also exported from 'flujo-factory'; this entry has TypeScript types
 
 const team = new FactoryTeam('/data/team.sqlite');            // members' folders: /data/team.sqlite.work/<id>
 team.create({ mission: 'Write a small guide', agents: [        // the same checks as factory_create

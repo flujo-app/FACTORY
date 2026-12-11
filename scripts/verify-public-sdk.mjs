@@ -56,6 +56,10 @@ for (const name of [
   assert.equal(typeof sdk[name], 'function', `${name} is missing`);
 }
 const observatory = await import(pathToFileURL(require.resolve('flujo-factory/observatory')));
+const teamEntry = await import(pathToFileURL(require.resolve('flujo-factory/team')));
+assert.equal(teamEntry.FactoryTeam, sdk.FactoryTeam);
+assert.deepEqual(teamEntry.MESSAGE_KINDS, ['question', 'answer', 'progress', 'blocker', 'handoff']);
+assert.equal(existsSync(join(consumer, 'node_modules', 'flujo-factory', 'src', 'team-host.d.mts')), true);
 const workflows = await import(pathToFileURL(require.resolve('flujo-factory/workflows')));
 assert.equal(workflows.FactoryWorkflow,sdk.FactoryWorkflow);
 assert.equal(workflows.listWorkflowTemplates().length,5);
