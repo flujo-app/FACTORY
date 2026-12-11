@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BEST_OF_K_RULES, EFFORT, CAP_WITHOUT_STRONG_CHECK, CAP_WITHOUT_EXACT_CHECKER, STRATEGIES, WRITER_BRIEF,
-  attemptCap, nextStep, pickStrategies, isStuck,
+  WRITER_TEST_LIMIT, PLAIN_STRATEGY, attemptCap, nextStep, pickStrategies, isStuck,
 } from '../src/workflows/best-of-k.mjs';
 
 const MIN = 60_000;
@@ -30,7 +30,7 @@ function state(overrides = {}) {
 const doubtState = overrides => state({ attempts: attempts(4), selection: selection({ confidence: 'low' }), ...overrides });
 
 test('effort table, caps and rule name match the design', () => {
-  assert.equal(BEST_OF_K_RULES, 'best-of-k/1');
+  assert.equal(BEST_OF_K_RULES, 'best-of-k/2');
   assert.deepEqual(JSON.parse(JSON.stringify(EFFORT)), {
     low: { start: 1, max: 1, wave: 0, writers: 0 }, medium: { start: 4, max: 8, wave: 4, writers: 2 },
     high: { start: 8, max: 16, wave: 4, writers: 2 }, max: { start: 8, max: 32, wave: 4, writers: 2 } });
@@ -58,8 +58,9 @@ test('start runs the effort row with seeded strategies and writers', () => {
   assert.deepEqual(decision.attempts.map(entry => entry.id), ['a1', 'a2', 'a3', 'a4']);
   assert.deepEqual(decision.attempts.map(entry => entry.strategy), pickStrategies({ count: 4, seed: 'task-1' }));
   for (const entry of decision.attempts) {
-    assert.deepEqual(Object.keys(entry).sort(), ['brief', 'capMs', 'id', 'strategy', 'wave']);
+    assert.deepEqual(Object.keys(entry).sort(), ['brief', 'capMs', 'id', 'kind', 'strategy', 'wave']);
     assert.equal(entry.brief, brief(entry.strategy));
+    assert.equal(entry.kind, entry.brief === '' ? 'plain' : 'briefed');
     assert.equal(entry.wave, 1);
     assert.equal(entry.capMs, 100 * MIN);
   }
@@ -84,7 +85,7 @@ test('a machine failure is restarted once, not twice, and is not counted', () =>
   const first = nextStep(state({ attempts: failed, writers }));
   assert.equal(first.action, 'run');
   assert.equal(first.reason, 'restart');
-  assert.deepEqual(first.attempts, [{ id: 'a3_r1', strategy: failed[2].strategy, brief: brief(failed[2].strategy), wave: 1, capMs: 100 * MIN }]);
+  assert.deepEqual(first.attempts, [{ id: 'a3_r1', kind: 'briefed', strategy: failed[2].strategy, brief: brief(failed[2].strategy), wave: 1, capMs: 100 * MIN }]);
   assert.deepEqual(first.writers, [{ id: 'w2_r1', brief: WRITER_BRIEF, capMs: 100 * MIN }]);
 
   // The restart failed the same way: no second restart, with or without the restarts count set.
@@ -148,8 +149,9 @@ test('doubt adds a wave of 4 with unused strategies and the plain task text only
     const usedBefore = new Set(done.map(entry => entry.strategy));
     for (const entry of decision.attempts) {
       assert.ok(!usedBefore.has(entry.strategy), `${entry.strategy} was not used before`);
-      assert.deepEqual(Object.keys(entry).sort(), ['brief', 'capMs', 'id', 'strategy', 'wave']);
+      assert.deepEqual(Object.keys(entry).sort(), ['brief', 'capMs', 'id', 'kind', 'strategy', 'wave']);
       assert.equal(entry.brief, brief(entry.strategy), 'only the strategy brief, no hints from earlier attempts');
+      assert.equal(entry.kind, entry.brief === '' ? 'plain' : 'briefed');
       assert.equal(entry.wave, 2);
       assert.equal(entry.capMs, 100 * MIN);
     }
@@ -388,4 +390,224 @@ test('isStuck checks its input', () => {
   schema(() => isStuck({ turns: [{ command: 1, changed: true, promptTokens: null }] }));
   schema(() => isStuck({ turns: [{ command: 'a', changed: true, promptTokens: -1 }] }));
   schema(() => isStuck({ turns: [{ command: 'a', changed: true, promptTokens: null, exitCode: 0 }] }));
+});
+
+// ---- best-of-k/2: the attempt pool, the writer limit and the plain strategy ----
+
+const EXPECTED_WRITER_BRIEF = 'You write tests only. Read the task below and the current code. Add new test files that '
+  + 'use the project\'s own test framework and check the behaviour the task asks for. Each test must fail on '
+  + 'the current code and pass once the task is done. Do not change any existing file and do not build the '
+  + 'feature. List your tests in `.factory/writer-tests.json` as `{"tests":[{"id":"...","command":"..."}]}`, '
+  + 'one shell command per test that exits 0 exactly when the behaviour is right (for example '
+  + '`go test -count=1 -run \'^TestName$\' ./pkg` or `python -m pytest path/to/test_file.py::test_name`). '
+  + 'List at most 50 tests; only the first 50 are run. Put first the edge '
+  + 'cases the task names (such as empty input, limits or the error messages it gives), then the main behaviour. '
+  + 'Commit everything when you are done.';
+
+const POOL = { plain: 4, briefed: 4 };
+const poolState = overrides => state({ effort: 'high', pool: POOL, ...overrides });
+// Attempts as the add-on reports them after the start of a 4 + 4 pool.
+function poolAttempts(seed = 'task-1') {
+  return nextStep(poolState({ seed })).attempts.map(entry => ({ id: entry.id, strategy: entry.strategy, wave: 1, status: 'submitted', restarts: 0 }));
+}
+// Every attempt item of a decision is plain exactly when its brief is empty.
+function assertKinds(decision) {
+  for (const entry of decision.attempts) assert.equal(entry.kind, entry.brief === '' ? 'plain' : 'briefed', `${entry.id} kind`);
+}
+
+test('best-of-k/2 exports the writer limit, the plain strategy and the writer brief text', () => {
+  assert.equal(WRITER_TEST_LIMIT, 50);
+  assert.equal(PLAIN_STRATEGY, 'repeat');
+  assert.equal(STRATEGIES.find(entry => entry.id === PLAIN_STRATEGY).brief, '');
+  assert.equal(WRITER_BRIEF, EXPECTED_WRITER_BRIEF);
+  assert.match(WRITER_BRIEF, /^You write tests only\. /);
+});
+
+test('a pool of 4 plain and 4 briefed attempts starts a1..a8 as plain, briefed, plain, briefed', () => {
+  const decision = nextStep(poolState());
+  assert.equal(decision.action, 'run');
+  assert.equal(decision.reason, 'start');
+  assert.deepEqual(decision.attempts.map(entry => entry.id), ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8']);
+  assert.deepEqual(decision.attempts.map(entry => entry.kind), ['plain', 'briefed', 'plain', 'briefed', 'plain', 'briefed', 'plain', 'briefed']);
+  for (const entry of decision.attempts) {
+    assert.deepEqual(Object.keys(entry).sort(), ['brief', 'capMs', 'id', 'kind', 'strategy', 'wave']);
+    assert.equal(entry.wave, 1);
+    assert.equal(entry.capMs, 100 * MIN);
+  }
+  const plain = decision.attempts.filter(entry => entry.kind === 'plain');
+  for (const entry of plain) {
+    assert.equal(entry.strategy, 'repeat');
+    assert.equal(entry.brief, '');
+  }
+  // Briefed attempts: the seeded draw without repeat, in that order, each with its own brief.
+  const briefed = decision.attempts.filter(entry => entry.kind === 'briefed');
+  assert.deepEqual(briefed.map(entry => entry.strategy), pickStrategies({ count: 4, seed: 'task-1', exclude: ['repeat'] }));
+  assert.equal(new Set(briefed.map(entry => entry.strategy)).size, 4);
+  for (const entry of briefed) {
+    assert.notEqual(entry.strategy, 'repeat');
+    assert.equal(entry.brief, brief(entry.strategy));
+    assert.notEqual(entry.brief, '');
+  }
+  assert.deepEqual(decision.writers, [{ id: 'w1', brief: WRITER_BRIEF, capMs: 100 * MIN }, { id: 'w2', brief: WRITER_BRIEF, capMs: 100 * MIN }]);
+  assert.deepEqual([decision.incomplete, decision.handOff], [false, false]);
+});
+
+test('briefed pool attempts are distinct and never repeat, for every seed and with strategy stats', () => {
+  // seed-18 draws repeat first without the pool; with the pool it is left out and the rest keep their order.
+  const plainDraw = pickStrategies({ count: 5, seed: 'seed-18' });
+  assert.equal(plainDraw[0], 'repeat');
+  const briefedSeed18 = nextStep(poolState({ seed: 'seed-18' })).attempts.filter(entry => entry.kind === 'briefed').map(entry => entry.strategy);
+  assert.deepEqual(briefedSeed18, plainDraw.slice(1));
+  const stats = { tasksDone: 40, uniqueSolves: { repeat: 9, 'small-steps': 3 } };
+  for (let index = 0; index < 60; index++) {
+    for (const extra of [{}, { strategyStats: stats }]) {
+      const decision = nextStep(poolState({ seed: `seed-${index}`, ...extra }));
+      assertKinds(decision);
+      const briefed = decision.attempts.filter(entry => entry.kind === 'briefed').map(entry => entry.strategy);
+      assert.equal(briefed.length, 4);
+      assert.equal(new Set(briefed).size, 4);
+      assert.ok(!briefed.includes('repeat'), `seed-${index}`);
+      assert.deepEqual(briefed, pickStrategies({ count: 4, seed: `seed-${index}`, stats: extra.strategyStats ?? null, exclude: ['repeat'] }));
+    }
+  }
+});
+
+test('uneven pools put the rest of the larger kind at the end', () => {
+  const kinds = (pool, extra = {}) => nextStep(poolState({ pool, ...extra })).attempts.map(entry => entry.kind[0]).join('');
+  assert.equal(kinds({ plain: 1, briefed: 7 }), 'pbbbbbbb');
+  assert.equal(kinds({ plain: 3, briefed: 5 }), 'pbpbpbbb');
+  assert.equal(kinds({ plain: 6, briefed: 2 }), 'pbpbpppp');
+  assert.equal(kinds({ plain: 8, briefed: 0 }), 'pppppppp');
+  assert.equal(kinds({ plain: 0, briefed: 8 }), 'bbbbbbbb');
+  assert.equal(kinds({ plain: 2, briefed: 2 }, { effort: 'medium' }), 'pbpb');
+  assert.equal(kinds({ plain: 0, briefed: 1 }, { effort: 'low' }), 'b');
+  const allPlain = nextStep(poolState({ pool: { plain: 8, briefed: 0 } }));
+  assert.ok(allPlain.attempts.every(entry => entry.strategy === 'repeat' && entry.brief === ''));
+  assert.deepEqual(allPlain.attempts.map(entry => entry.id), ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8']);
+});
+
+test('the pool is checked: each refusal, and the exact message for a wrong sum', () => {
+  const refused = (pool, message, extra = {}) => assert.throws(() => nextStep(poolState({ pool, ...extra })),
+    error => error.code === 'SWARM_SCHEMA' && !(error instanceof TypeError) && (message === undefined || error.message === message),
+    JSON.stringify(pool));
+  refused('4+4');
+  refused([4, 4]);
+  refused({ plain: 4 });
+  refused({ briefed: 4 });
+  refused({ plain: 4, briefed: 4, writers: 2 });
+  refused({ plain: -1, briefed: 9 });
+  refused({ plain: 4.5, briefed: 3.5 });
+  refused({ plain: '4', briefed: 4 });
+  refused({ plain: 4, briefed: null });
+  // These two carry their exact messages, so each shows its own rule fired (the sum rule would refuse them too).
+  refused({ plain: 0, briefed: 0 }, 'state.pool must ask for at least one attempt.', { effort: 'low' });
+  refused({ plain: 0, briefed: 11 }, 'state.pool.briefed must be at most 10, one for each strategy other than repeat.', { effort: 'max', exactChecker: true });
+  refused({ plain: 4, briefed: 3 }, "state.pool must add up to the first wave's size (8 at effort high without a strong check).");
+  refused({ plain: 5, briefed: 4 }, "state.pool must add up to the first wave's size (8 at effort high without a strong check).");
+  refused({ plain: 4, briefed: 4 }, "state.pool must add up to the first wave's size (4 at effort medium without a strong check).", { effort: 'medium' });
+  refused({ plain: 4, briefed: 4 }, "state.pool must add up to the first wave's size (1 at effort low without a strong check).", { effort: 'low' });
+  refused({ plain: 2, briefed: 2 }, "state.pool must add up to the first wave's size (8 at effort high with a strong check).", { strongCheck: true });
+  refused({ plain: 2, briefed: 2 }, "state.pool must add up to the first wave's size (8 at effort max with an exact checker).", { effort: 'max', exactChecker: true });
+  // The sum is checked on every call, not only at the start.
+  refused({ plain: 3, briefed: 4 }, undefined, { attempts: poolAttempts(), selection: selection({ confidence: 'low' }) });
+  // Accepted: the largest briefed share, a pool at medium, no pool, and a null pool (the same as no pool).
+  assert.equal(nextStep(state({ effort: 'max', strongCheck: true, pool: { plain: 0, briefed: 8 } })).reason, 'start');
+  assert.equal(nextStep(state({ effort: 'medium', pool: { plain: 2, briefed: 2 } })).attempts.length, 4);
+  assert.deepEqual(nextStep(state({ effort: 'high', pool: null })), nextStep(state({ effort: 'high' })));
+});
+
+test('rule 9: a pool never starts a doubt wave; it stops with pool-done', () => {
+  // A slot lost to two machine failures: without a pool one more attempt would start, with a pool the slot stays empty.
+  const done = poolAttempts();
+  done[2] = { ...done[2], status: 'infra-failed', restarts: 1 };
+  const lost = [...done, { id: 'a3_r1', strategy: 'repeat', wave: 1, status: 'infra-failed', restarts: 0 }];
+  const low = selection({ confidence: 'low' });
+  const withPool = nextStep(poolState({ attempts: lost, selection: low }));
+  assert.deepEqual(withPool, { schema: 'factory.swarm.decision/1', action: 'stop', reason: 'pool-done', attempts: [], writers: [], incomplete: false, handOff: false });
+  const without = nextStep(state({ effort: 'high', attempts: lost, selection: low }));
+  assert.equal(without.reason, 'doubt');
+  assert.equal(without.attempts.length, 1);
+  // Room under the cap (medium with a strong check, 4 of 8 used): doubt without a pool, pool-done with one.
+  const medium = { effort: 'medium', strongCheck: true, attempts: attempts(4), selection: low };
+  assert.equal(nextStep(state(medium)).reason, 'doubt');
+  assert.equal(nextStep(state({ ...medium, pool: { plain: 2, briefed: 2 } })).reason, 'pool-done');
+  // pool-done comes after max-attempts and before no-time.
+  assert.equal(nextStep(poolState({ attempts: poolAttempts(), selection: low })).reason, 'max-attempts');
+  const late = { ...medium, pool: { plain: 2, briefed: 2 }, clock: { ...state().clock, nowMs: 80 * MIN } };
+  assert.equal(nextStep(state({ ...late, pool: undefined })).reason, 'no-time');
+  assert.equal(nextStep(state(late)).reason, 'pool-done');
+  // The earlier stops still come first.
+  assert.equal(nextStep(state({ ...medium, pool: { plain: 2, briefed: 2 }, selection: selection({ confidence: 'high', passing: ['a1'] }) })).reason, 'agreement');
+  assert.equal(nextStep(state({ ...medium, pool: { plain: 2, briefed: 2 }, selection: selection({ passing: ['a1', 'a2'] }) })).reason, 'no-doubt');
+  assert.equal(nextStep(poolState({ attempts: poolAttempts(), selection: selection({ confidence: 'low', valid: [], failingOnBase: [] }) })).reason, 'give-up');
+  const spent = nextStep(state({ ...medium, pool: { plain: 2, briefed: 2 }, budget: { usdSpent: 2, usdLimit: 1 } }));
+  assert.deepEqual([spent.reason, spent.incomplete], ['budget', true]);
+});
+
+test('a restart in a pool keeps the strategy, the brief and the kind of its slot', () => {
+  const done = poolAttempts();
+  done[0] = { ...done[0], status: 'infra-failed' };
+  done[3] = { ...done[3], status: 'infra-failed' };
+  const writers = [{ id: 'w1', status: 'infra-failed', restarts: 0 }, { id: 'w2', status: 'submitted', restarts: 0 }];
+  const decision = nextStep(poolState({ attempts: done, writers }));
+  assert.equal(decision.action, 'run');
+  assert.equal(decision.reason, 'restart');
+  assert.deepEqual(decision.attempts, [
+    { id: 'a1_r1', kind: 'plain', strategy: 'repeat', brief: '', wave: 1, capMs: 100 * MIN },
+    { id: 'a4_r1', kind: 'briefed', strategy: done[3].strategy, brief: brief(done[3].strategy), wave: 1, capMs: 100 * MIN }]);
+  assert.notEqual(done[3].strategy, 'repeat');
+  assert.deepEqual(decision.writers, [{ id: 'w1_r1', brief: WRITER_BRIEF, capMs: 100 * MIN }]);
+  // Restarts come before pool-done: the before-checks call of a harness gets them with no selection yet.
+  assert.equal(nextStep(poolState({ attempts: done, selection: null })).reason, 'restart');
+  // Once both restarts ran, the pool is done.
+  const after = [...done, { id: 'a1_r1', strategy: 'repeat', wave: 1, status: 'submitted', restarts: 0 },
+    { id: 'a4_r1', strategy: done[3].strategy, wave: 1, status: 'submitted', restarts: 0 }];
+  assert.equal(nextStep(poolState({ attempts: after, selection: selection({ confidence: 'low' }) })).reason, 'max-attempts');
+});
+
+test('effort high without a pool is unchanged: 8 seeded strategies, kinds follow the brief, no second round', () => {
+  for (const seed of ['task-1', 'seed-18', 'seed-19']) {
+    const decision = nextStep(state({ effort: 'high', seed }));
+    assert.deepEqual(decision.attempts.map(entry => entry.strategy), pickStrategies({ count: 8, seed }));
+    assert.deepEqual(decision.attempts.map(entry => entry.id), ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8']);
+    assertKinds(decision);
+    // Without a pool repeat shows up at most once and is then the only plain attempt.
+    assert.ok(decision.attempts.filter(entry => entry.kind === 'plain').length <= 1);
+  }
+  assert.ok(nextStep(state({ effort: 'high', seed: 'seed-18' })).attempts.some(entry => entry.kind === 'plain'));
+  const eight = nextStep(state({ effort: 'high' })).attempts.map(entry => ({ id: entry.id, strategy: entry.strategy, wave: 1, status: 'submitted', restarts: 0 }));
+  assert.equal(nextStep(state({ effort: 'high', attempts: eight, selection: selection({ confidence: 'low' }) })).reason, 'max-attempts');
+  // A doubt wave that draws repeat marks it plain.
+  const ten = attempts(10, { wave: 1 }).map((entry, index) => ({ ...entry, strategy: STRATEGIES[index + 1].id }));
+  const doubt = nextStep(state({ effort: 'max', exactChecker: true, attempts: ten, selection: selection({ confidence: 'low' }) }));
+  assert.equal(doubt.attempts[0].strategy, 'repeat');
+  assertKinds(doubt);
+  assert.equal(doubt.attempts[0].kind, 'plain');
+});
+
+test('pickStrategies: exclude leaves strategies out, the seeded output without it is unchanged', () => {
+  // Recorded with best-of-k/1; the seeded draw must not move.
+  const recorded = ['interface-first', 'small-steps', 'edge-cases-first', 'minimal-change', 'mirror-existing', 'reproduce-first',
+    'data-first', 'trace-the-flow', 'read-tests-first', 'repeat', 'review-own-diff'];
+  assert.deepEqual(pickStrategies({ count: 11, seed: 'task-1' }), recorded);
+  assert.deepEqual(pickStrategies({ count: 11, seed: 'task-1', exclude: [] }), recorded);
+  assert.deepEqual(pickStrategies({ count: 11, seed: 'task-2' }), ['mirror-existing', 'read-tests-first', 'edge-cases-first', 'minimal-change',
+    'repeat', 'trace-the-flow', 'interface-first', 'data-first', 'reproduce-first', 'review-own-diff', 'small-steps']);
+  assert.deepEqual(pickStrategies({ count: 4, seed: 'task-1', used: ['repeat'], stats: { tasksDone: 40, uniqueSolves: { 'small-steps': 3 } } }),
+    ['small-steps', 'interface-first', 'edge-cases-first', 'minimal-change']);
+  // With exclude: the same order, the excluded ids taken out.
+  assert.deepEqual(pickStrategies({ count: 10, seed: 'task-1', exclude: ['repeat'] }), recorded.filter(id => id !== 'repeat'));
+  assert.deepEqual(pickStrategies({ count: 9, seed: 'task-1', exclude: ['repeat', 'small-steps'] }), recorded.filter(id => id !== 'repeat' && id !== 'small-steps'));
+  // Unknown ids are ignored, also for the count; a repeated id counts once.
+  assert.deepEqual(pickStrategies({ count: 10, seed: 'task-1', exclude: ['repeat', 'old-name', 'repeat'] }), recorded.filter(id => id !== 'repeat'));
+  assert.deepEqual(pickStrategies({ count: 11, seed: 'task-1', exclude: ['old-name'] }), recorded);
+  // used and stats still apply among the strategies left.
+  const used = recorded.slice(0, 3);
+  assert.deepEqual(pickStrategies({ count: 3, seed: 'task-1', used, exclude: ['repeat'] }), ['minimal-change', 'mirror-existing', 'reproduce-first']);
+  assert.deepEqual(pickStrategies({ count: 0, seed: 'task-1', exclude: ['repeat'] }), []);
+  // Too large a count, or a bad list, throws.
+  for (const bad of [{ count: 11, seed: 's', exclude: ['repeat'] }, { count: 10, seed: 's', exclude: ['repeat', 'data-first'] },
+    { count: 1, seed: 's', exclude: 'repeat' }, { count: 1, seed: 's', exclude: [1] }, { count: 1, seed: 's', exclude: null }])
+    assert.throws(() => pickStrategies(bad), TypeError, JSON.stringify(bad));
+  assert.deepEqual(pickStrategies({ count: 11, seed: 'task-1', exclude: undefined }), recorded);
 });
