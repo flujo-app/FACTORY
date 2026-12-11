@@ -6,15 +6,18 @@ export interface WorkspaceSourceIdentity { kind: 'workspace'; baseline: string; 
 export type SourceIdentity = GitSourceIdentity | WorkspaceSourceIdentity;
 export type VerificationScope = 'development' | 'publication' | 'release' | 'live';
 export interface VerificationGate { id: string; command: string; args: string[]; adapter: 'exit-code' | 'node-tap' | 'json-summary'; scope: VerificationScope; minimumTests?: number; timeoutMs?: number; writablePaths?: string[] }
-export interface WorkflowTaskInput { taskId: string; projectId?: string; branch?: string; problem: string; acceptance: string; baseline?: string; assignee: string; reviewerId: string; parentTask?: string | null; dependencies?: string[]; gates?: VerificationGate[]; verificationPolicy?: {mode:'objective'}|{mode:'review-only';reason:string}; template?: {name: string; revision: number}; context?: Record<string,unknown> }
+export interface WorkflowTaskInput { taskId: string; projectId?: string; branch?: string; problem: string; acceptance: string; baseline?: string; assignee: string; reviewerId: string; parentTask?: string | null; dependencies?: string[]; gates?: VerificationGate[]; verificationPolicy?: {mode:'objective'}|{mode:'review-only';reason:string}; template?: {name: string; revision: number}; context?: Record<string,unknown>; checklist?: string[] }
+export type ChecklistStatus = 'pending' | 'in_progress' | 'done' | 'cancelled';
+export interface ChecklistItem { content: string; status: ChecklistStatus }
+export interface ChecklistProgress { items: ChecklistItem[]; done: number; total: number; open: string[]; summary: string; updatedAt?: number }
 export interface Submission { submissionId: string; source: SourceIdentity; artifacts: Artifact[]; summary: string; resolvedFindings?: string[] }
-export interface Candidate extends Submission { id: string; taskId: string; manifestRef: ArtifactRef; round: number; supersedes: string | null; specDigest: string; submittedAt: number; contributions?: {taskId:string;candidateRef:ArtifactRef}[] }
+export interface Candidate extends Submission { id: string; taskId: string; manifestRef: ArtifactRef; round: number; supersedes: string | null; specDigest: string; submittedAt: number; contributions?: {taskId:string;candidateRef:ArtifactRef}[]; checklist?: {summary: string; done: number; total: number; open: string[]} }
 export interface Finding { id: string; requirement: string; description: string }
 export interface Review { accepted: boolean; findings?: Finding[]; rationale: string }
 export interface ReviewRecord extends Review { candidateId: string; reviewerId: string; specDigest: string; manifestRef: ArtifactRef }
 export interface VerificationResult { runId: string; candidateRef: ArtifactRef; gateDigest: string; environment: Record<string,unknown>; outcome: 'passed' | 'failed' | 'unknown' | 'cancelled' | 'timed_out'; diagnosticsRef: ArtifactRef; source?: unknown; sourceRef?: ArtifactRef; startedAt?: number; completedAt?: number; provenance?: string; reason?: string | null; tests?: number | null }
-export interface WorkflowTask extends WorkflowTaskInput { status: 'ready' | 'running' | 'review' | 'verification' | 'revision_required' | 'accepted' | 'delivered' | 'paused' | 'waiting_dependency'; coreStatus: string; candidate: Candidate | null; review: ReviewRecord | null; verifications: VerificationResult[]; waitingFor: string[]; paused: boolean; lease: {owner: string; epoch: number; expires: number; controlEpoch: number} | null }
-export type WorkflowEventType = 'assignment_available' | 'task_claimed' | 'candidate_submitted' | 'review_recorded' | 'verification_started' | 'verification_recorded' | 'verification_reconciled' | 'candidate_accepted' | 'revision_required' | 'dependency_ready' | 'interrupted' | 'resumed' | 'knowledge_curated';
+export interface WorkflowTask extends Omit<WorkflowTaskInput, 'checklist'> { checklist?: ChecklistProgress; status: 'ready' | 'running' | 'review' | 'verification' | 'revision_required' | 'accepted' | 'delivered' | 'paused' | 'waiting_dependency'; coreStatus: string; candidate: Candidate | null; review: ReviewRecord | null; verifications: VerificationResult[]; waitingFor: string[]; paused: boolean; lease: {owner: string; epoch: number; expires: number; controlEpoch: number} | null }
+export type WorkflowEventType = 'assignment_available' | 'task_claimed' | 'candidate_submitted' | 'review_recorded' | 'verification_started' | 'verification_recorded' | 'verification_reconciled' | 'candidate_accepted' | 'revision_required' | 'dependency_ready' | 'interrupted' | 'resumed' | 'knowledge_curated' | 'checklist_updated';
 export interface WorkflowEvent { seq: number; type: WorkflowEventType; task: string | null; actor: string | null; body: Record<string,unknown>; observed: number }
 export interface EventFilter { after?: 0 | string; limit?: number; taskId?: string; actor?: string; types?: WorkflowEventType[] }
 export interface EventPage { events: WorkflowEvent[]; cursor: string; sequence: number; through: number; hasMore: boolean }
@@ -47,7 +50,9 @@ export class FactoryWorkflow {
   recordVerification(candidateId: string, gateId: string, result: VerificationResult): WorkflowTask;
   revise(taskId: string, actor: string): WorkflowTask;
   pauseTask(taskId: string, paused: boolean, actor?: string): WorkflowTask;
-  reviewPacket(candidateId: string): {problem: string; acceptance: string; baseline: string; gates: VerificationGate[]; candidate: Candidate; instructions: string; contributions: {taskId:string;candidateRef:ArtifactRef}[]};
+  checklist(taskId: string): ChecklistProgress | null;
+  reportProgress(taskId: string, actor: string, items: ChecklistItem[], options?: {supervisor?: boolean}): {taskId: string; checklist: ChecklistProgress; kept?: string[]; note?: string};
+  reviewPacket(candidateId: string): {problem: string; acceptance: string; baseline: string; gates: VerificationGate[]; candidate: Candidate; instructions: string; contributions: {taskId:string;candidateRef:ArtifactRef}[]; checklist?: ChecklistProgress};
   nextActions(actor: string, tasks?: WorkflowTask[] | null): {taskId: string; action: 'claim' | 'continue' | 'integrate' | 'review' | 'revise'; candidateId: string | null}[];
   events(options?: EventFilter): EventPage;
   subscribe(options?: SubscriptionOptions): AsyncGenerator<EventPage>;
@@ -103,7 +108,7 @@ export function captureWorkspace(store:FactoryArtifactStore,cwd:string,options?:
 export function materializeWorkspace(store:FactoryArtifactStore,ref:ArtifactRef,cwd:string):WorkspaceManifest;
 export function verifyWorkspaceArtifacts(store:FactoryArtifactStore,ref:ArtifactRef):WorkspaceManifest;
 export function readWorkspaceFile(store:FactoryArtifactStore,ref:ArtifactRef,path:string,options?:{offset?:number;length?:number}):{snapshot:ArtifactRef;path:string;offset:number;size:number;nextOffset:number;done:boolean;text:string;base64:string};
-export function submitWorkspaceCandidate(options:{client:Pick<WorkflowClient,'task'|'upload'|'call'>;cwd:string;directory:string;boardPaths?:string[];taskId:string;submissionId:string;paths:string[];summary:string;resolvedFindings?:string[]}):Promise<Candidate>;
+export function submitWorkspaceCandidate(options:{client:Pick<WorkflowClient,'task'|'upload'|'call'>;cwd:string;directory:string;boardPaths?:string[];taskId:string;submissionId:string;paths?:string[];files?:Array<{path:string;content:string}>;summary:string;resolvedFindings?:string[]}):Promise<Candidate>;
 export interface EvidenceSession {agentId:string;threadId:string;stopId?:string;evidence?:{root:string;path:string}}
 export interface EvidenceRoot {name:string;path:string;paths?:string[];exclude?:string[]}
 export interface EvidenceCheckpoint {schemaVersion:1;runId:string;machineId:string;sequence:number;final:boolean;roots:{name:string;ref:ArtifactRef}[];sessions:EvidenceSession[];capturedAt:string}

@@ -20,6 +20,10 @@ export const workflowTools = [
   ['factory_candidate_files','Inspect immutable candidate deliverables. Omit path to list files; supply path to read a bounded range, with no local workspace changes.',{candidateId:{type:'string'},path:{type:'string'},offset:{type:'integer',minimum:0},length:{type:'integer',minimum:1,maximum:65536},after:{type:'integer',minimum:0}}],
   ['factory_assign', 'Assign a generic task to your team. The SDK selects its one independent reviewer. Keep the original goal as a parent task and integrate accepted child outputs into its final candidate.', {
     taskId:{type:'string'}, assignee:{type:'string'}, problem:{type:'string'}, acceptance:{type:'string'}, baseline:{type:'string'}, parentTask:{type:'string',description:'The task this one is part of. A parent can be handed in only after all its child tasks are accepted, and its owner is woken then to integrate them.'}, dependencies:{type:'array',items:{type:'string'}}, gates:{type:'array',items:gateSchema}, verificationPolicy:verificationPolicySchema,
+    checklist:{type:'array',maxItems:100,items:{type:'string'},description:'Optional short items its owner ticks off with factory_task_progress, for example the parts of what counts as done. The reviewer sees which are still open at hand-in.'},
+  }],
+  ['factory_task_progress', 'Report the progress of a task you own: send its whole checklist each time, every item with its status (pending, in_progress, done or cancelled). Items given out with the task stay on the list; mark one cancelled rather than leaving it out. The supervisor, the observatory and the reviewer see "3 of 5 done", and items still open are listed when you hand in.', {
+    taskId:{type:'string'}, items:{type:'array',minItems:1,maxItems:100,items:{type:'object',required:['content','status'],additionalProperties:false,properties:{content:{type:'string'},status:{type:'string',enum:['pending','in_progress','done','cancelled']}}}},
   }],
   ['factory_review', 'Record independent review of an exact immutable candidate. Acceptance requires no unresolved findings; executable checks remain separate.', {
     candidateId:{type:'string'}, accepted:{type:'boolean'}, rationale:{type:'string'}, findings:{type:'array',items:{type:'object',required:['id','requirement','description'],properties:{id:{type:'string'},requirement:{type:'string'},description:{type:'string'}},additionalProperties:false}},
@@ -41,7 +45,7 @@ export const workflowTools = [
     action: { type: 'string', enum: ['list','get','build'] }, name: { type: 'string' }, input: { type: 'object' },
   }],
 ].map(([name,description,properties]) => ({ name, description, inputSchema: { type: 'object', properties, additionalProperties: false,
-  ...(name==='factory_assign'?{required:['taskId','assignee','problem','acceptance','verificationPolicy']}:name==='factory_review'?{required:['candidateId','accepted','rationale']}:{}),
+  ...(name==='factory_assign'?{required:['taskId','assignee','problem','acceptance','verificationPolicy']}:name==='factory_review'?{required:['candidateId','accepted','rationale']}:name==='factory_task_progress'?{required:['taskId','items']}:{}),
 } }));
 
 export function callWorkflowTool(workflow, actor, name, args = {}, { supervisor = false, authorize = () => {} } = {}) {
@@ -65,6 +69,7 @@ export function callWorkflowTool(workflow, actor, name, args = {}, { supervisor 
     const input={...args,reviewerId:reviewers[0].id};authorize(input);return workflow.createTask(input);
   }
   if(name==='factory_review')return workflow.review(args.candidateId,actor,args);
+  if(name==='factory_task_progress')return workflow.reportProgress(args.taskId,actor,args.items,{supervisor});
   if (name === 'factory_workflow') {
     if (args.action === 'create') { coordinator(); authorize(args.input); return workflow.createTask(args.input); }
     if (args.action === 'get') return workflow.getTask(args.taskId);

@@ -14,11 +14,12 @@ export const localWorkflowTools = workflowTools.concat([candidateTool,{
     action: { type: 'string', enum: ['capture','start','run','reconcile'] }, runId: { type: 'string' }, candidateId: { type: 'string' }, gateId: { type: 'string' }, cwd: { type: 'string' }, repository: { type: 'string' }, baseline: { type: 'string' }, environment: { type: 'object' },
   } },
 }]);
-export async function callLocalWorkflowTool(database, name, args = {}, {actor='root',allowedScopes=['development']} = {}) {
+/** `cwd`: the folder the agent works in, where factory_submit_workspace finds the paths it hands in. */
+export async function callLocalWorkflowTool(database, name, args = {}, {actor='root',allowedScopes=['development'],cwd=process.cwd()} = {}) {
   if (Object.hasOwn(args,'actor') || Object.hasOwn(args,'allowedScopes')) throw new Error('Actor and verification policy are bound by the trusted launcher, not tool arguments.');
   const workflow = new FactoryWorkflow(database);
   try {
-    if(name===candidateTool.name)return await submitWorkspaceCandidate({...args,cwd:process.cwd(),directory:resolve(dirname(database),'candidate-captures',actor),
+    if(name===candidateTool.name)return await submitWorkspaceCandidate({...args,cwd,directory:resolve(dirname(database),'candidate-captures',actor),
       boardPaths:[database,`${database}-wal`,`${database}-shm`,`${database}-journal`,`${database}.workers`,workflow.artifacts.directory,resolve(dirname(database),'candidate-captures'),resolve(workflow.artifacts.directory,'..','workflow-runs')],client:{
       task:taskId=>workflow.getTask(taskId),upload:bytes=>workflow.artifacts.put(bytes),call:(tool,input)=>callWorkflowTool(workflow,actor,tool,input),
     }});

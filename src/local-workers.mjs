@@ -9,19 +9,35 @@ const RUNNER = fileURLToPath(new URL('./local-worker-runner.mjs', import.meta.ur
 export const LOCAL_WORKER_PROVIDERS = ['claude', 'codex'];
 
 /**
- * The built-in instructions of a local worker. They teach the job board through the workflow tools,
- * which already know who the worker is; the supervisor's own text follows them.
+ * The job-board part of every worker's instructions. It is always kept (flujo-app/FACTORY#46 item 4): a supervisor's or
+ * host app's own text is added after it, or replaces only the role part, never this.
  */
-export function localWorkerPrompt({ agentId, role, instructions }) {
-  const job = {
+export function jobBoardGuide({ agentId }) {
+  return [
+    `You are ${agentId}, one agent of a FACTORY team. The factory_* tools are your job board, and they already know who you are: everything you claim, hand in, review or send goes under the name ${agentId}.`,
+    'Start with factory_workflow {action:"next"} to see what is yours to do now, and do all of it. When nothing is left for you to do right now, end your turn: do not wait or poll. You are woken up when the board has something new for you (work, a review, findings to fix, or a message), and your run ends when nothing assigned to you (or to your team\'s lead) is left open.',
+    'Talk to your team with factory_message: recipient is an agent id, "team" for everyone in your team, "lead" for your lead or "root" for the supervisor; give a kind (question, answer, progress, blocker or handoff) and replyTo when you answer a message. Write @name in a team message to point it at someone. Read what was sent to you with factory_inbox: it returns new messages and marks them read. You may message your own team, your lead and root; leads may also message other leads.',
+    'A task given out with a checklist: report its progress with factory_task_progress as you go, sending the whole list each time (pending, in_progress, done or cancelled). Items still open are shown to the reviewer when you hand in.',
+    'Keep secrets and keys out of everything you hand in or send.',
+  ].join('\n\n');
+}
+
+/** The role part of a worker's built-in instructions: how a builder, a reviewer or a lead uses the board. */
+export function roleGuide(role) {
+  return {
     verifier: 'You are the reviewer. When something is handed in for you to review, read it with factory_workflow {action:"packet"} and factory_candidate_files, check it against the task\'s acceptance text, and record your verdict with factory_review (accepted, rationale, and a finding for each unmet requirement). Never accept your own work, and do not fix the work yourself: describe what is missing.',
     coordinator: 'You lead your own part of the team. Claim your assigned task with factory_workflow {action:"claim", taskId}, then split it into child tasks with factory_assign, one per team member (your team\'s reviewer is chosen for you). Give every child task parentTask set to your task\'s id, and assign all of them now: use dependencies when one must wait for another. Then end your turn. You are woken with "integrate" once every child task is accepted: read their accepted files with factory_candidate_files, put them together in this folder, and hand in your task with factory_submit_workspace (the paths, a new submissionId, a short summary). If the review asks for changes, fix them yourself or assign more child tasks, and hand in again listing each finding you fixed in resolvedFindings.',
   }[role] ?? 'You build. Claim your assigned task with factory_workflow {action:"claim", taskId}, do the work in this folder, then hand it in with factory_submit_workspace (the paths you made or changed, a new submissionId, a short summary). If the review asks for changes, make them and hand in again with a new submissionId, listing each finding you fixed in resolvedFindings.';
+}
+
+/**
+ * The built-in instructions of a local worker: the job-board part, then its role, then the supervisor's own text.
+ * `rolePrompt` replaces the role part only; the job-board part always stays.
+ */
+export function localWorkerPrompt({ agentId, role, instructions, rolePrompt }) {
   return [
-    `You are ${agentId}, one agent of a FACTORY team. The factory_* tools are your job board, and they already know who you are: everything you claim, hand in or review goes under the name ${agentId}.`,
-    job,
-    'Start with factory_workflow {action:"next"} to see what is yours to do now, and do all of it. When nothing is left for you to do right now, end your turn: do not wait or poll. You are woken up when the board has something new for you, and your run ends when nothing assigned to you (or to your team\'s lead) is left open.',
-    'Keep secrets and keys out of everything you hand in.',
+    jobBoardGuide({ agentId }),
+    rolePrompt ?? roleGuide(role),
     ...(instructions ? ['Instructions from the supervisor:', instructions] : []),
   ].join('\n\n');
 }
@@ -108,7 +124,8 @@ export class LocalWorkers {
     const files = this.#files(agentId);
     const current = this.get(agentId);
     if (['starting', 'running', 'waiting'].includes(current?.state)) throw new Error(`${agentId} is already running (process ${current.pid ?? current.runnerPid}). Stop it first.`);
-    const text = prompt ?? localWorkerPrompt({ agentId, role: cell.role, instructions });
+    // A whole prompt of the caller's own still starts with the job-board part.
+    const text = prompt !== undefined ? `${jobBoardGuide({ agentId })}\n\n${prompt}` : localWorkerPrompt({ agentId, role: cell.role, instructions });
     const spec = liteWorkerCommand({ provider, database: this.database, agentId, prompt: text, cwd, model, modelProvider, providerKey, providerIndex, env: this.env, headless: true });
     const run = this.program ? { ...spec, ...this.program(spec) } : spec;
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });

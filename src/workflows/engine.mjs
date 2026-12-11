@@ -5,6 +5,7 @@ import { getWorkflowTemplate } from './templates.mjs';
 import { interpretVerification } from './verifier.mjs';
 import { randomUUID } from 'node:crypto';
 import { verifyWorkspaceArtifacts, workspacePath } from './workspace.mjs';
+import { assignedChecklist, checklistSummary, updatedChecklist } from './checklist.mjs';
 
 const parse = row => row ? JSON.parse(row.body) : null;
 const required = (value, name) => { if (typeof value !== 'string' || !value.trim()) throw new TypeError(`${name} is required.`); return value; };
@@ -27,6 +28,7 @@ export class FactoryWorkflow {
       CREATE TABLE IF NOT EXISTS workflow_knowledge(id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(id,version));
       CREATE TABLE IF NOT EXISTS workflow_runs(id TEXT PRIMARY KEY, candidate TEXT NOT NULL, gate TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_meta(id INTEGER PRIMARY KEY CHECK(id=1), stream TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workflow_checklists(task TEXT PRIMARY KEY REFERENCES tasks(id), body TEXT NOT NULL);
     `);
     this.db.prepare('INSERT OR IGNORE INTO workflow_meta VALUES(1,?)').run(randomUUID());
   }
@@ -42,6 +44,7 @@ export class FactoryWorkflow {
   createTask(input) {
     const { taskId, projectId = 'swarm', branch = `codex/task-${contentDigest(taskId ?? '').slice(0,24)}`, problem, acceptance, baseline = 'initial', assignee, reviewerId, parentTask = null,
       dependencies = [], gates = [], template = { name: 'verified-task', revision: 1 }, context = {}, verificationPolicy = { mode:'objective' } } = input;
+    const checklist = assignedChecklist(input.checklist);
     id(taskId); id(projectId); this.actor(assignee, ['developer','coordinator']); this.actor(reviewerId, ['verifier']);
     if (assignee === reviewerId) throw new Error('Implementer and reviewer must be independent.');
     required(problem, 'problem'); required(acceptance, 'acceptance'); required(baseline, 'baseline');
@@ -61,7 +64,8 @@ export class FactoryWorkflow {
       if(gate.writablePaths!==undefined)list(gate.writablePaths).forEach(path=>workspacePath(this.artifacts.directory,path));
     });
     if (new Set(gates.map(g => g.id)).size !== gates.length) throw new TypeError('Gate identifiers must be unique.');
-    const body = JSON.parse(JSON.stringify({ taskId, projectId, branch, problem, acceptance, baseline, assignee, reviewerId, parentTask, dependencies, gates, template, context:taskContext, verificationPolicy }));
+    // A task without a checklist keeps exactly the body (and so the identity) it always had.
+    const body = JSON.parse(JSON.stringify({ taskId, projectId, branch, problem, acceptance, baseline, assignee, reviewerId, parentTask, dependencies, gates, template, context:taskContext, verificationPolicy, ...(checklist ? { checklist } : {}) }));
     return this.control.transaction(() => {
       for (const dependency of dependencies) this.getTask(dependency);
       if (parentTask) {
@@ -95,8 +99,33 @@ export class FactoryWorkflow {
     const waitingFor = spec.dependencies.filter(dependency => !['verified','delivered'].includes(this.control.task(dependency).status));
     let status = ({ ready: 'ready', running: 'running', review: review?.accepted ? 'verification' : 'review', verified: 'accepted', rejected: 'revision_required', delivered: 'delivered' })[core.status] ?? core.status;
     if (row.paused) status = 'paused'; else if (waitingFor.length) status = 'waiting_dependency';
-    return { ...spec, status, coreStatus: core.status, candidate, review, verifications, waitingFor, paused: Boolean(row.paused),
+    const progress = this.checklist(taskId, spec);
+    return { ...spec, ...(progress ? { checklist: progress } : {}), status, coreStatus: core.status, candidate, review, verifications, waitingFor, paused: Boolean(row.paused),
       lease: core.status === 'running' ? { owner: core.owner, epoch: core.epoch, expires: core.expires, controlEpoch: core.control_epoch } : null };
+  }
+  /** The task's checklist as its owner last reported it ("3 of 5 done"), or null for a task without one. */
+  checklist(taskId, spec = parse(this.db.prepare('SELECT body FROM workflow_tasks WHERE id=?').get(taskId))) {
+    const reported = parse(this.db.prepare('SELECT body FROM workflow_checklists WHERE task=?').get(taskId));
+    if (!reported && !spec?.checklist) return null;
+    const items = reported?.items ?? spec.checklist.map(content => ({ content, status: 'pending' }));
+    return { ...checklistSummary(items), ...(reported ? { updatedAt: reported.updatedAt } : {}) };
+  }
+  /** The owner reports the whole checklist; items given out with the task that it left out are kept. */
+  reportProgress(taskId, actor, items, { supervisor = false } = {}) {
+    return this.control.transaction(() => {
+      const task = this.getTask(taskId);
+      if (actor !== task.assignee && !supervisor) throw new Error(`Only ${task.assignee}, who owns ${taskId}, reports its progress.`);
+      if (['accepted','delivered'].includes(task.status)) throw new Error(`${taskId} is already accepted; its checklist is final.`);
+      const previous = parse(this.db.prepare('SELECT body FROM workflow_checklists WHERE task=?').get(taskId))?.items ?? [];
+      const assigned = parse(this.db.prepare('SELECT body FROM workflow_tasks WHERE id=?').get(taskId)).checklist ?? [];
+      const { items: next, kept } = updatedChecklist(assigned, previous, items);
+      const body = { items: next, by: actor, updatedAt: this.clock() };
+      this.db.prepare('INSERT INTO workflow_checklists VALUES(?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body').run(taskId, JSON.stringify(body));
+      const summary = checklistSummary(next);
+      this.event('checklist_updated', taskId, task.assignee, { done: summary.done, total: summary.total, summary: summary.summary });
+      this.control.event('task_progress', taskId, { done: summary.done, total: summary.total });
+      return { taskId, checklist: { ...summary, updatedAt: body.updatedAt }, ...(kept.length ? { kept, note: 'Items given out with the task that you left out were kept with their last status; mark one cancelled instead of leaving it out.' } : {}) };
+    });
   }
   listTasks() { return this.db.prepare('SELECT id FROM workflow_tasks ORDER BY id').all().map(row => this.getTask(row.id)); }
   active(taskId) {
@@ -145,11 +174,14 @@ export class FactoryWorkflow {
         if (resolvedFindings.some(finding => !outstanding.includes(finding))) throw new Error('Unknown finding disposition.');
       } else if (resolvedFindings.length) throw new Error('Initial candidates cannot resolve nonexistent findings.');
       const round = this.db.prepare('SELECT COALESCE(max(round),0)+1 AS n FROM workflow_candidates WHERE task=?').get(taskId).n;
-      const candidate = { ...manifest, id: submissionId, manifestRef, round, supersedes: previous?.id ?? null, specDigest: this.control.task(taskId).spec_digest, submittedAt: this.clock() };
+      // The checklist as it stood at hand-in, with the items still open, so the reviewer sees what is not done.
+      const progress = this.checklist(taskId);
+      const candidate = { ...manifest, id: submissionId, manifestRef, round, supersedes: previous?.id ?? null, specDigest: this.control.task(taskId).spec_digest, submittedAt: this.clock(),
+        ...(progress ? { checklist: { summary: progress.summary, done: progress.done, total: progress.total, open: progress.open } } : {}) };
       this.db.prepare('INSERT INTO workflow_candidates VALUES(?,?,?,?)').run(submissionId, taskId, round, JSON.stringify(candidate));
       this.db.prepare('UPDATE workflow_tasks SET current=? WHERE id=?').run(submissionId, taskId);
       this.control.submit(lease, { artifactPath: this.artifacts.path(manifestRef) });
-      this.event('candidate_submitted', taskId, task.reviewerId, { candidateId: submissionId, round });
+      this.event('candidate_submitted', taskId, task.reviewerId, { candidateId: submissionId, round, ...(progress ? { checklist: progress.summary, openItems: progress.open } : {}) });
       return candidate;
     });
   }
@@ -248,9 +280,11 @@ export class FactoryWorkflow {
   }
   reviewPacket(candidateId) {
     const candidate = this.candidate(candidateId), task = this.getTask(candidate.taskId);
+    const open = candidate.checklist?.open ?? [];
     return { problem: task.problem, acceptance: task.acceptance, baseline: task.baseline, gates: task.gates, candidate,
-      contributions:candidate.contributions??[],
-      instructions: 'Inspect frozen bytes against the original requirements. Return findings; do not silently repair the candidate.' };
+      contributions:candidate.contributions??[], ...(task.checklist ? { checklist: task.checklist } : {}),
+      instructions: 'Inspect frozen bytes against the original requirements. Return findings; do not silently repair the candidate.'
+        + (candidate.checklist ? ` Checklist at hand-in: ${candidate.checklist.summary}.${open.length ? ` Still open: ${open.join('; ')}.` : ''}` : '') };
   }
   /** `tasks`: the board's task list when the caller has just read it, so it is not read a second time. */
   nextActions(actor, tasks = null) {

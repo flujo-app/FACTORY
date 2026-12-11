@@ -153,6 +153,30 @@ job: "a builder writes the landing page, a reviewer checks it.") The agent then 
    failing gate sends the work back to its builder.
 5. `factory_stop_worker` to stop a worker early.
 
+**Messages.** Agents talk with `factory_message` and read with `factory_inbox`. The recipient is
+an agent id, `team` (everyone in the sender's team), `lead` (the sender's lead) or `root` (the
+supervisor). Agents reach their own team, their lead and root; leads also reach other leads; a
+worker never reaches another team. A message can have a `kind` (`question`, `answer`,
+`progress`, `blocker` or `handoff`) and a `replyTo` (the `messageId` it answers; with no
+recipient, the answer goes back to whoever asked). `@name` in a team message points it at that
+agent, who sees it first, marked `mentioned`. The inbox returns new messages only and marks them
+read (`markRead: false` leaves them unread, a list of message ids marks just those,
+`unreadOnly: false` shows older ones too). New mail wakes a waiting worker and `factory_wait`,
+`factory_status` shows who has unread mail, and `factory_workflow {action:'next'}` tells an agent
+how many messages are waiting for it. A `messageId` makes a retry safe.
+
+**Checklists.** `factory_assign` takes an optional `checklist`: short items, for example the
+parts of what counts as done. The task's owner reports progress with
+`factory_task_progress {taskId, items: [{content, status}]}`, sending the whole list each time
+(`pending`, `in_progress`, `done` or `cancelled`). An item given out with the task that the
+owner leaves out stays on the list with its last status. `factory_status`, `factory_wait`, the
+observatory feed and the reviewer's packet show "3 of 5 done", and the items still open travel
+with the hand-in, so the reviewer sees them.
+
+**Handing in text.** An agent without a folder of its own hands in with
+`factory_submit_workspace {taskId, submissionId, summary, files: [{path, content}]}` instead of
+`paths`.
+
 Each worker is one agent of the team, started in the background as `claude -p` or
 `codex exec`, with no terminal. Its board connection is bound to its agent
 (`factory-mcp <board> --actor <agentId>`), so it claims, hands in and reviews only under that
@@ -360,6 +384,57 @@ Under the hood these are herdr's own ways for tools to show up in its sidebar. `
 job, and open their panes with `herdr tab create`, `pane split` and `pane run`, quoted for the pane's own
 shell (PowerShell, cmd or a POSIX shell). Checked with herdr 0.9.5. In code: `showWorkerInHerdr`,
 `followWorker` and `followFleet`.
+
+## A team inside your own app
+
+An app that runs its agents itself (FLUJO does) can host the board in its own process instead
+of starting one `factory-mcp` per agent:
+
+```js
+import { FactoryTeam } from 'flujo-factory';
+
+const team = new FactoryTeam('/data/team.sqlite');            // members' folders: /data/team.sqlite.work/<id>
+team.create({ mission: 'Write a small guide', agents: [        // the same checks as factory_create
+  { id: 'lead', role: 'coordinator' },
+  { id: 'writer', parentId: 'lead' }, { id: 'editor', parentId: 'lead' },
+  { id: 'reviewer', role: 'verifier', parentId: 'lead' },
+] });
+await team.supervisor().call('factory_assign', { taskId: 'guide', assignee: 'lead', problem: 'Write the guide',
+  acceptance: 'Three short sections', verificationPolicy: { mode: 'review-only', reason: 'Judgment.' } });
+
+const writer = team.member('writer');
+writer.tools;                     // exactly what `factory-mcp <board> --actor writer` lists: names, descriptions, schemas
+writer.prompt({ instructions: 'Write for bakers.' });   // job-board part, role part, then your text
+await writer.call('factory_message', { recipient: 'team', text: 'Starting on the introduction.' });
+
+const stop = team.subscribe(({ events }) => render(events));   // task, review, message and worker events
+for (;;) {                                                       // wait without using any AI
+  const { reason, actions } = await writer.waitForWork();      // "work", "nudge" or "done"
+  if (reason === 'done') break;
+  await runOneTurn(writer, actions);                             // your agent, with writer.tools
+}
+stop(); team.close();
+```
+
+- `team.member(id, { cwd })` is bound to that agent: every call runs under its name with the same
+  checks as its `factory-mcp --actor` connection, and refused calls throw an `Error` with the same
+  text. `team.supervisor()` is root, with every tool. `cwd` is the folder the member's hand-ins are
+  read from (default: its own folder under `<board>.work`).
+- `member.pending()` says what waits for it now: `actions` (claim, review, integrate, revise and
+  `read_messages`), `unread`, how much is `open` and `done` once nothing assigned to it, or to its
+  lead, is left open. Assign the job before you start waiting, or every member is done at once.
+- `member.waitForWork({ signal, nudgeMs })` resolves when the member has something new to do, when
+  work it left undone is offered again (after `nudgeMs`, each time twice as late), or when its team
+  is finished.
+- `team.subscribe(listener)` and `team.changes({ after, signal })` (an async iterator) deliver
+  changes as they happen: writes made through the handles at once, writes by other processes
+  through the file system, with a slow check only as a backstop. Each batch has a `cursor`;
+  `changes({ after: cursor })` continues from it after a restart, `after: 0` replays everything.
+- Outside workers can join the same board at the same time:
+  `team.supervisor().call('factory_start_worker', { agentId: 'editor' })` or `team.workers.start(...)`.
+
+`localBoard(database, { actor, cwd })` is the same thing without the feed, and `localBoardTools(actor)`
+lists one connection's tools.
 
 ## JavaScript SDK
 
@@ -647,13 +722,12 @@ to work on it under their lead. The built-in instructions are also where an agen
 learns how FACTORY works: use the board tools, claim an item before working on it,
 one team per item, who may message whom, read the inbox.
 
-> [!IMPORTANT]
-> `agentInstructions`, and a seat's `instructions` from a `prepare` hook,
-> **replace** the built-in instructions; they are not added to them. Copy the
-> job-board part into your own text (the built-in text is in
-> `src/cloud-lite/runtime.mjs`, where each agent's instructions are set), or the
-> agents will not know how to use the board. Keeping that part always in is on the
-> [roadmap](https://github.com/flujo-app/FACTORY/issues/46).
+The job-board part is always kept. `agentInstructions`, and a seat's
+`instructions` from a `prepare` hook, replace only the role part that follows it
+(what a lead or a worker does with the goal). Local workers work the same way:
+`localWorkerPrompt({agentId, role, instructions, rolePrompt})` is `jobBoardGuide({agentId})`,
+then `rolePrompt` or the role's built-in text, then the supervisor's `instructions`, and a
+whole `prompt` of your own given to `factory.workers.start` still starts with the job-board part.
 
 #### Self-hosted models and operator-driven jobs
 
@@ -761,6 +835,8 @@ Compacting at 80000 tokens kept agent contexts between 30k and 90k.
 
 The cloud MCP adds identity/status, work claims and progress, authenticated
 messages/inbox, checkpoints, and supervisor Windows/Linux validation requests.
+Its `factory_inbox` returns every message, as before; `unreadOnly: true` leaves out the ones
+marked read and `markRead: true` marks the returned ones.
 The operator HTTP interface supports authenticated observations, trace export,
 validation evidence and durable steer/stop commands. Agent-reported work status
 is distinct from independently verified GitHub delivery.
@@ -1483,14 +1559,15 @@ Configure a local stdio MCP server with command pointing to your project's
 `factory_add_agent`, `factory_add_task`, `factory_claim_task`, `factory_status`,
 `factory_pause`, `factory_resume`, the worker tools `factory_start_worker`,
 `factory_workers`, `factory_wait` and `factory_stop_worker` (see
-[Let your agent run the team](#let-your-agent-run-the-team)), plus the workflow tools (`factory_assign`,
+[Let your agent run the team](#let-your-agent-run-the-team)), the messages `factory_message` and
+`factory_inbox`, plus the workflow tools (`factory_assign`, `factory_task_progress`,
 `factory_workflow`, `factory_submit_workspace`, `factory_review` and others; see
 [WORKFLOWS.md](WORKFLOWS.md)). Started this way it is the supervisor (`root`): the MCP
 client running this process can mutate that database and receive task leases, so run it
 only in an environment you trust. It does not expose cloud provider operations.
 
 `factory-mcp /absolute/path/my-factory.sqlite --actor builder` is one worker's connection.
-It shows the read-only tools and the workflow tools, and every claim, hand-in and review
-goes under `builder`; a tool argument cannot choose another agent. Lite workers and the
+It shows the read-only tools, the messages and the workflow tools, and every claim, hand-in,
+review and message goes under `builder`; a tool argument cannot choose another agent. Lite workers and the
 workers `factory_start_worker` starts are connected this way. `factory_claim_task` is for plain tasks only: a task assigned through a
 workflow is claimed by its own worker with `factory_workflow`.
