@@ -6,10 +6,10 @@ import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tempDir } from './support/temp-dir.mjs';
-import { FILE_LIMIT, LITERAL_LIMIT, errorCode, readInput, runSwarmCli } from '../src/swarm-cli.mjs';
+import { FILE_LIMIT, LITERAL_LIMIT, SWARM_USAGE, errorCode, readInput, runSwarmCli } from '../src/swarm-cli.mjs';
 import { splitPatch } from '../src/workflows/strip.mjs';
 import { sha256 } from '../src/workflows/artifacts.mjs';
-import { buildJudgePrompt, scoreJudgeAnswer } from '../src/workflows/judge.mjs';
+import { JUDGE_THINK_STOP_LINE, buildJudgeAnswerRequest, buildJudgePrompt, buildJudgeThinkRequest, combineOrders, scoreJudgeAnswer } from '../src/workflows/judge.mjs';
 
 const cliPath = fileURLToPath(new URL('../bin/factory-public.mjs', import.meta.url));
 const swarmCliPath = fileURLToPath(new URL('../src/swarm-cli.mjs', import.meta.url));
@@ -98,24 +98,36 @@ async function threeWays(sub, request) {
 test('factory --help lists swarm, and swarm info reports the package version, formats, rules and briefs', () => {
   const help = bin(['--help']);
   assert.equal(help.status, 0);
-  assert.match(String(help.stdout), /factory swarm <info\|strip\|fingerprint\|leak-check\|select\|seal\|seal-verify\|next\|stuck\|judge-prompt\|judge-score>/);
+  // The swarm line of the usage text, exactly.
+  assert.ok(String(help.stdout).split('\n').includes('Best-of-k attempts (experimental): factory swarm '
+    + '<info|strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck|judge-prompt|judge-request|judge-score|judge-combine> [JSON | @file | -]'),
+  String(help.stdout));
   const result = bin(['swarm', 'info']);
   assert.equal(result.status, 0, String(result.stderr));
   const info = json(String(result.stdout));
   assert.equal(info.schema, 'factory.swarm.info/1');
   assert.equal(info.package, packageJson.name);
   assert.equal(info.version, packageJson.version);
-  assert.deepEqual(info.rules, { strip: 'strip/2', leak: 'leak/2', select: 'select/2', bestOfK: 'best-of-k/2', judge: 'judge/1' });
+  assert.deepEqual(info.rules, { strip: 'strip/2', leak: 'leak/2', select: 'select/2', bestOfK: 'best-of-k/2', judge: 'judge/2' });
   for (const format of ['candidates', 'selection', 'seal', 'seal-check', 'fingerprints', 'fingerprint-result', 'leaks', 'strip', 'state', 'decision', 'turns', 'stuck',
-    'judge-prompt', 'judge-score'])
+    'judge-prompt', 'judge-request', 'judge-score', 'judge-combine'])
     assert.ok(info.formats.includes(`factory.swarm.${format}/1`), format);
+  assert.deepEqual(info.formats, [...info.formats].sort(), 'formats are sorted');
   assert.equal(info.strategies.length, 11);
   assert.deepEqual(info.strategies[0], { id: 'repeat', brief: '' });
   assert.match(info.writerBrief, /^You write tests only\./);
+  assert.equal(info.writerTestLimit, 50);
+  assert.equal(info.plainStrategy, 'repeat');
+  assert.ok(info.strategies.some(strategy => strategy.id === info.plainStrategy), 'the plain strategy is one of the strategies');
+  assert.deepEqual(Object.keys(info), ['schema', 'package', 'version', 'formats', 'rules', 'strategies', 'writerBrief', 'writerTestLimit', 'plainStrategy']);
+  // The swarm usage text names every sub-command; `swarm --help` prints it as it is.
+  const expectedUsage = 'Usage: factory swarm info\n'
+    + '       factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck|judge-prompt|judge-request|judge-score|judge-combine> <JSON | @file | ->\n'
+    + 'Experimental. The request and result formats are described in WORKFLOWS.md, "Best-of-k attempts (experimental)".\n';
+  assert.equal(SWARM_USAGE, expectedUsage);
   const swarmHelp = bin(['swarm', '--help']);
   assert.equal(swarmHelp.status, 0);
-  assert.match(String(swarmHelp.stdout), /factory swarm info/);
-  assert.match(String(swarmHelp.stdout), /\|judge-prompt\|judge-score> /);
+  assert.equal(String(swarmHelp.stdout), expectedUsage);
 });
 
 test('a swarm call never loads the database or workflow modules', () => {
@@ -253,7 +265,7 @@ test('judge-prompt reads the task and both changes from files and builds the sam
   const library = buildJudgePrompt({ task: taskText, first: { patch: attemptPatch.toString('utf8') }, second: { patch: solutionPatch.toString('utf8') } });
   assert.deepEqual(forward, library);
   assert.equal(forward.schema, 'factory.swarm.judge-prompt/1');
-  assert.equal(forward.rules, 'judge/1');
+  assert.equal(forward.rules, 'judge/2');
   const user = forward.messages[1].content;
   assert.ok(user.includes('[Binary file src/logo.bin (added): its contents are not shown.]\n'));
   assert.ok(user.includes('+// caf\uFFFD\uFFFD\n'), 'bytes that are not UTF-8 become U+FFFD');
@@ -278,13 +290,151 @@ test('judge-prompt reads the task and both changes from files and builds the sam
   failed(await cli(['judge-prompt', JSON.stringify({ taskPath: taskFile, firstPatchPath: taskFile, secondPatchPath: solutionFile })]), 'SWARM_PATCH_HEADER');
 });
 
+// Shared by the judge-prompt, judge-request and judge-combine tests below.
+const judgeTaskText = 'Add `steppedSlice` to src so a list can be cut with a step.\n';
+const judgeTaskFile = file('judge-task-2.md', judgeTaskText);
+const judgeLibrary = extra => buildJudgePrompt({ task: judgeTaskText, first: { patch: attemptPatch.toString('utf8') }, second: { patch: solutionPatch.toString('utf8') }, ...extra });
+
+test('judge-prompt reads the split tests from splitTestsPath and takes thinking, as the library does', async () => {
+  const splitTests = [{ id: 'test_step_two', first: 'fail', second: 'pass' }, { id: 'test_empty_list', first: 'pass', second: 'fail' }];
+  // A byte order mark in front of the list is allowed, as in every other JSON file the swarm commands read.
+  const splitTestsPath = file('split.json', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify(splitTests))]));
+  const base = { taskPath: judgeTaskFile, firstPatchPath: patchFile, secondPatchPath: solutionFile };
+  const withSplit = await threeWays('judge-prompt', { ...base, splitTestsPath });
+  assert.deepEqual(withSplit, judgeLibrary({ splitTests }));
+  assert.ok(withSplit.messages[1].content.includes('Tests that split the two changes:\n```\ntest_empty_list: A pass / B fail\ntest_step_two: A fail / B pass\n```\n'));
+  assert.match(withSplit.messages[0].content, /Think briefly, then answer with exactly one letter: A or B\.$/);
+  // An empty list shows the fixed line; thinking: false gives the one-step prompt; both together work.
+  const none = await threeWays('judge-prompt', { ...base, splitTestsPath: file('split-none.json', '[]'), thinking: false });
+  assert.deepEqual(none, judgeLibrary({ splitTests: [], thinking: false }));
+  assert.ok(none.messages[1].content.includes('No test splits the two changes.\n'));
+  assert.equal(none.request.max_tokens, 1);
+  assert.deepEqual(await threeWays('judge-prompt', { ...base, thinking: true, maxPatchChars: 300 }), judgeLibrary({ thinking: true, maxPatchChars: 300 }));
+  // Without splitTestsPath there is no split block at all.
+  assert.ok(!(await threeWays('judge-prompt', base)).messages[1].content.includes('Tests that split'));
+  const viaBin = bin(['swarm', 'judge-prompt', '-'], JSON.stringify({ ...base, splitTestsPath, thinking: false }));
+  assert.equal(viaBin.status, 0, String(viaBin.stderr));
+  assert.deepEqual(json(String(viaBin.stdout)), judgeLibrary({ splitTests, thinking: false }));
+
+  failed(await cli(['judge-prompt', JSON.stringify({ ...base, splitTestsPath: join(root, 'no-split.json') })]), 'SWARM_FILE');
+  failed(await cli(['judge-prompt', JSON.stringify({ ...base, splitTestsPath: file('split-bad.json', '[{') })]), 'SWARM_BAD_JSON');
+  failed(await cli(['judge-prompt', JSON.stringify({ ...base, splitTestsPath: file('split-object.json', JSON.stringify({ splitTests })) })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-prompt', JSON.stringify({ ...base, splitTestsPath: file('split-same.json', JSON.stringify([{ id: 't', first: 'pass', second: 'pass' }])) })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-prompt', JSON.stringify({ ...base, splitTestsPath: file('split-writer.json', JSON.stringify([{ id: 'w1:t', first: 'pass', second: 'fail' }])) })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-prompt', JSON.stringify({ ...base, splitTestsPath: 7 })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-prompt', JSON.stringify({ ...base, thinking: 'yes' })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-prompt', JSON.stringify({ ...base, splitTests })]), 'SWARM_SCHEMA');
+});
+
+test('judge-request builds the thinking step and the answer step from a prompt file', async () => {
+  const promptPath = join(root, 'judge-prompt.json'), plainPath = join(root, 'judge-prompt-plain.json');
+  writeFileSync(promptPath, (await cli(['judge-prompt', JSON.stringify({ taskPath: judgeTaskFile, firstPatchPath: patchFile, secondPatchPath: solutionFile })])).stdout);
+  writeFileSync(plainPath, (await cli(['judge-prompt', JSON.stringify({ taskPath: judgeTaskFile, firstPatchPath: patchFile, secondPatchPath: solutionFile, thinking: false })])).stdout);
+  const prompt = judgeLibrary(), plain = judgeLibrary({ thinking: false }), model = 'test-model';
+
+  const think = await threeWays('judge-request', { step: 'think', promptPath, model });
+  assert.deepEqual(Object.keys(think), ['schema', 'rules', 'body']);
+  assert.deepEqual(think, { schema: 'factory.swarm.judge-request/1', rules: 'judge/2', body: buildJudgeThinkRequest({ prompt, model }) });
+  assert.deepEqual(think.body, { model, messages: prompt.messages, chat_template_kwargs: { enable_thinking: true }, max_tokens: 768, temperature: 0, stop: ['</think>'] });
+  assert.equal((await threeWays('judge-request', { step: 'think', promptPath, model, thinkTokens: 512 })).body.max_tokens, 512);
+
+  // The answer step: the thought is prefilled, a cut thought gets the stop line, and the model only continues it.
+  const thought = 'Change A keeps the step; change B drops it.';
+  const answer = await threeWays('judge-request', { step: 'answer', promptPath, model, thought, cut: true });
+  assert.deepEqual(answer, { schema: 'factory.swarm.judge-request/1', rules: 'judge/2', body: buildJudgeAnswerRequest({ prompt, model, thought, cut: true }) });
+  assert.deepEqual(answer.body.messages.at(-1), { role: 'assistant', content: `<think>\n${thought}\n${JUDGE_THINK_STOP_LINE}\n</think>\n\nAnswer: Change` });
+  assert.equal(answer.body.continue_final_message, true);
+  assert.equal(answer.body.add_generation_prompt, false);
+  assert.deepEqual([answer.body.max_tokens, answer.body.temperature, answer.body.logprobs, answer.body.top_logprobs], [1, 0, true, 20]);
+  const spaced = await threeWays('judge-request', { step: 'answer', promptPath, model, thought, answerPrefix: 'Answer: Change ' });
+  assert.equal(spaced.body.messages.at(-1).content, `<think>\n${thought}\n</think>\n\nAnswer: Change `);
+  const oneStep = await threeWays('judge-request', { step: 'answer', promptPath: plainPath, model, thinking: false });
+  assert.deepEqual(oneStep.body, buildJudgeAnswerRequest({ prompt: plain, model, thinking: false }));
+  assert.equal(oneStep.body.messages.at(-1).content, 'Answer: Change');
+  assert.deepEqual(oneStep.body.chat_template_kwargs, { enable_thinking: false });
+  for (const result of [think, answer, spaced, oneStep]) assert.notEqual(result.body.add_generation_prompt, true);
+  const viaBin = bin(['swarm', 'judge-request', '-'], JSON.stringify({ step: 'answer', promptPath, model, thought, cut: true }));
+  assert.equal(viaBin.status, 0, String(viaBin.stderr));
+  assert.deepEqual(json(String(viaBin.stdout)), answer);
+
+  // thinking: true is also taken on the think step (the brief lists every field for both steps); it changes nothing.
+  assert.deepEqual(await threeWays('judge-request', { step: 'think', promptPath, model, thinking: true }), think);
+
+  const think1 = { step: 'think', promptPath, model };
+  // A missing step is named as missing, even when answer-step fields are given.
+  assert.match(failed(await cli(['judge-request', JSON.stringify({ promptPath, model })]), 'SWARM_SCHEMA').message, /needs "step"/);
+  assert.match(failed(await cli(['judge-request', JSON.stringify({ promptPath, model, thought })]), 'SWARM_SCHEMA').message, /needs "step"/);
+  failed(await cli(['judge-request', JSON.stringify({ step: 'think', promptPath })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-request', JSON.stringify({ step: 'grade', promptPath, model })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-request', JSON.stringify({ ...think1, thought })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-request', JSON.stringify({ ...think1, answerPrefix: 'Answer: Change' })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-request', JSON.stringify({ ...think1, thinking: false })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-request', JSON.stringify({ step: 'answer', promptPath, model, thinkTokens: 512 })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-request', JSON.stringify({ ...think1, extra: 1 })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-request', JSON.stringify({ ...think1, thinkTokens: 0 })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-request', JSON.stringify({ step: 'answer', promptPath, model, answerPrefix: 'Answer:' })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-request', JSON.stringify({ step: 'answer', promptPath, model, thought: 'x</think>y' })]), 'SWARM_BAD_INPUT');
+  // A prompt of the other kind, an old or a broken prompt file, or a missing one, is refused.
+  failed(await cli(['judge-request', JSON.stringify({ step: 'think', promptPath: plainPath, model })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-request', JSON.stringify({ step: 'answer', promptPath, model, thinking: false })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-request', JSON.stringify({ ...think1, promptPath: file('old-prompt.json', JSON.stringify({ ...prompt, rules: 'judge/1' })) })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-request', JSON.stringify({ ...think1, promptPath: file('bad-prompt.json', '{"schema"') })]), 'SWARM_BAD_JSON');
+  failed(await cli(['judge-request', JSON.stringify({ ...think1, promptPath: file('list-prompt.json', '[]') })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-request', JSON.stringify({ ...think1, promptPath: join(root, 'no-prompt.json') })]), 'SWARM_FILE');
+  failed(await cli(['judge-request', JSON.stringify({ ...think1, promptPath: 7 })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-request', JSON.stringify({ ...think1, model: 'two\nlines' })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-request', '[]']), 'SWARM_BAD_INPUT');
+});
+
+test('judge-combine scores both orders and combines them, so a lean to the first position cancels', async () => {
+  // P(A) and P(B) of each answer; pFirst = A / (A + B).
+  const answer = (a, b) => ({ topLogprobs: [{ token: 'A', logprob: Math.log(a) }, { token: ' B', logprob: Math.log(b) }, { token: 'The', logprob: Math.log(0.01) }] });
+  const expected = (first, second) => {
+    const one = scoreJudgeAnswer(first), two = scoreJudgeAnswer(second);
+    return { schema: 'factory.swarm.judge-combine/1', rules: 'judge/2', ...combineOrders({ pFirstXFirst: one.pFirst, pFirstYFirst: two.pFirst }),
+      ok: one.ok && two.ok, mass: [one.mass, two.mass] };
+  };
+  // x shown first: A 0.8 (x); y shown first: A 0.3, so B 0.6 (x again). Both orders prefer x.
+  const first = answer(0.8, 0.1), second = answer(0.3, 0.6);
+  const combined = await threeWays('judge-combine', { first, second });
+  assert.deepEqual(Object.keys(combined), ['schema', 'rules', 's', 'pX', 'bias', 'consistent', 'ok', 'mass']);
+  assert.deepEqual(combined, expected(first, second));
+  assert.equal(combined.consistent, true);
+  assert.equal(combined.ok, true);
+  assert.deepEqual(combined.mass, [0.9, 0.9]);
+  assert.ok(combined.pX > 0.5 && combined.s > 0);
+  // Swapping the two orders gives y's view: the score turns, the lean stays.
+  const swapped = await threeWays('judge-combine', { first: second, second: first });
+  assert.ok(Math.abs(swapped.s + combined.s) < 1e-12 && Math.abs(swapped.bias - combined.bias) < 1e-12);
+  // The same answer in both orders is only a lean to the first position: no preference, flagged as not consistent.
+  const leaning = await threeWays('judge-combine', { first: answer(0.7, 0.2), second: answer(0.7, 0.2) });
+  assert.ok(Math.abs(leaning.s) < 1e-12 && Math.abs(leaning.pX - 0.5) < 1e-12 && leaning.bias > 0);
+  assert.equal(leaning.consistent, false);
+  // Too little probability on A and B in one order: ok is false, and the masses say which.
+  const thin = await threeWays('judge-combine', { first, second: { topLogprobs: [{ token: 'A', logprob: Math.log(0.2) }, { token: 'Sure', logprob: Math.log(0.7) }] } });
+  assert.deepEqual([thin.ok, thin.mass], [false, [0.9, 0.2]]);
+  assert.ok(Number.isFinite(thin.s), 'an answer with only A is clipped, so the score stays finite');
+  const nothing = await threeWays('judge-combine', { first, second: { topLogprobs: [] } });
+  assert.deepEqual([nothing.ok, nothing.mass], [false, [0.9, 0]]);
+  const viaBin = bin(['swarm', 'judge-combine', JSON.stringify({ first, second })]);
+  assert.equal(viaBin.status, 0, String(viaBin.stderr));
+  assert.deepEqual(json(String(viaBin.stdout)), combined);
+
+  failed(await cli(['judge-combine', JSON.stringify({ first })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-combine', JSON.stringify({ first, second, pair: 'a1,a2' })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-combine', JSON.stringify({ first: { ...first, attempt: 'a1' }, second })]), 'SWARM_SCHEMA');
+  failed(await cli(['judge-combine', JSON.stringify({ first: 'A', second })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-combine', JSON.stringify({ first, second: { topLogprobs: 'A' } })]), 'SWARM_BAD_INPUT');
+  failed(await cli(['judge-combine', '[]']), 'SWARM_BAD_INPUT');
+});
+
 test('judge-score turns the first token\'s top log probabilities into pFirst, mass and ok', async () => {
   const topLogprobs = [{ token: 'A', logprob: Math.log(0.6), bytes: [65] }, { token: ' B', logprob: Math.log(0.3), bytes: [32, 66] }, { token: 'The', logprob: Math.log(0.05) }];
   const score = await threeWays('judge-score', { topLogprobs });
-  assert.deepEqual(score, { schema: 'factory.swarm.judge-score/1', rules: 'judge/1', ...scoreJudgeAnswer({ topLogprobs }) });
+  assert.deepEqual(score, { schema: 'factory.swarm.judge-score/1', rules: 'judge/2', ...scoreJudgeAnswer({ topLogprobs }) });
   assert.deepEqual([score.pFirst, score.mass, score.ok], [0.667, 0.9, true]);
   assert.deepEqual(await threeWays('judge-score', { topLogprobs: [{ token: 'Sure', logprob: -0.01 }] }),
-    { schema: 'factory.swarm.judge-score/1', rules: 'judge/1', pFirst: 0.5, mass: 0, ok: false });
+    { schema: 'factory.swarm.judge-score/1', rules: 'judge/2', pFirst: 0.5, mass: 0, ok: false });
   const viaBin = bin(['swarm', 'judge-score', JSON.stringify({ topLogprobs })]);
   assert.equal(viaBin.status, 0, String(viaBin.stderr));
   assert.deepEqual(json(String(viaBin.stdout)), score);

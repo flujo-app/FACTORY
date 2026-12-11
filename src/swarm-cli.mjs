@@ -6,17 +6,17 @@ import { STRIP_RULES, stripTestEdits } from './workflows/strip.mjs';
 import { LEAK_RULES, checkLeaks, fingerprintReferences } from './workflows/leak-guard.mjs';
 import { SELECT_RULE, selectAttempt } from './workflows/select.mjs';
 import { appendSeal, verifySealLog } from './workflows/seal.mjs';
-import { BEST_OF_K_RULES, STRATEGIES, WRITER_BRIEF, isStuck, nextStep } from './workflows/best-of-k.mjs';
-import { JUDGE_RULES, buildJudgePrompt, scoreJudgeAnswer } from './workflows/judge.mjs';
+import { BEST_OF_K_RULES, PLAIN_STRATEGY, STRATEGIES, WRITER_BRIEF, WRITER_TEST_LIMIT, isStuck, nextStep } from './workflows/best-of-k.mjs';
+import { JUDGE_RULES, buildJudgeAnswerRequest, buildJudgePrompt, buildJudgeThinkRequest, combineOrders, scoreJudgeAnswer } from './workflows/judge.mjs';
 
 export const FILE_LIMIT = 256 * 1024 * 1024;
 export const LITERAL_LIMIT = 1024 * 1024;
 export const SWARM_USAGE = 'Usage: factory swarm info\n'
-  + '       factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck|judge-prompt|judge-score> <JSON | @file | ->\n'
+  + '       factory swarm <strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck|judge-prompt|judge-request|judge-score|judge-combine> <JSON | @file | ->\n'
   + 'Experimental. The request and result formats are described in WORKFLOWS.md, "Best-of-k attempts (experimental)".\n';
 const FORMATS = ['factory.swarm.candidates/1', 'factory.swarm.decision/1', 'factory.swarm.fingerprint-result/1', 'factory.swarm.fingerprints/1',
-  'factory.swarm.info/1', 'factory.swarm.judge-prompt/1', 'factory.swarm.judge-score/1', 'factory.swarm.leaks/1', 'factory.swarm.seal-check/1',
-  'factory.swarm.seal/1', 'factory.swarm.selection/1', 'factory.swarm.state/1', 'factory.swarm.strip/1', 'factory.swarm.stuck/1', 'factory.swarm.turns/1'];
+  'factory.swarm.info/1', 'factory.swarm.judge-combine/1', 'factory.swarm.judge-prompt/1', 'factory.swarm.judge-request/1', 'factory.swarm.judge-score/1',
+  'factory.swarm.leaks/1', 'factory.swarm.seal-check/1', 'factory.swarm.seal/1', 'factory.swarm.selection/1', 'factory.swarm.state/1', 'factory.swarm.strip/1', 'factory.swarm.stuck/1', 'factory.swarm.turns/1'];
 
 const fail = (code, message) => Object.assign(new Error(message), { code });
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -117,7 +117,7 @@ function info() {
   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   return { schema: 'factory.swarm.info/1', package: 'flujo-factory', version, formats: FORMATS,
     rules: { strip: STRIP_RULES, leak: LEAK_RULES, select: SELECT_RULE.version, bestOfK: BEST_OF_K_RULES, judge: JUDGE_RULES },
-    strategies: STRATEGIES.map(({ id, brief }) => ({ id, brief })), writerBrief: WRITER_BRIEF };
+    strategies: STRATEGIES.map(({ id, brief }) => ({ id, brief })), writerBrief: WRITER_BRIEF, writerTestLimit: WRITER_TEST_LIMIT, plainStrategy: PLAIN_STRATEGY };
 }
 
 function strip(input) {
@@ -165,13 +165,47 @@ function sealVerify(input) {
   return verifySealLog(expect === undefined ? { logPath } : { logPath, expect });
 }
 
+// Keeps only the fields that are given, so the library's own defaults apply to the rest.
+const given = fields => Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+
 // The judge prompt reads the task and both changes as UTF-8 text; bytes that are not UTF-8 become U+FFFD.
+// splitTestsPath names a JSON file holding the list of tests that split the two changes: [{id, first, second}].
 function judgePrompt(input) {
-  const { taskPath, firstPatchPath, secondPatchPath, maxPatchChars } = request(input, 'judge-prompt', ['taskPath', 'firstPatchPath', 'secondPatchPath'], ['maxPatchChars']);
+  const { taskPath, firstPatchPath, secondPatchPath, maxPatchChars, splitTestsPath, thinking } = request(input, 'judge-prompt',
+    ['taskPath', 'firstPatchPath', 'secondPatchPath'], ['maxPatchChars', 'splitTestsPath', 'thinking']);
   const text = (path, name) => readBytes(filePath(path, name)).toString('utf8');
   const task = text(taskPath, 'taskPath').replace(/^\uFEFF/, '');
   const first = { patch: text(firstPatchPath, 'firstPatchPath') }, second = { patch: text(secondPatchPath, 'secondPatchPath') };
-  return buildJudgePrompt(maxPatchChars === undefined ? { task, first, second } : { task, first, second, maxPatchChars });
+  const splitTests = splitTestsPath === undefined ? undefined : parseJson(readBytes(filePath(splitTestsPath, 'splitTestsPath')));
+  return buildJudgePrompt({ task, first, second, ...given({ maxPatchChars, splitTests, thinking }) });
+}
+
+// One request body for the model, built from a saved judge prompt: step "think" (the thought; thinking prompts only)
+// or step "answer" (one answer token with its top log probabilities). A field of the other step is refused; the
+// think step also takes thinking: true (it always thinks), so one set of settings can be passed to both steps' calls.
+const JUDGE_STEP_FIELDS = { think: ['thinkTokens', 'thinking'], answer: ['thought', 'cut', 'thinking', 'answerPrefix'] };
+function judgeRequest(input) {
+  if (!isObject(input)) throw new TypeError('The judge-request request must be a JSON object.');
+  const { step } = input;
+  if (step === undefined) throw fail('SWARM_SCHEMA', 'The judge-request request needs "step".');
+  if (!(typeof step === 'string' && Object.hasOwn(JUDGE_STEP_FIELDS, step))) throw new TypeError('step must be "think" or "answer".');
+  const fields = request(input, `judge-request (step ${step})`, ['step', 'promptPath', 'model'], JUDGE_STEP_FIELDS[step]);
+  const { promptPath, model, thinkTokens, thought, cut, thinking, answerPrefix } = fields;
+  if (step === 'think' && thinking !== undefined && thinking !== true) throw fail('SWARM_SCHEMA', 'The think step always thinks: thinking may only be true.');
+  const prompt = parseJson(readBytes(filePath(promptPath, 'promptPath')));
+  const body = step === 'think' ? buildJudgeThinkRequest({ prompt, model, ...given({ thinkTokens }) })
+    : buildJudgeAnswerRequest({ prompt, model, ...given({ thought, cut, thinking, answerPrefix }) });
+  return { schema: 'factory.swarm.judge-request/1', rules: JUDGE_RULES, body };
+}
+
+// Both orders of one pair x, y: first = the answer with x shown first, second = the answer with y shown first. s and
+// pX are x's score; bias is the lean to the change shown first; ok only when both answers put enough of their
+// probability on A or B (mass = P(A) + P(B) of each answer).
+function judgeCombine(input) {
+  const { first, second } = request(input, 'judge-combine', ['first', 'second']);
+  const one = scoreJudgeAnswer(first), two = scoreJudgeAnswer(second);
+  return { schema: 'factory.swarm.judge-combine/1', rules: JUDGE_RULES, ...combineOrders({ pFirstXFirst: one.pFirst, pFirstYFirst: two.pFirst }),
+    ok: one.ok && two.ok, mass: [one.mass, two.mass] };
 }
 
 function judgeScore(input) {
@@ -180,7 +214,7 @@ function judgeScore(input) {
 }
 
 const COMMANDS = { info, strip, fingerprint, 'leak-check': leakCheck, select: selectAttempt, seal, 'seal-verify': sealVerify, next: nextStep, stuck: isStuck,
-  'judge-prompt': judgePrompt, 'judge-score': judgeScore };
+  'judge-prompt': judgePrompt, 'judge-request': judgeRequest, 'judge-score': judgeScore, 'judge-combine': judgeCombine };
 
 /** Error codes on stderr: SWARM_* codes as thrown, TypeError as SWARM_BAD_INPUT, file system errors as SWARM_FILE. */
 export function errorCode(error) {
