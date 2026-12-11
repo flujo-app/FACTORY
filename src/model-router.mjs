@@ -1,6 +1,6 @@
 // Model router (internal, experimental). It sends every model call of one task to the same GPU,
 // keeps long turns alive and moves a task to another GPU only before any answer byte has arrived.
-// Not exported from the SDK and not wired into a CLI; it does not replace src/model-provider.mjs.
+// Not exported from the SDK; `factory router` (src/router-cli.mjs) runs it as a process. It does not replace src/model-provider.mjs.
 import { createServer, request as httpRequest, Agent as HttpAgent } from 'node:http';
 import { request as httpsRequest, Agent as HttpsAgent } from 'node:https';
 import { timingSafeEqual } from 'node:crypto';
@@ -340,12 +340,16 @@ const sendError = (response, status, code, message) => sendJson(response, status
 /**
  * Starts the router. Clients use http://<router>/t/<taskId>/v1 (OpenAI style) or http://<router>/t/<taskId> (Anthropic style).
  * Upstream calls always stream; non-streaming clients get the collected answer. Returns { url, close() }.
+ * onUsage(record), then onExchange(event), are called once per request that names a task, when it has ended.
+ * The exchange event holds the parsed client request and the answer collected from the upstream events, for streaming
+ * and non-streaming clients alike (null when there is none). Without onExchange no upstream events are kept.
  */
-export async function startModelRouter({ gpus, registry, clientKeys, host = '127.0.0.1', port = 0, timeouts = {}, onUsage = () => {} } = {}) {
+export async function startModelRouter({ gpus, registry, clientKeys, host = '127.0.0.1', port = 0, timeouts = {}, onUsage = () => {}, onExchange } = {}) {
   const list = checkGpus(gpus);
   if (!plainObject(registry) || typeof registry.get !== 'function' || (registry.report !== undefined && typeof registry.report !== 'function')) throw new TypeError('Give a registry reader with get() and report().');
   if (!Array.isArray(clientKeys) || !clientKeys.length || clientKeys.some(key => typeof key !== 'string' || key.length < 32)) throw new TypeError('Give at least one client key of 32 or more characters.');
   if (typeof onUsage !== 'function') throw new TypeError('onUsage must be a function.');
+  if (onExchange !== undefined && typeof onExchange !== 'function') throw new TypeError('onExchange must be a function.');
   const limits = checkTimeouts(timeouts);
   const byId = new Map(list.map(gpu => [gpu.id, gpu]));
   const keyHashes = clientKeys.map(key => Buffer.from(sha256(key), 'hex'));
@@ -399,10 +403,22 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
       schema: 'factory.router.usage/1', at: new Date(startedWall).toISOString(), taskId, gpuId: null, api, model: null, clientStream: false, status: 0,
       inputTokens: null, outputTokens: null, cachedInputTokens: null, firstByteMs: null, totalMs: 0, tries: 0, pinned: false,
     };
+    // Kept only for onExchange: the client request, and the upstream events or the answer already collected from them.
+    let exchangeBody = null, exchangeEvents = null, exchangeAnswer = null;
     const finish = (status, error) => {
       Object.assign(record, { status, totalMs: Math.round(monotonic() - startedAt) }, error ? { error } : {});
       // Usage is best effort: a throwing or rejecting callback (an async ledger writer) must not stop the router.
       try { const done = onUsage(record); if (typeof done?.catch === 'function') done.catch(() => {}); } catch { /* best effort */ }
+      if (!onExchange) return;
+      // A stream that broke still gives what arrived, when that can be collected; the error field says it broke.
+      let answer = exchangeAnswer;
+      if (!answer && exchangeEvents?.length) { try { answer = collectStream(api, exchangeEvents); } catch { answer = null; } }
+      exchangeEvents = null;
+      const event = {
+        taskId, gpuId: record.gpuId, api, clientStream: record.clientStream, status, startedAt: record.at, firstByteMs: record.firstByteMs,
+        totalMs: record.totalMs, request: exchangeBody, response: answer, error: error ?? null,
+      };
+      try { const done = onExchange(event); if (typeof done?.catch === 'function') done.catch(() => {}); } catch { /* best effort */ }
     };
     const fail = (status, code, message) => { sendError(response, status, code, message); finish(status, code); };
 
@@ -415,6 +431,7 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
         return fail(400, 'ROUTER_BAD_REQUEST', error.code === 'ROUTER_BAD_REQUEST' ? error.message : 'The request body is not JSON.');
       }
       if (!plainObject(body)) return fail(400, 'ROUTER_BAD_REQUEST', 'The request body must be a JSON object.');
+      if (onExchange) exchangeBody = body;
       payload = Buffer.from(JSON.stringify(upstreamBody(api, body)));
     }
     const clientStream = body?.stream === true;
@@ -458,6 +475,7 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
 
     if (!clientStream && ok && sse) {
       const events = [];
+      if (onExchange) exchangeEvents = events;
       const parser = sseParser(event => events.push(event));
       try {
         await pump(upstream, chunk => parser.push(chunk), response, limits.idleMs);
@@ -471,6 +489,7 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
       try { result = collectStream(api, events); } catch (error) { return fail(502, 'ROUTER_UPSTREAM_BROKE', error.message); }
       Object.assign(record, tokens(api, result.usage));
       sendJson(response, 200, result);
+      if (onExchange) exchangeAnswer = result;
       return finish(200);
     }
 
@@ -479,7 +498,8 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
     response.writeHead(status, headers);
     response.flushHeaders();
     const watcher = ok && sse && api !== 'models' ? usageWatcher(api) : null;
-    const parser = watcher ? sseParser(watcher.see) : null;
+    if (watcher && onExchange) exchangeEvents = [];
+    const parser = watcher ? sseParser(event => { watcher.see(event); exchangeEvents?.push(event); }) : null;
     try {
       await pump(upstream, chunk => { parser?.push(chunk); return response.write(chunk); }, response, limits.idleMs);
       parser?.end();
