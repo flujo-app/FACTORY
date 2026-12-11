@@ -226,6 +226,23 @@ standard library.
   python -I selfhost/bench/integrity.py scan responses.jsonl --requests requests.jsonl --out flagged.json
   ```
 
+  The scan prints its counts as one JSON line and writes them, with the flagged answers, to the
+  `--out` file. `incomplete` counts the router records that carry an error, for example
+  `ROUTER_CLIENT_CLOSED` (the agent closed the connection before the answer was done) or an upstream
+  failure; `incompleteByError` splits them by error code, and the `--out` file lists them. They are
+  never flagged and do not count as answers: what such a record holds is at most the part of the
+  answer that arrived before the break, so a tool call cut off mid-text or a missing finish reason
+  says nothing there. That part is still read for the signs that do not need a whole answer (a run
+  of one character, a loop, chat markup, salad, a script switch): `incompleteWithSigns` counts the
+  incomplete records with such signs, and their entries in the `--out` file show the signs and the
+  partial answer, so read those. A `ROUTER_UPSTREAM_BROKE` or `ROUTER_IDLE_TIMEOUT` record without
+  an answer is worth a look too: the router also writes it when it got an answer but could not
+  collect it (an error event inside the stream, or an Anthropic tool call whose input is not JSON).
+  Answers without an error are checked as usual, also when they have no finish reason. `noAnswer`
+  counts records without an answer and without an error, and replay lines of failed requests (which
+  the replay client already replaced). The replay's own error kind `incomplete` (a stream that ended
+  without `[DONE]` or a finish reason) is one of those `noAnswer` lines, not the scan's `incomplete`.
+
 - `replay_corpus.py` rebuilds whole conversations from the request log of `factory router` (see
   WORKFLOWS.md, "Model router") and writes a corpus, `factory.replay.corpus/1`. Calls of one task
   (the text before the last `.` of the router's task id) form one group, so the replay can send the
