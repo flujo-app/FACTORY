@@ -34,8 +34,14 @@ The recommended agent operations are:
 * `factory_assign`: task ID, assignee, original problem/acceptance, optional parent
   and dependencies, plus an explicit verification policy. The SDK selects the
   team's sole reviewer. Review-only acceptance requires a reason; objective mode
-  requires declared executable gates.
-* `factory_submit_workspace`: selected relative paths, task ID, stable submission
+  requires declared executable gates. An optional `checklist` lists short items
+  its owner ticks off.
+* `factory_task_progress`: the owner's whole checklist, every item with its status
+  (pending, in_progress, done or cancelled). Items given out with the task stay on
+  it. The candidate records the items still open at hand-in, and the review packet
+  shows them to the reviewer.
+* `factory_submit_workspace`: selected relative paths (or `files`, each with its path
+  and text content, for an agent without a folder of its own), task ID, stable submission
   ID and summary. The local MCP freezes bytes, uploads missing work across retries,
   renews the claim and submits the same candidate. Use a new submission ID for edits.
 * `factory_candidate_files`: list or read bounded ranges of the immutable files.

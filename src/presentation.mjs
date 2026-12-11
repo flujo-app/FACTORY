@@ -106,6 +106,21 @@ function readTransaction(databasePath, operation) {
   } finally { db.close(); }
 }
 
+/** "3 of 5 done" per task: the owner's last report, or the checklist it was given; cancelled items do not count. */
+function checklistProgress(db) {
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('workflow_tasks','workflow_checklists')").all().map(row => row.name));
+  const result = new Map();
+  if (!tables.has('workflow_tasks')) return result;
+  const reported = new Map(tables.has('workflow_checklists') ? db.prepare('SELECT task,body FROM workflow_checklists').all().map(row => [row.task, optionalJson(row.body)?.items]) : []);
+  for (const row of db.prepare('SELECT id,body FROM workflow_tasks').all()) {
+    const items = reported.get(row.id) ?? optionalJson(row.body)?.checklist?.map(content => ({ content, status: 'pending' }));
+    if (!Array.isArray(items) || !items.length) continue;
+    const counted = items.filter(item => item?.status !== 'cancelled');
+    result.set(row.id, { done: counted.filter(item => item?.status === 'done').length, total: counted.length });
+  }
+  return result;
+}
+
 function readSnapshot(db) {
   const control = db.prepare('SELECT epoch,status,policy FROM control WHERE id=1').get();
   requireValue(control);
@@ -125,6 +140,7 @@ function readSnapshot(db) {
     depth: integer(cell.depth), role: member(cell.role, ['developer', 'verifier', 'watcher', 'coordinator']),
     status: member(cell.status, ['reserved', 'ready', 'retired']), heartbeat: iso(cell.heartbeat),
     purpose: text(cell.purpose, 512), allocationCents: integer(cell.allocation), budgetBasis: 'logical-allocation' }));
+  const progress = checklistProgress(db);
   const tasks = taskRows.map(task => {
     const candidate = optionalJson(task.candidate), review = optionalJson(task.review);
     return { id: identifier(task.id), projectId: identifier(task.project_id), branch: text(task.branch, 256),
@@ -134,7 +150,8 @@ function readSnapshot(db) {
       candidate: candidate ? { sha256: hash(candidate.sha256) } : null,
       review: review ? { accepted: member(review.accepted, [true, false]), reviewerId: identifier(review.reviewerId),
         evidenceDigest: hash(review.sha256), candidateDigest: hash(review.candidateDigest), specDigest: hash(review.specDigest),
-        attempt: integer(review.attempt) } : null };
+        attempt: integer(review.attempt) } : null,
+      ...(progress.has(task.id) ? { checklist: progress.get(task.id) } : {}) };
   });
   const effects = effectRows.map(effect => ({ key: identifier(effect.key), kind: member(effect.kind, ['provision', 'flow_call', 'message', 'flow_cancel', 'retire', 'delivery', 'worker_wake', 'worker_sleep']),
     state: member(effect.state, ['accepted', 'running', 'unknown', 'succeeded', 'cancelled', 'not_applied']),

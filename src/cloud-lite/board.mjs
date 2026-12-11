@@ -193,7 +193,11 @@ export class CloudLiteBoard {
     }
     if (name === 'factory_status') return this.snapshot();
     if (name === 'factory_identity') return actor;
-    if (name === 'factory_inbox') return { messages: this.control.inbox(actor.id) };
+    if (name === 'factory_inbox') {
+      // Every message by default, as always; unreadOnly and markRead let an agent read only what is new.
+      for (const key of ['unreadOnly', 'markRead']) if (args[key] !== undefined && typeof args[key] !== 'boolean') throw new TypeError(`${key} is true or false.`);
+      return { messages: this.control.inbox(actor.id, { unreadOnly: args.unreadOnly ?? false, markRead: args.markRead ?? false }) };
+    }
     if (name === 'factory_message') {
       // Open models often put the recipient or message id inside the message, send plain text, or name the lead by role.
       const nested = args.message && typeof args.message === 'object' && !Array.isArray(args.message) ? args.message : {};
@@ -368,7 +372,9 @@ export const cloudBoardTools = [
     recipient: { type: 'string', description: 'An agent id such as m0-a0; "orchestrator" means your own lead.' },
     messageId: { type: 'string', description: 'Optional stable id, so a retry is not delivered twice.' },
     message: { type: 'object', description: 'What to say, for example {"text": "..."}.' } }, ['recipient', 'message']],
-  ['factory_inbox', 'Read messages addressed to your identity.'],
+  ['factory_inbox', 'Read messages addressed to your identity. unreadOnly leaves out those you marked read; markRead marks the returned ones read.', {
+    unreadOnly: { type: 'boolean', description: 'Only messages not yet marked read. Default false: every message.' },
+    markRead: { type: 'boolean', description: 'Mark the returned messages read. Default false.' } }],
   ['factory_checkpoint', 'Record current activity. Native session identity is registered by the SDK.', { status: { type: 'string' } }],
   ['factory_validation_request', 'Request or read supervisor Windows/Linux local CI parity for an exact claimed Git revision before GitHub delivery.', { resource: { type: 'string' }, revision: { type: 'string' } }, ['resource','revision']],
   ['factory_cleanup', 'Delete task files/caches inside your own worktree through upstream FLUJO Bash MCP.', { paths: { type: 'array', items: { type: 'string' } } }, ['paths']],

@@ -62,6 +62,10 @@ That's all. Your agent uses the tools FACTORY gives it to:
 3. **start all ten** at once, each as its own Claude Code or Codex on your computer, each tied to its own name;
 4. **keep watch**: the lead splits the job, hands each builder a page and waits; the reviewer checks every page as it comes in, and anything sent back goes to its builder again; once all pages are accepted, the lead puts the site together and hands in the whole, and the job only counts as done when the reviewer accepts that too.
 
+Along the way the agents message each other and you: a builder asks the lead which page is theirs, the reviewer tells the team what keeps coming back, and a stuck builder tells you. Your agent reads and answers those messages for you.
+
+**The tools your agent gets:** `factory_create`, `factory_assign` (with an optional checklist), `factory_start_worker`, `factory_wait`, `factory_workers`, `factory_message`, `factory_inbox`, `factory_status` and `factory_stop_worker`. Each worker gets `factory_workflow`, `factory_submit_workspace`, `factory_review`, `factory_task_progress`, `factory_message` and `factory_inbox`, bound to its own name. [The full list →](PUBLIC_SDK.md#mcp)
+
 A small job? Ask for "one builder and one reviewer" instead. Bigger? Ask for more builders, or a lead per part.
 
 Ask for "Codex" and the workers run on Codex instead. Ask your agent how it's going at any time.
@@ -108,7 +112,11 @@ That line is optional. Nothing else to set up, and no change to herdr; outside h
     <td valign="top"><b>✅ Work counts after review</b><br>A task is done only when its reviewer accepts it, and any checks you asked for (commands that must pass, which your agent runs on exactly the files that were handed in) have passed. <a href="WORKFLOWS.md">How review works.</a></td>
   </tr>
   <tr>
-    <td valign="top"><b>😴 Waiting is free</b><br>A worker with nothing to do waits without using your AI plan, wakes up when there is new work for it, and stops by itself when its team is done.</td>
+    <td valign="top"><b>💬 Agents talk</b><br>Agents message one person, their whole team (with @mentions) or you, ask questions, report blockers and answer each other. New mail wakes a waiting agent. Workers only reach their own team, their lead and you.</td>
+    <td valign="top"><b>☑️ Checklists</b><br>Give a task its parts as a checklist. Its owner ticks them off as it goes, you see "3 of 5 done", and anything still open goes to the reviewer with the hand-in.</td>
+  </tr>
+  <tr>
+    <td valign="top"><b>😴 Waiting is free</b><br>A worker with nothing to do waits without using your AI plan, wakes up when there is new work or a message for it, and stops by itself when its team is done.</td>
     <td valign="top"><b>👀 Watch it live</b><br>Every agent in its own <a href="#watch-your-team-in-herdr">herdr</a> pane, with its state and job in herdr's sidebar: the ones your agent starts, the ones you start, and whole fleets.</td>
   </tr>
 </table>
@@ -286,6 +294,8 @@ board.close();
 
 for (const agentId of ['lead', ...builders.map(builder => builder.id), 'reviewer']) await factory.workers.start({ agentId });
 ```
+
+Your app runs its own agents? Host the board in your app instead: `new FactoryTeam('team.sqlite')` gives each member a handle with exactly the tools its own MCP connection would have, waits for its next job without using any AI, and tells your screens about every change as it happens. [A team inside your own app →](PUBLIC_SDK.md#a-team-inside-your-own-app)
 
 There is a command line too (`factory`, `factory-lite`, `factory-herdr`). [Full guide →](PUBLIC_SDK.md)
 
