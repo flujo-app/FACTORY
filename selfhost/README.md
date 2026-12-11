@@ -139,3 +139,67 @@ settings that would not fit the GPU are refused before anything is created.
 - Spread workers over replicas (`baseUrls[i % n]`), so each worker keeps its prompt cache on one GPU.
 - Offline checks: `python -B -m unittest discover -s selfhost/modal -p "test_*.py"` and
   `node --test test/selfhost-modal.test.mjs`. Neither makes a cloud call.
+
+## Spend watchdog
+
+`selfhost/modal/watchdog.py` keeps paid Modal runs under a spending limit you set. Modal's own
+billing report shows complete hours only and can arrive late, so it cannot stop a run in time.
+The watchdog keeps its own count from the running containers, compares it with the report, and
+stops the run itself. Start it before the paid step and keep it running until the step is over.
+
+```sh
+python selfhost/modal/watchdog.py --config spend-watch.json          # watch until Ctrl+C
+python selfhost/modal/watchdog.py --config spend-watch.json --once   # one check, one JSON line
+```
+
+```json
+{ "schema": "factory.spend-watch/1", "limitUsd": 5, "warnUsd": 4, "since": "2026-01-01T09:00:00Z",
+  "apps": [ { "match": "exact:factory-qwen4-0123456789ab", "usdPerHour": 10.33 },
+            { "match": "prefix:p1-qwen4", "usdPerHour": 10.78 } ],
+  "ledger": "/abs/spend.jsonl", "state": "/abs/spend-state.json", "intervalS": 30, "billingEveryS": 600,
+  "stopLocal": { "dockerContainers": ["runner"], "pidFiles": ["/abs/router.pid"] } }
+```
+
+- `apps` names the apps to watch: `exact:<app name>`, or `prefix:<text>` with at least 4
+  characters. `usdPerHour` is the price of one container of that app: for a deployment, its
+  `usdPerSecondPerReplica` times 3600 (do not round it down); for the bench container of
+  `selfhost/bench` (one B300, 16 CPU cores, 128 GiB) it is the GPU plus 16 cores plus 128 GiB at
+  the prices in `selfhost/modal/prices.json`, about 10.78. A rule that covers both (such as
+  `prefix:p1-qwen4` for a deployment made with `--prefix p1` and a bench run named `p1-qwen4-...`)
+  takes the higher price. Paths must be absolute. Unknown fields are refused, so a misspelt limit
+  cannot pass unnoticed.
+- Every `intervalS` seconds it reads `modal container list` and `modal app list`, and counts each
+  container of a watched app from the start time Modal gives. Every `billingEveryS` seconds it
+  reads `modal billing report` for the complete hours since `since`. For each complete hour the
+  total takes the higher of the two counts, and after that its own count.
+- The state file keeps every container it has seen, so a restarted watchdog goes on with the same
+  total. The ledger gets one JSON line per check (totals, running containers, action).
+- At `warnUsd` it prints one warning. When the total, plus what the running containers would add
+  in one more check and one more minute, reaches `limitUsd`, it stops the run: `modal app stop` for
+  every watched app, `docker stop` for the listed containers, and it ends the processes named in the
+  pid files (not a process that started after its pid file was written: that is another process
+  that got the same number). Then it checks every 15 seconds, for up to 5 minutes, that everything
+  is stopped, and exits with code 3 once it is. If it cannot read the container list for 5 minutes
+  in a row, it stops the run the same way and exits with code 4 once everything is stopped. Bad
+  config or state: exit code 1.
+- It exits with 3 or 4 only once Modal shows everything stopped. If the stop cannot be confirmed
+  (Modal refuses it, cannot be read, or the stop itself fails), it prints an error and keeps
+  running. A stop that is not confirmed has already kept trying for 5 minutes; the watchdog then
+  waits `intervalS` and runs the whole stop again while the limit, or the unreadable container
+  list, still holds (also when a check itself fails), so a new try starts about every 5.5 minutes.
+  Every try goes to the ledger and to `stops` in the state file, until a stop is confirmed. Stop
+  the apps by hand meanwhile; Ctrl+C still ends it (exit code 0).
+- A last entry in the state's `stops` with `confirmed: false` means the limit (or fail-closed) was
+  reached and the stop is not confirmed: start nothing paid, even while the watchdog still checks
+  and `lastCheckAt` stays fresh. A script that checks the watchdog before a paid step must read
+  `stops` too, not only `lastCheckAt`.
+- It uses the active Modal profile, like `factory-selfhost`. Set `MODAL_PROFILE` to the profile of
+  the deployment and check `modalProfile` in the first line it prints. A name given with `exact:`
+  that no app has means that nothing is watched: the first check prints a warning, and every ledger
+  line lists such names under `unmatchedRules`.
+- Once the limit is reached, starting it again with the same state file stops the run again at
+  once. To go on, raise `limitUsd` on purpose.
+- What it does not count: storage, data transfer, image builds, discounts and credits (list prices
+  only). Spending goes on for a short time while Modal stops the containers, so keep a margin
+  between `limitUsd` and what you can afford. `modal app stop` is permanent: a stopped deployment
+  needs a new deploy.
