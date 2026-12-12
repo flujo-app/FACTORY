@@ -19,14 +19,28 @@ from settings import (MAX_REPLICAS, SETTINGS_ENV, client_hints, from_env, profil
 QWEN = 'factory-qwen-0123456789ab'
 NEMOTRON = 'factory-nemotron-0123456789ab'
 QWEN4 = 'factory-qwen4-0123456789ab'
+QWEN4ABL = 'factory-qwen4abl-0123456789ab'
 
 
 class Profiles(unittest.TestCase):
     def test_both_profiles_exist_and_fit_their_gpu(self):
-        self.assertEqual(profile_names(), ['nemotron', 'qwen', 'qwen4'])
-        for name, app in (('qwen', QWEN), ('nemotron', NEMOTRON), ('qwen4', QWEN4)):
+        self.assertEqual(profile_names(), ['nemotron', 'qwen', 'qwen4', 'qwen4abl'])
+        for name, app in (('qwen', QWEN), ('nemotron', NEMOTRON), ('qwen4', QWEN4), ('qwen4abl', QWEN4ABL)):
             estimate = resolve(app, name).estimate_gib()
             self.assertTrue(estimate['fits'], (name, estimate))
+
+    def test_gated_profile_pins_its_revision_and_quantizes_on_load(self):
+        s = resolve(QWEN4ABL, 'qwen4abl')
+        command = s.vllm_command()
+        self.assertEqual(command[:5], ['vllm', 'serve', 'orcarouter/Qwen4-35B-A3B-abliterated', '--revision',
+                                       'e21b34a6b62ace7287f2473efb86c395f5bc1823'])
+        self.assertEqual(command[command.index('--quantization') + 1], 'fp8')
+        self.assertEqual(command[command.index('--code-revision') + 1], s.revision)
+        self.assertGreaterEqual(s.max_model_len, 200_000)
+        self.assertEqual(s.hf_secret, 'hf-token')
+        self.assertEqual(resolve(QWEN, 'qwen').hf_secret, '')
+        with self.assertRaises(ValueError):
+            resolve(QWEN4ABL, 'qwen4abl', {'hf_secret': 'bad name!'})
 
     def test_qwen_command_uses_its_parsers_without_remote_code(self):
         s = resolve(QWEN, 'qwen')

@@ -86,6 +86,9 @@ class Settings:
     # here; empty = the owned `<app>-hf-cache` / `<app>-vllm-cache`.
     weights_volume: str = ''
     compile_volume: str = ''
+    # A Modal secret with HF_TOKEN, for gated repos (the account behind the token must have
+    # accepted the repo's terms). Empty = public weights, no token.
+    hf_secret: str = ''
     port: int = 8000
 
     def __post_init__(self):
@@ -115,6 +118,8 @@ class Settings:
             value = getattr(self, name)
             if value and (not VOLUME_NAME.fullmatch(value) or value.startswith(self.app_name)):
                 raise ValueError(f'{name} must name an existing volume outside this app')
+        if self.hf_secret and not VOLUME_NAME.fullmatch(self.hf_secret):
+            raise ValueError('hf_secret must name a Modal secret')
         if self.variant and self.variant not in self.variants:
             raise ValueError(f'unknown variant {self.variant!r}; expected one of {sorted(self.variants)}')
         if self.image and not re.fullmatch(r'[\w./-]+@sha256:[a-f0-9]{64}', self.image):

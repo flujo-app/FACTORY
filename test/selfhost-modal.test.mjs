@@ -73,7 +73,9 @@ function fixture({ deployError, describeError, holdDescribe, workspace = 'fixtur
 
 test('bundled profiles carry list-price estimates per running replica', () => {
   const profiles = Object.fromEntries(selfHostedProfiles().map(profile => [profile.id, profile]));
-  assert.deepEqual(Object.keys(profiles), ['nemotron', 'qwen', 'qwen4']);
+  assert.deepEqual(Object.keys(profiles), ['nemotron', 'qwen', 'qwen4', 'qwen4abl']);
+  assert.equal(profiles.qwen4abl.gpu, 'H100'); assert.equal(profiles.qwen4abl.usdPerHour, 5.18); assert.equal(profiles.qwen4abl.model, 'qwen4-35b-a3b-abliterated');
+  assert.equal(profiles.qwen4abl.contextWindow, 262144);
   assert.equal(profiles.qwen.gpu, 'H100'); assert.equal(profiles.qwen.usdPerHour, 5.18); assert.equal(profiles.qwen.model, 'qwen3.8-27b');
   assert.equal(profiles.nemotron.gpu, 'B300'); assert.equal(profiles.nemotron.usdPerHour, 10.33); assert.equal(profiles.nemotron.variant, 'mtp1');
   assert.ok(profiles.nemotron.variants.includes('fast'));
@@ -231,7 +233,7 @@ test('factory-selfhost lists profiles and never prints the key', () => {
   const cli = fileURLToPath(new URL('../bin/factory-selfhost.mjs', import.meta.url));
   const listed = spawnSync(process.execPath, [cli, 'profiles'], { encoding: 'utf8' });
   assert.equal(listed.status, 0, listed.stderr);
-  assert.deepEqual(JSON.parse(listed.stdout).map(profile => profile.id), ['nemotron', 'qwen', 'qwen4']);
+  assert.deepEqual(JSON.parse(listed.stdout).map(profile => profile.id), ['nemotron', 'qwen', 'qwen4', 'qwen4abl']);
   const dir = fresh();
   assert.equal(JSON.parse(spawnSync(process.execPath, [cli, 'status', '--dir', dir], { encoding: 'utf8' }).stdout).phase, 'off');
   const key = spawnSync(process.execPath, [cli, 'key', '--dir', dir], { encoding: 'utf8' });
