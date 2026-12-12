@@ -6,7 +6,8 @@ import { gzipSync } from 'node:zlib';
 const PACKAGE_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const FOLDERS = ['src', 'bin', 'scripts', 'selfhost'];
 const FILES = ['package.json', 'README.md', 'PUBLIC_SDK.md', 'WORKFLOWS.md', 'LICENSE'];
-// What a fleet's worker machine runs: the runtime and its board server, nothing to deploy models or run benchmarks.
+// What a fleet's worker machine runs: the runtime and its board server (plus the scripts the published package ships),
+// nothing to deploy models or run benchmarks.
 const WORKER_FOLDERS = ['src', 'bin'];
 const WORKER_FILES = ['package.json', 'README.md', 'LICENSE'];
 
@@ -49,7 +50,9 @@ function listFiles(folder) {
  */
 export function packFactorySdk(destination, { root = PACKAGE_ROOT, worker = false } = {}) {
   if (typeof destination !== 'string' || !destination) throw new TypeError('Select where to write the SDK bundle.');
-  const [names, folders] = worker ? [WORKER_FILES, WORKER_FOLDERS] : [FILES, FOLDERS];
+  // A worker also gets the scripts the published package ships (src imports some of them, such as watch-pilot.mjs).
+  const shipped = worker ? (JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).files ?? []).filter(name => /^scripts\/[\w.-]+\.mjs$/.test(name)) : [];
+  const [names, folders] = worker ? [[...WORKER_FILES, ...shipped], WORKER_FOLDERS] : [FILES, FOLDERS];
   const files = [...names.map(name => join(root, name)).filter(path => statSync(path, { throwIfNoEntry: false })?.isFile()),
     ...folders.map(name => join(root, name)).filter(path => statSync(path, { throwIfNoEntry: false })?.isDirectory()).flatMap(listFiles)]
     .map(path => ({ path, name: relative(root, path).split(/[\\/]/).join('/') }))
