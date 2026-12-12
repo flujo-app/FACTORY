@@ -6,6 +6,9 @@ import { gzipSync } from 'node:zlib';
 const PACKAGE_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const FOLDERS = ['src', 'bin', 'scripts', 'selfhost'];
 const FILES = ['package.json', 'README.md', 'PUBLIC_SDK.md', 'WORKFLOWS.md', 'LICENSE'];
+// What a fleet's worker machine runs: the runtime and its board server, nothing to deploy models or run benchmarks.
+const WORKER_FOLDERS = ['src', 'bin'];
+const WORKER_FILES = ['package.json', 'README.md', 'LICENSE'];
 
 /** One ustar header. `type` is '0' for a file and '5' for a folder. */
 export function tarHeader(name, size, mode, type = '0') {
@@ -41,11 +44,14 @@ function listFiles(folder) {
  * Writes this installed package as the SDK tarball a fleet's bootstrap unpacks, so an app can deploy
  * workers from its own dependency, with no copy of the release file and no `npm` or `tar` on the host.
  * The same files give the same bytes, so a fleet can check it is resuming with the same bundle.
+ * `worker: true` packs only what a worker machine runs (src, bin, package.json), which keeps a Fly fleet's
+ * machine request under the Machines API's 1 MB limit.
  */
-export function packFactorySdk(destination, { root = PACKAGE_ROOT } = {}) {
+export function packFactorySdk(destination, { root = PACKAGE_ROOT, worker = false } = {}) {
   if (typeof destination !== 'string' || !destination) throw new TypeError('Select where to write the SDK bundle.');
-  const files = [...FILES.map(name => join(root, name)).filter(path => statSync(path, { throwIfNoEntry: false })?.isFile()),
-    ...FOLDERS.map(name => join(root, name)).filter(path => statSync(path, { throwIfNoEntry: false })?.isDirectory()).flatMap(listFiles)]
+  const [names, folders] = worker ? [WORKER_FILES, WORKER_FOLDERS] : [FILES, FOLDERS];
+  const files = [...names.map(name => join(root, name)).filter(path => statSync(path, { throwIfNoEntry: false })?.isFile()),
+    ...folders.map(name => join(root, name)).filter(path => statSync(path, { throwIfNoEntry: false })?.isDirectory()).flatMap(listFiles)]
     .map(path => ({ path, name: relative(root, path).split(/[\\/]/).join('/') }))
     .sort((a, b) => (a.name < b.name ? -1 : 1));
   const parts = [];

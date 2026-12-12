@@ -380,6 +380,7 @@ export function createSpritesInfrastructure({ directory, token, tokenFile, api =
  * so `cpus`, `cpuKind`, `memoryMb`, `diskGb` and `region` have no effect.
  */
 export class FactorySpriteLiteFleet extends FactoryCloudLiteFleet {
+  get machineRequestLimit() { return Infinity; }
   constructor({ directory, token, tokenFile, api, fetch, auth, onEvent } = {}) {
     if (!isAbsolute(directory ?? '')) throw new TypeError('An absolute private fleet directory is required.');
     super({ directory, auth, onEvent, infrastructure: createSpritesInfrastructure({ directory, token, tokenFile, api, fetch }) });

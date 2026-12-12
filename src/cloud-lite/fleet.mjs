@@ -15,6 +15,7 @@ import { mcpPlainHttpHosts, validateMcpSecrets } from './mcp-servers.mjs';
 import { replaceFile } from './replace-file.mjs';
 
 const TRACE_PAGE_SIZE = 100;
+export const MACHINE_REQUEST_LIMIT = 1000 * 1000;
 const DEFAULT_OBSERVATION_PAGES = 5;
 const TRACE_PAGE_BYTE_LIMIT = 512 * 1024;
 const TRACE_SINGLE_RECORD_LIMIT = 2 * 1024 * 1024 + 4096;
@@ -180,6 +181,8 @@ export class FactoryCloudLiteFleet {
     try { writeFileSync(fd, JSON.stringify(this.state, null, 2)); fsyncSync(fd); } finally { closeSync(fd); }
     replaceFile(temporary, this.journalPath);
   }
+  /** Fly's Machines API takes at most 1 MB per machine request; Docker and Sprites have no such limit. */
+  get machineRequestLimit() { return MACHINE_REQUEST_LIMIT; }
   event(type, body) { const event = { observedAt: new Date().toISOString(), type, body }; this.onEvent(event); }
   async upstream() {
     this.infrastructure ??= await loadFlujoCloudInfrastructure({ directory: this.flujoCloudPath, binary: this.flyCommand, env: this.flyEnv, proxyEnv: this.proxyEnv, cwd: this.directory });
@@ -301,11 +304,18 @@ export class FactoryCloudLiteFleet {
         if (inventory.some(x => x.name === name || x.Name === name)) throw new Error('A machine exists despite the CLI validation refusal; retain the original outcome.');
         this.state.operations[`m${index}.machine`] = { ...old, state: 'not_applied', reconciliation: 'Closed CLI argument refusal plus exact-name provider absence.' }; this.save();
       }
+      // Fly's Machines API refuses a request body over 1 MB with a bare 400; refuse it here, before anything is journaled.
+      const requestBytes = Buffer.byteLength(JSON.stringify({ name, region: plan.region, config }))
+        + (bundlePath ? Math.ceil(statSync(bundlePath).size / 3) * 4 + Math.ceil(statSync(bootstrapPath).size / 3) * 4 + 200 : 0);
+      if (requestBytes > this.machineRequestLimit && !this.state.operations[`m${index}.machine-create`]) {
+        throw new Error('The machine request is over the Machines API limit of 1 MB; pack the SDK bundle with packFactorySdk(file, { worker: true }).');
+      }
       const machine = await this.stage(`m${index}.machine-create`, async () => {
         if (bundlePath) config.files = [
           { guest_path: '/tmp/factory-sdk.tgz', raw_value: readFileSync(bundlePath).toString('base64') },
           { guest_path: '/opt/factory-bootstrap.sh', raw_value: readFileSync(bootstrapPath).toString('base64') },
         ];
+
         // This is flujo-cloud's existing Machines API helper. No positional CLI
         // image resolver, image build, registry login or push occurs here.
         await upstream.createMachine({ app: plan.app, name, region: plan.region, config });

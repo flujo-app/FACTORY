@@ -633,7 +633,8 @@ await fleet.deploy({ runId: 'my-flujo-run', app: 'my-flujo-app', goal: ownerGoal
   models it knows by name.
 - **Bundle:** `bundlePath` can be a release file, or what `packFactorySdk(file)` writes from
   the installed package, which needs no `npm` or `tar` on the host. `network` in the plan
-  puts the fleet's app on its own private network.
+  puts the fleet's app on its own private network. On Fly, use `packFactorySdk(file, { worker: true })`: it packs only what a worker machine runs, because the
+  Machines API refuses a machine request over 1 MB and the full bundle no longer fits.
 - **Install:** the bootstrap installs one pinned `flujo-ai` release on the volume, checked
   against its SHA-256, so a restarted Machine does not install it again. Allow about four
   minutes on first start. A custom image can provide `flujo` on the path instead. Use a Node image of
