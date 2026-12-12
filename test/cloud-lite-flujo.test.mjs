@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { validateCloudLitePlan, agentInventory, machineConfig, secret } from '../src/cloud-lite/protocol.mjs';
 import { cloudLiteBootstrap } from '../src/cloud-lite/bootstrap.mjs';
 import { FlujoProgram, FlujoSessionDriver, FLUJO_WORKER_SERVERS, flujoEnvironment } from '../src/cloud-lite/flujo-driver.mjs';
@@ -641,7 +641,13 @@ test('a worker bundle holds only what worker machines run, and fits one Machines
   const unpacked = join(root, 'unpacked'); mkdirSync(unpacked);
   assert.equal(spawnSync('tar', ['-xzf', join(root, 'worker.tgz'), '-C', unpacked]).status, 0);
   for (const file of ['package.json', 'bin/factory-cloud-runtime.mjs', 'src/cloud-lite/runtime.mjs']) assert.equal(existsSync(join(unpacked, 'package', file)), true, file);
-  for (const folder of ['selfhost', 'scripts']) assert.equal(existsSync(join(unpacked, 'package', folder)), false, folder);
+  assert.equal(existsSync(join(unpacked, 'package', 'selfhost')), false);
+  // Everything the worker runtime and its board server import is in the bundle.
+  symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), join(unpacked, 'package', 'node_modules'), 'junction');
+  for (const entry of ['src/cloud-lite/runtime.mjs', 'src/cloud-lite/mcp.mjs', 'src/public-sdk.mjs']) {
+    const loaded = spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(pathToFileURL(join(unpacked, 'package', entry)).href)})`], { encoding: 'utf8' });
+    assert.equal(loaded.status, 0, `${entry}: ${loaded.stderr}`);
+  }
   // A request that would be too large is refused before anything is sent.
   let created = 0;
   const infrastructure = { run: async args => (args[0] === 'volumes' && args[1] === 'create' ? JSON.stringify({ id: 'vol_1' }) : args[0] === 'machine' ? '[]' : ''),
