@@ -12,7 +12,8 @@ official weights (`selfhost/modal/profiles/qwen4.json`).
 | GGUF for llama.cpp | [orcarouter/Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated-GGUF) | `5096b5c5e4365edd6c1e93947c01273948280a37` |
 
 - Apache-2.0, built on Qwen/Qwen4-35B-A3B. Both repos are gated ("auto"): the account behind the
-  token must open the repo page once and agree. Velita shows that page in a floating screen.
+  token must open the repo page once and agree. In Velita this will happen in a floating screen
+  (product side, flujo-app/velita#199); until then the customer agrees on huggingface.co directly.
 - Every weight file's sha256 is in [`qwen4abl-checksums.json`](qwen4abl-checksums.json); the
   downloads check each file against it. `Qwen4-35B-A3B-abliterated-Mix-33G.gguf` (33,102,024,960
   bytes) has sha256 `8cc81078927708fca0b07a3d65d98a763e367a932a91a7450887a960cf578771`.
@@ -20,6 +21,21 @@ official weights (`selfhost/modal/profiles/qwen4.json`).
   chat template) is byte-identical to Qwen/Qwen4-35B-A3B at `c93e56b8…`; only `README.md` and
   `.gitattributes` differ. `--trust-remote-code` therefore runs Qwen's own tokenizer code, pinned
   with `--code-revision` and `--tokenizer-revision`.
+
+## Has the customer's token passed the gate?
+
+One request, before any deployment, tells you (tested 12 December 2026):
+
+```sh
+curl -s -o /dev/null -w "%{http_code}\n" -I -H "Authorization: Bearer $HF_TOKEN" \
+  https://huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated/resolve/e21b34a6b62ace7287f2473efb86c395f5bc1823/config.json
+```
+
+- `200`: the account has agreed; downloads will work (both repos answered 200 for a token that had agreed).
+- `403`: the token is valid but the account has not agreed yet; open the repo page and press "Agree".
+- `401`: no token, or a wrong one (both answered 401 in the test).
+
+For the GGUF repo use `orcarouter/Qwen4-35B-A3B-abliterated-GGUF/resolve/5096b5c5e4365edd6c1e93947c01273948280a37/LICENSE`.
 
 ## Three ways to run it
 
@@ -54,7 +70,7 @@ all-in price = GPU + the CPU and memory the job reserves, at Modal's list prices
 | H100, vLLM, FP8 on load, 256 at once | 7,768 | $5.18 | $0.19 |
 | L40S, llama.cpp, Mix-33G GGUF, 32 requests on 16 slots | 450 | $2.62 | $1.62 |
 
-The real deployment (`gs-qwen4abl-bdab7118d817`, removed after the test):
+The real deployment (`gs-qwen4abl-bdab7118d817`, removed after the test; every test app together cost $2.87 on Modal's bill):
 - the first request after deploying waited 368 s (114 GB of weights read from a volume, FP8
   applied, kernels compiled);
 - a chat answer took 0.7 s, and a tool call came back well formed in 0.5 s;
