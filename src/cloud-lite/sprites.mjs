@@ -14,7 +14,7 @@ export const SPRITES_API = 'https://api.sprites.dev/v1';
 export const SPRITE_IMAGE = 'sprite:ubuntu';
 /** The provider commands a fleet sends. A fleet command missing here would fail on Sprites, so a test compares the two. */
 export const SPRITES_FLEET_COMMANDS = Object.freeze(['apps create', 'apps destroy', 'secrets import', 'volumes create', 'volumes list',
-  'machine list', 'machine start', 'machine stop', 'machine update', 'machine exec', 'ssh sftp']);
+  'volumes destroy', 'machine destroy', 'machine list', 'machine start', 'machine stop', 'machine update', 'machine exec', 'ssh sftp']);
 
 const SERVICE = 'factory';
 // Not /run: a Sprite that wakes from a cold start has an empty /run, and its service starts again from these files.
@@ -268,6 +268,17 @@ export function createSpritesInfrastructure({ directory, token, tokenFile, api =
         return JSON.stringify({ id: volume, name: words[2] });
       }
       case 'volumes list': return JSON.stringify(Object.keys(appState(state(), app()).volumes).map(id => ({ id })));
+      case 'volumes destroy': {
+        // The volume is the Sprite's own disk; it goes with the Sprite, so only the record is removed here.
+        const name = app(), value = state(), own = appState(value, name);
+        if (!own.volumes[words[2]]) throw new Error(`Volume ${words[2]} does not belong to ${name}.`);
+        delete own.volumes[words[2]]; saveState(value); return '';
+      }
+      case 'machine destroy': {
+        const name = app(); recorded(name, words[2]);
+        try { await call('DELETE', `/sprites/${words[2]}`); } catch (error) { if (error.status !== 404) throw error; }
+        const value = state(); delete appState(value, name).machines[words[2]]; saveState(value); return '';
+      }
       case 'machine list': return JSON.stringify(await machines(app()));
       case 'machine start': {
         const name = app(); recorded(name, words[2]);

@@ -13,7 +13,7 @@ export const DOCKER_WORKER_IMAGE = 'node:24-bookworm-slim';
 
 /** The provider commands a fleet sends. A fleet command missing here would fail on Docker, so a test compares the two. */
 export const DOCKER_FLEET_COMMANDS = Object.freeze(['apps create', 'apps destroy', 'secrets import', 'volumes create', 'volumes list',
-  'machine list', 'machine start', 'machine stop', 'machine update', 'machine exec', 'ssh sftp']);
+  'volumes destroy', 'machine destroy', 'machine list', 'machine start', 'machine stop', 'machine update', 'machine exec', 'ssh sftp']);
 
 const APP_LABEL = 'factory.docker.app', ID_LABEL = 'factory.docker.id', CONFIG_LABEL = 'factory.docker.config', VOLUME_LABEL = 'factory.docker.volume';
 const IMAGE_LABEL = 'factory.docker.image';
@@ -206,6 +206,12 @@ export function createDockerInfrastructure({ directory, command = 'docker', env 
         return JSON.stringify({ id: volume, name: words[2] });
       }
       case 'volumes list': return JSON.stringify((await volumeNames(app())).map(id => ({ id })));
+      case 'volumes destroy': {
+        const name = app();
+        if (!(await volumeNames(name)).includes(words[2])) throw new Error(`Volume ${words[2]} does not belong to ${name}.`);
+        await docker(['volume', 'rm', words[2]]); return '';
+      }
+      case 'machine destroy': await docker(['rm', '--force', (await machine(app(), words[2])).container]); return '';
       case 'machine list': return JSON.stringify(await machines(app()));
       case 'machine start': await docker(['start', (await machine(app(), words[2])).container]); return '';
       case 'machine stop': await docker(['stop', '-t', String(STOP_SECONDS), (await machine(app(), words[2])).container], { timeoutMs: (STOP_SECONDS + 60) * 1000 }); return '';
