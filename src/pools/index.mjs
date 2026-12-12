@@ -7,3 +7,4 @@ export { reconcile, summarize, checkPoolName, REPLICA_STATES } from './pool.mjs'
 export { flyMachinesBackend, FlyMachinesError, FLY_MACHINES_API } from './backends/fly-machines.mjs';
 export { sshDockerBackend, sshRunner, shellQuote } from './backends/ssh-docker.mjs';
 export { modalFunctionsBackend, modalHelper } from './backends/modal-functions.mjs';
+export { runpodModelsBackend } from './backends/runpod-models.mjs';

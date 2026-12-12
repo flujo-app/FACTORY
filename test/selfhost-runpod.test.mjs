@@ -16,7 +16,7 @@ const decode = value => Buffer.from(value, 'base64').toString('utf8');
 // A fake RunPod account (REST API v2) and the vLLM servers its pods run. The settings come from
 // the real profiles through the real Python script; nothing leaves this process.
 function fixture({ busyGpus = [], freeAfterTries = Infinity, catalogue = null, loseCreate = false, refuseStart = false, refuseKey = false,
-  completion, notServingReads = 2, accountKeys = [ACCOUNT_KEY], modelOptions = {} } = {}) {
+  completion, notServingReads = 2, accountKeys = [ACCOUNT_KEY], modelOptions = {}, modelId = 'nemotron-3.5-super-vl', limitCode = null } = {}) {
   const pods = new Map(), api = [], model = [], creates = [], calls = [];
   let tries = 0, serial = 0, reads = notServingReads;
   const reply = (status, body) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -33,6 +33,7 @@ function fixture({ busyGpus = [], freeAfterTries = Infinity, catalogue = null, l
         const body = JSON.parse(options.body);
         creates.push(body);
         if (refuseKey) return reply(403, { detail: 'forbidden' });
+        if (limitCode) return reply(409, { title: 'Conflict', status: 409, code: limitCode, detail: 'This account allows 8 concurrent GPUs; 8 are in use.' });
         tries++;
         if (busyGpus.includes(body.gpu.id) && tries <= freeAfterTries) return reply(400, { detail: 'There are no instances available with the requested specifications.' });
         const pod = { id: `pod${String(++serial).padStart(6, '0')}`, name: body.name, status: 'PROVISIONING', gpu: body.gpu, env: body.env, image: body.image, reads: 0 };
@@ -61,7 +62,7 @@ function fixture({ busyGpus = [], freeAfterTries = Infinity, catalogue = null, l
     if (!pod || pod.status !== 'RUNNING') return new Response('no pod', { status: 502 });
     if (target.pathname === '/v1/models') {
       if (reads-- > 0) return new Response('starting', { status: 502 });
-      return options.headers?.authorization === `Bearer ${pod.env.VLLM_API_KEY}` ? reply(200, { data: [{ id: 'nemotron-3.5-super-vl' }] }) : reply(401, {});
+      return options.headers?.authorization === `Bearer ${pod.env.VLLM_API_KEY}` ? reply(200, { data: [{ id: modelId }] }) : reply(401, {});
     }
     const body = JSON.parse(options.body);
     const challenge = body.messages[0].content.match(/FACTORY-[A-F0-9]{8}/)?.[0];
@@ -181,7 +182,7 @@ test('the profile pins the weights and only the official vLLM image runs; a vari
   await assert.rejects(copy.runpod.deploy({ overrides: { image: `someone/vllm-openai@sha256:${'a'.repeat(64)}` } }), /official vLLM image/);
   assert.equal(copy.runpod.status().phase, 'retired'); assert.equal(copy.creates.length, 0);
   const qwen = fixture();
-  await assert.rejects(qwen.runpod.deploy({ profile: 'qwen' }), /RunPod GPUs here are B300, B200, H200/);
+  await assert.rejects(qwen.runpod.deploy({ profile: 'qwen', gpus: ['L40S'] }), /RunPod GPUs here are B300, B200, H200, H100-PCIE, H100; L40S is not among them/);
   const fast = fixture();
   await fast.runpod.deploy({ overrides: { variant: 'fast' } });
   const plan = JSON.parse(decode(fast.creates[0].env.FACTORY_SELFHOST_PLAN_B64));
@@ -252,7 +253,7 @@ test('only RunPod proxy origins are accepted as endpoints; an adopted model is o
   assert.equal(runpodEndpointOrigin('https://abc123xyz-8000.proxy.runpod.net'), 'https://abc123xyz-8000.proxy.runpod.net');
   for (const raw of ['http://abc123xyz-8000.proxy.runpod.net', 'https://abc123xyz-8000.proxy.runpod.net.example.test', 'https://abc123xyz-8000.proxy.runpod.net/v1',
     'https://user:pw@abc123xyz-8000.proxy.runpod.net', 'https://evil.example.test', 'not a url']) assert.equal(runpodEndpointOrigin(raw), null, raw);
-  assert.deepEqual(Object.keys(runpodGpus().gpus), ['B300', 'B200', 'H200']);
+  assert.deepEqual(Object.keys(runpodGpus().gpus), ['B300', 'B200', 'H200', 'H100-PCIE', 'H100']);
   const request = runpodPodRequest({ name: 'factory-nemotron-0123456789ab-r1', gpuId: B300, image: 'vllm/vllm-openai@sha256:' + 'a'.repeat(64),
     launch: { port: 8000, argv: ['vllm', 'serve', 'x'] }, key: 'k'.repeat(48), networkVolumeId: 'vol123abc', dataCenterIds: ['EU-RO-1'] });
   assert.deepEqual(request.mounts, { network: [{ volumeId: 'vol123abc', path: '/workspace' }] }); assert.deepEqual(request.dataCenterIds, ['EU-RO-1']);
@@ -282,4 +283,33 @@ test('factory-selfhost drives a RunPod folder and keeps each folder to one cloud
   assert.equal(JSON.parse(run('status', '--dir', dir).stdout).cloud, 'runpod', 'the folder remembers its cloud');
   assert.match(run('status', '--dir', dir, '--cloud', 'modal').stderr, /holds a runpod model/);
   assert.match(run('--help').stdout, /--wait-gpu/);
+});
+
+test('Mario\'s Qwen4 on an H100 PCIe: sized as an H100, the gated weights get the Hugging Face token, never the journal', async () => {
+  const HF = 'hf_fixture_token_0123456789';
+  const f = fixture({ modelId: 'qwen4-35b-a3b-abliterated', modelOptions: { env: { ...process.env, HF_TOKEN: HF, RUNPOD_API_KEY: 'x' } } });
+  const ready = await f.runpod.deploy({ profile: 'qwen4abl', gpus: ['H100-PCIE', 'H100'], volumeGb: 160 });
+  assert.equal(ready.phase, 'ready'); assert.equal(ready.gpu, 'H100-PCIE'); assert.equal(ready.usdPerHourPerReplica, 2.89);
+  assert.equal(ready.contextWindow, 262144);
+  const [body] = f.creates;
+  assert.deepEqual(body.gpu, { id: 'NVIDIA H100 PCIe', count: 1 });
+  assert.deepEqual(body.mounts, { persistent: { size: 160, path: '/workspace' } });
+  assert.equal(body.env.HF_TOKEN, HF);
+  const plan = JSON.parse(decode(body.env.FACTORY_SELFHOST_PLAN_B64));
+  assert.deepEqual(plan.argv, pythonSettings('qwen4abl', { gpu: 'H100' }).vllmCommand, 'the same server settings as the Modal pool');
+  assert.equal(plan.argv[plan.argv.indexOf('--revision') + 1], 'e21b34a6b62ace7287f2473efb86c395f5bc1823');
+  assert.equal(plan.argv[plan.argv.indexOf('--max-model-len') + 1], '262144');
+  assert.equal(readFileSync(join(f.runpod.directory, 'model.json'), 'utf8').includes(HF), false, 'the token is never journaled');
+  assert.ok(f.calls.every(call => call.env.HF_TOKEN === undefined), 'the settings script never sees the token');
+
+  const noToken = fixture({ modelId: 'qwen4-35b-a3b-abliterated', modelOptions: { env: { PATH: process.env.PATH } } });
+  await assert.rejects(noToken.runpod.deploy({ profile: 'qwen4abl', gpus: ['H100-PCIE'] }), /gated on Hugging Face/);
+  assert.equal(noToken.creates.length, 0);
+});
+
+test('an account limit (409) is a clear refusal: nothing is left running', async () => {
+  const f = fixture({ limitCode: 'GPU_CONCURRENCY_EXCEEDED' });
+  await assert.rejects(f.runpod.deploy(), /account limit \(GPU_CONCURRENCY_EXCEEDED\)/);
+  assert.equal(f.pods.size, 0);
+  assert.equal(f.runpod.status().phase, 'retired');
 });
