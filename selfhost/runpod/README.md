@@ -23,6 +23,25 @@ name, context size) and the same kind of key as with Modal.
 Your RunPod key stays on your computer. The pod gets only the model's own key; to switch itself
 off it uses the key RunPod gives every pod for that pod alone.
 
+## Qwen4 on H100s (`qwen4abl`)
+
+Mario's model runs the same way, on an H100 instead of a B300:
+
+```sh
+export HF_TOKEN=...   # the model is gated: the token's account must have accepted its terms once
+factory-selfhost deploy --cloud runpod --dir ./private/qwen4-r1 --profile qwen4abl --gpu H100-PCIE,H100 --volume-gb 160
+```
+
+- `H100-PCIE` ($2.89 an hour, list) is tried first, then the SXM `H100` ($4.39). Both are sized as an
+  80 GB H100, so the server settings are exactly the Modal pool's (262,144-token context, FP8 on load).
+- The weights download is about 106 GiB, so the disk needs `--volume-gb 160`.
+- A gated model's pod gets `HF_TOKEN` from your environment when it is created. The token is never
+  written to FACTORY's notes; without it the deploy is refused before anything is rented.
+- An account limit (for example 8 GPUs at once on RunPod's free usage tier) is a clear refusal
+  (`409`, with RunPod's code); nothing is left running.
+- To scale one pod at a time, keep one folder per pod and drive them with the pools backend
+  `runpodModelsBackend` ([POOLS.md](../../POOLS.md)).
+
 ## Before you start
 
 - A RunPod account with credit, and an API key in `RUNPOD_API_KEY`.

@@ -14,6 +14,9 @@ import { SELFHOST_MODAL_DIR, SELFHOSTED_KEY_ENV, fileCredentialStore, lastJsonLi
 export const SELFHOST_RUNPOD_DIR = fileURLToPath(new URL('../../selfhost/runpod/', import.meta.url));
 export const RUNPOD_API = 'https://api.runpod.io/v2';
 export const RUNPOD_KEY_ENV = 'RUNPOD_API_KEY';
+// A gated model (the profile names an `hf_secret`) needs a Hugging Face token in the pod; it is read from the
+// caller's environment each time a pod is created and never written to the journal.
+export const HF_TOKEN_ENV = 'HF_TOKEN';
 const OWNED_NAME = /^[a-z][a-z0-9]{1,15}-[a-z][a-z0-9]{1,15}-[a-f0-9]{12}$/;
 const POD_ID = /^[a-z0-9]{6,40}$/;
 const OFFICIAL_IMAGE = /^(docker\.io\/)?vllm\/vllm-openai@sha256:[a-f0-9]{64}$/;
@@ -52,13 +55,13 @@ export function runpodEndpointOrigin(raw) {
  * The create-pod request for one replica. The endpoint key is its only secret; the pod gets the
  * official vLLM image, a disk for the weights at /workspace, one HTTPS port and the boot script.
  */
-export function runpodPodRequest({ name, gpuId, gpuCount = 1, image, launch, key, cloud = 'SECURE', diskGb = 60, volumeGb, networkVolumeId, dataCenterIds }) {
+export function runpodPodRequest({ name, gpuId, gpuCount = 1, image, launch, key, cloud = 'SECURE', diskGb = 60, volumeGb, networkVolumeId, dataCenterIds, hfToken }) {
   return {
     name, image, cloud, gpu: { id: gpuId, count: gpuCount }, disk: diskGb,
     mounts: networkVolumeId ? { network: [{ volumeId: networkVolumeId, path: MOUNT }] } : { persistent: { size: volumeGb, path: MOUNT } },
     ports: [`${launch.port}/http`],
     env: {
-      VLLM_API_KEY: key, HF_HOME: `${MOUNT}/huggingface`, VLLM_CACHE_ROOT: `${MOUNT}/vllm`, TRITON_CACHE_DIR: `${MOUNT}/vllm/triton`,
+      VLLM_API_KEY: key, ...(hfToken ? { [HF_TOKEN_ENV]: hfToken } : {}), HF_HOME: `${MOUNT}/huggingface`, VLLM_CACHE_ROOT: `${MOUNT}/vllm`, TRITON_CACHE_DIR: `${MOUNT}/vllm/triton`,
       HF_XET_HIGH_PERFORMANCE: '1', VLLM_ALLOW_LONG_MAX_MODEL_LEN: '1',
       FACTORY_SELFHOST_PLAN_B64: base64(JSON.stringify(launch)),
       FACTORY_SELFHOST_DISCOVERY_B64: base64(readFileSync(join(SELFHOST_MODAL_DIR, 'discovery.py'))),
@@ -112,10 +115,15 @@ export class RunPodSelfHostedModel {
     return key;
   }
 
+  #hfToken() {
+    const token = this.environment()[HF_TOKEN_ENV];
+    return typeof token === 'string' && token.length >= 8 ? token : null;
+  }
+
   // The caller's Python builds the settings; it gets neither FACTORY's launch variables nor the RunPod key.
   #pythonEnv() {
     const env = { ...this.environment() };
-    for (const name of Object.keys(env)) if (/^FACTORY_SELFHOST_/i.test(name) || name === RUNPOD_KEY_ENV) delete env[name];
+    for (const name of Object.keys(env)) if (/^FACTORY_SELFHOST_/i.test(name) || name === RUNPOD_KEY_ENV || name === HF_TOKEN_ENV) delete env[name];
     return env;
   }
 
@@ -272,7 +280,8 @@ export class RunPodSelfHostedModel {
       const unknown = names.filter(name => !table[name]);
       if (unknown.length) throw notApplied(`RunPod GPUs here are ${Object.keys(table).join(', ')}; ${unknown.map(short).join(', ')} ${unknown.length > 1 ? 'are' : 'is'} not among them.`);
       const described = [];
-      for (const gpu of names) described.push({ gpu, ...await this.#describe({ appName, profile, overrides: { ...overrides, gpu } }, signal) });
+      // A RunPod GPU name may size the model as another of the same memory (H100-PCIE as H100).
+      for (const gpu of names) described.push({ gpu, ...await this.#describe({ appName, profile, overrides: { ...overrides, gpu: table[gpu].settingsAs ?? gpu } }, signal) });
       const fitting = described.filter(item => item.settings.estimateGib?.fits === true);
       if (!fitting.length) throw notApplied('The model does not fit any of the selected GPUs.');
       const s = fitting[0].settings;
@@ -285,7 +294,8 @@ export class RunPodSelfHostedModel {
       const launch = { version: 1, argv: s.vllmCommand, env: s.env ?? {}, inputModalities: s.inputModalities, port: s.port,
         idleMinutes: s.scaledownMinutes, startupMinutes: s.startupTimeoutMinutes };
       await this.store.set(this.keyName, randomBytes(48).toString('base64url'));
-      this.#save({ ...this.record, account, hints: fitting[0].hints ?? {}, gpus: choices, launch, image: s.image, pods: [],
+      if (listed.hf_secret && !this.#hfToken()) throw notApplied(`This model is gated on Hugging Face: set ${HF_TOKEN_ENV} to a token whose account accepted its terms.`);
+      this.#save({ ...this.record, account, hints: fitting[0].hints ?? {}, gpus: choices, launch, image: s.image, pods: [], needsHfToken: Boolean(listed.hf_secret),
         options: { cloud, diskGb, volumeGb: networkVolumeId ? null : volumeGb ?? Math.ceil((s.weightsGib + 40) / 10) * 10,
           networkVolumeId: networkVolumeId ?? null, dataCenterIds: dataCenterIds ?? null, waitForGpuMinutes },
         settings: { label: s.label, model: s.model, gpu: choices[0].gpu, gpuCount: s.gpuCount, replicas: s.replicas, contextWindow: s.contextWindow,
@@ -322,22 +332,26 @@ export class RunPodSelfHostedModel {
     }
     const { options, gpus, launch, settings, appName } = this.record;
     const name = podName(appName, index);
+    const hfToken = this.record.needsHfToken ? this.#hfToken() : null;
+    if (this.record.needsHfToken && !hfToken) throw notApplied(`This model is gated on Hugging Face: set ${HF_TOKEN_ENV} before starting a pod.`);
     const deadline = this.clock() + options.waitForGpuMinutes * MINUTE;
     for (;;) {
       const busy = [];
       for (const choice of gpus) {
         const body = runpodPodRequest({ name, gpuId: choice.id, gpuCount: settings.gpuCount, image: this.record.image, launch, key, cloud: options.cloud,
-          diskGb: options.diskGb, volumeGb: options.volumeGb, networkVolumeId: options.networkVolumeId ?? undefined, dataCenterIds: options.dataCenterIds ?? undefined });
+          diskGb: options.diskGb, volumeGb: options.volumeGb, networkVolumeId: options.networkVolumeId ?? undefined, dataCenterIds: options.dataCenterIds ?? undefined, hfToken });
         if (JSON.stringify(body).length > MAX_BODY) throw notApplied('The pod request is too large for RunPod.');
         // Journaled first: if the answer is lost, retire finds the pod by its name.
         this.#setPod(index, { name, id: null, gpu: choice.gpu, creating: true });
         const created = await this.#api('POST', '/pods', { body, signal });
         if (created.status === 201 && POD_ID.test(created.data?.id ?? '')) { this.#setPod(index, { name, id: created.data.id, gpu: choice.gpu }); return; }
-        if (![400, 401, 402, 403, 422].includes(created.status)) throw uncertain();
+        if (![400, 401, 402, 403, 409, 422].includes(created.status)) throw uncertain();
         // Refused: no pod was created.
         this.#setPod(index, null);
         if (created.status === 402) throw notApplied('The RunPod balance is too low to start the pod.');
         if (created.status === 401 || created.status === 403) throw notApplied('RunPod refused the API key.');
+        // An account limit (GPU concurrency, hourly spend): retrying does not help until something stops or the limit rises.
+        if (created.status === 409) throw notApplied(`RunPod refused the pod at an account limit (${short(created.data?.code) || 'no code given'}): ${short(created.data?.detail) || 'no reason given'}.`);
         if (created.status === 422) throw notApplied(`RunPod refused the pod settings: ${short(created.data?.detail ?? created.data?.message) || 'no reason given'}.`);
         busy.push(choice.gpu);
       }

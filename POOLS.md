@@ -13,6 +13,7 @@ the product maps its plans to lanes (see "Plans and lanes").
 | `pool.mjs` | The backend interface (`observe`, `scaleTo`, `retire`) and `reconcile`, one control step. |
 | `backends/modal-functions.mjs` | Modal: sets the warm floor (`min_containers`) and the ceiling (`max_containers`) of a deployed function; reads live runners and backlog. |
 | `backends/fly-machines.mjs` | Fly Machines REST API: starts parked machines first, creates new ones, parks or removes extras. Only machines labelled with the pool. |
+| `backends/runpod-models.mjs` | A self-hosted model on RunPod, one GPU pod at a time: one `RunPodSelfHostedModel` folder per replica, started in order in the background, stopped when not needed, a self-stopped idle pod counted as stopped; stopped pods beyond `keepStopped` are retired. `endpoints()` gives the ready pods' addresses and keys to the caller's front door. |
 | `backends/ssh-docker.mjs` | Any Linux server with Docker (bare metal, any cloud VM) over SSH with strict host keys. Spreads containers over host slots. |
 
 ## The slow lane (never block, never cap)
