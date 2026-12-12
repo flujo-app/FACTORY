@@ -7,6 +7,7 @@ import { validateCloudLitePlan, agentInventory, machineConfig, secret } from '..
 import { cloudLiteBootstrap } from '../src/cloud-lite/bootstrap.mjs';
 import { ClaudeSessionDriver, claudeCommandWrapper, claudeEnvironment, claudeSandboxPolicy, claudeSessionArguments } from '../src/cloud-lite/claude-driver.mjs';
 import { ClaudeSubscriptionBroker, CodexSubscriptionBroker, FactoryCloudLiteFleet } from '../src/cloud-lite/fleet.mjs';
+import { CloudLiteBoard } from '../src/cloud-lite/board.mjs';
 import { NativeOperatorStop } from '../src/cloud-lite/operator-stop.mjs';
 import { NativeWorkflowWake } from '../src/cloud-lite/workflow-wake.mjs';
 import { CloudLiteTrace } from '../src/cloud-lite/trace.mjs';
@@ -415,4 +416,15 @@ test('a Claude fleet stages the token only as a secret and keeps it out of the j
   assert.equal(readFileSync(join(root, 'fleet', 'fleet.json'), 'utf8').includes(token), false);
   assert.match(readFileSync(join(root, 'fleet', 'bootstrap.sh'), 'utf8'), /claude-code-releases/);
   assert.equal(machines[0].config.metadata['factory.runtime'], 'claude-lite');
+});
+
+test('a fleet board accepts a move to another endpoint of the same model, and nothing else', () => {
+  const directory = fresh(); const database = join(directory, 'board.sqlite');
+  const first = plan(); const credentials = Object.fromEntries(agentInventory(first).map(agent => [agent.id, secret()]));
+  new CloudLiteBoard(database, { plan: first, credentials }).close();
+  const moved = plan({ modelProvider: provider({ baseUrls: ['https://shared-pool.example.test/v1'], replicas: 2, autoCompactTokenLimit: 100000 }) });
+  const board = new CloudLiteBoard(database, { plan: moved, credentials });
+  try { assert.deepEqual(board.snapshot().plan.modelProvider.baseUrls, ['https://shared-pool.example.test/v1']); } finally { board.close(); }
+  assert.throws(() => new CloudLiteBoard(database, { plan: plan({ modelProvider: provider({ baseUrls: ['https://shared-pool.example.test/v1'], model: 'other-model' }) }), credentials }), /plan differs/);
+  assert.throws(() => new CloudLiteBoard(database, { plan: plan({ modelProvider: moved.modelProvider, goal: 'Something else' }), credentials }), /plan differs/);
 });

@@ -38,6 +38,16 @@ export function taskStatus(value) {
 const RESOURCE = /^(task|pr|issue|review):[\w./:-]+$/;
 const MESSAGE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 
+/**
+ * What makes a fleet the same fleet across restarts. A model provider's endpoint is not part of it: a fleet may
+ * move to another endpoint serving the same model (a shared pool, more replicas, a new address), so only the
+ * served model's name counts.
+ */
+export function planIdentity(plan) {
+  if (!plan?.modelProvider) return plan;
+  return { ...plan, modelProvider: { model: plan.modelProvider.model } };
+}
+
 export class CloudLiteBoard {
   constructor(database, { plan, credentials, operatorToken } = {}) {
     this.control = new FactoryControl(database);
@@ -55,8 +65,12 @@ export class CloudLiteBoard {
       CREATE TABLE IF NOT EXISTS cloud_lite_evidence_seal(id INTEGER PRIMARY KEY CHECK(id=1), requested INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS cloud_lite_run(id INTEGER PRIMARY KEY CHECK(id=1), plan TEXT NOT NULL, digest TEXT NOT NULL);`);
     if (plan) {
-      const previous = this.db.prepare('SELECT digest FROM cloud_lite_run WHERE id=1').get();
-      if (previous && previous.digest !== hash(plan)) throw new Error('Existing fleet plan differs; recovery must retain original identities.');
+      const previous = this.db.prepare('SELECT plan, digest FROM cloud_lite_run WHERE id=1').get();
+      if (previous && previous.digest !== hash(plan)) {
+        if (hash(planIdentity(JSON.parse(previous.plan))) !== hash(planIdentity(plan))) throw new Error('Existing fleet plan differs; recovery must retain original identities.');
+        // Only the model's endpoint moved (another address, more replicas, a new key): same fleet, new endpoint.
+        this.db.prepare('UPDATE cloud_lite_run SET plan=?, digest=? WHERE id=1').run(JSON.stringify(plan), hash(plan));
+      }
       this.db.prepare('INSERT OR IGNORE INTO cloud_lite_run VALUES(1,?,?)').run(JSON.stringify(plan), hash(plan));
       if (!this.db.prepare('SELECT id FROM control WHERE id=1').get()) {
         this.control.initialize({ mission: plan.goal, budgetCents: 0, maxCells: plan.machines * plan.agentsPerMachine + 1, maxDepth: 2 });

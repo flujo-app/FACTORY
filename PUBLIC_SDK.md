@@ -788,6 +788,10 @@ await fleet.command('m0-a1', { id: 'job-1', action: 'message', message: 'First j
   Machine *i* uses `baseUrls[i % n]`, so each machine keeps its prompt cache on one
   server. Codex offers no `apply_patch` tool to an unknown model, so ask agents to
   edit files with shell commands.
+- **Moving to another endpoint.** A running fleet may move to another endpoint that serves the
+  same `model` (a shared pool, more replicas, a new address or key): stage the new boot settings
+  and restart the machines. The board keeps its tasks, because the endpoint is not part of a fleet's
+  identity (`planIdentity`); any other plan change, including another `model`, is still refused.
   Claude Code gets the server root as `ANTHROPIC_BASE_URL`, the key as a bearer
   token, every model alias on the served model, the real context window and
   compaction point, and no telemetry or per-turn token reminder. That reminder
