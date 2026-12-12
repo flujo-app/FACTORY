@@ -1,0 +1,68 @@
+# Pools: autoscaling on any backend, with a slow lane that never blocks
+
+`src/pools/` runs replicas of one image (a model server, a voice server, a sandbox host) on any
+backend, scales them with demand, and keeps fixed capacity only where measured load pays for it.
+It is a library; a product calls it from its own loop. Nothing here knows about plans or payments:
+the product maps its plans to lanes (see "Plans and lanes").
+
+| File | What it does |
+|---|---|
+| `slow-lane.mjs` | Priority queue in front of a pool. Never refuses work. Heavy users wait behind normal users; their score fades, so they come back by themselves. |
+| `autoscale.mjs` | Decides how many burst replicas to run now: up at once, down after a quiet period, money ceiling, warm windows, never zero while work waits. |
+| `ladder.mjs` | Decides how many fixed machines (monthly servers, committed instances) to keep, from hourly history and prices; moves one machine at a time, with patience. |
+| `pool.mjs` | The backend interface (`observe`, `scaleTo`, `retire`) and `reconcile`, one control step. |
+| `backends/modal-functions.mjs` | Modal: sets the warm floor (`min_containers`) and the ceiling (`max_containers`) of a deployed function; reads live runners and backlog. |
+| `backends/fly-machines.mjs` | Fly Machines REST API: starts parked machines first, creates new ones, parks or removes extras. Only machines labelled with the pool. |
+| `backends/ssh-docker.mjs` | Any Linux server with Docker (bare metal, any cloud VM) over SSH with strict host keys. Spreads containers over host slots. |
+
+## The slow lane (never block, never cap)
+
+Every request is accepted and every request runs. Only the order changes:
+
+1. Each user has a heavy-use score: what they used (tokens, seconds), fading with a half-life
+   (default 6 hours). Above their plan's line (`heavyAt`) they are in the slow lane.
+2. Normal-lane requests run first: higher plan first, then oldest first.
+3. Slow-lane requests run on what is left, lightest heavy users first. `reserveForNormal` keeps a
+   few seats free for normal users who may arrive (never the last seat).
+4. A slow request that waited `maxSlowWaitS` (default 15 minutes) goes ahead of new work, oldest
+   first, so every wait is bounded even when the pool is always busy.
+5. Slow-lane demand does not buy extra replicas (`burstForSlowLane: false`), but the autoscaler
+   never leaves a pool at zero while any work waits.
+
+There are no errors or caps for heavy use. `usage(user, tier)` returns the real score, the lane
+and how long until the user is back in the normal lane, so a product can show it truthfully. The
+matching terms sentence: "Very heavy use gets lower priority when we are busy." A product must not
+invent "heavy load" messages; the queue is the whole mechanism.
+
+## Plans and lanes
+
+The product decides, per plan: `rank` (order in the normal lane) and `heavyAt` (score line, in the
+unit it charges). FACTORY never reads plan names or payments.
+
+```js
+import { createSlowLane, autoscalePolicy, reconcile, modalFunctionsBackend } from 'flujo-factory/src/pools/index.mjs';
+const lane = createSlowLane({ capacity: 0, tiers: { free: { rank: 0, heavyAt: 2e6 }, plus: { rank: 1, heavyAt: 2e7 } } });
+const answer = await lane.run({ user, tier: 'plus' }, async () => ({ cost: tokensUsed, ...await callModel() }));
+```
+
+## Measured (live, 2026-12-12)
+
+`node scripts/pools-live-proof.mjs` (needs `modal` and `MODAL_PYTHON`; costs cents; deletes
+everything it creates):
+
+- Modal: warm floor 0 -> 3 in 0.6 s, 3 -> 0 in 14 s. Control loop with real requests (4 normal
+  users, 1 heavy user with 3 requests, 2 requests per container, at most 3 containers): normal
+  users waited 1.7 s; the heavy user's requests waited 11 s, started after the normal ones finished,
+  and all completed; the pool was back at zero after 74 s.
+- SSH + Docker: a throwaway host (Docker 29.10.2 and sshd in a Modal sandbox, standing in for a
+  rented server) was up in 8 s; a wrong host key was refused; containers 0 -> 3 -> 1 -> 4 (one
+  short: 3 slots) -> 0, 11-16 s per step over SSH.
+- Fly: `--parts fly` needs a Fly token that may create apps (an org token). The backend is covered
+  by tests against the Machines API's shapes; the live run waits for that token.
+
+## The ladder
+
+`adviseBaseline` tries every number of fixed machines against two weeks or more of hourly need
+and picks the cheapest mix (fixed monthly price + per-hour burst for the rest). `ladderStep` adds
+a machine only after 14 days of advice above the current count and releases one only after 30
+days below. `commitCount` is the 90-day low: the only part safe to commit for a year.
