@@ -32,7 +32,7 @@ function fixture({ busyGpus = [], freeAfterTries = Infinity, catalogue = null, l
       if (!id && options.method === 'POST') {
         const body = JSON.parse(options.body);
         creates.push(body);
-        if (refuseKey) return reply(403, { detail: 'forbidden' });
+        if (refuseKey) return reply(403, { detail: 'this token does not grant pods:write' });
         if (limitCode) return reply(409, { title: 'Conflict', status: 409, code: limitCode, detail: 'This account allows 8 concurrent GPUs; 8 are in use.' });
         tries++;
         if (busyGpus.includes(body.gpu.id) && tries <= freeAfterTries) return reply(400, { detail: 'There are no instances available with the requested specifications.' });
@@ -228,7 +228,7 @@ test('stop and retire refuse a key that does not reach the owned pods; a missing
   await assert.rejects(none.runpod.deploy(), /Set RUNPOD_API_KEY/);
   assert.equal(none.api.length, 0); assert.equal(none.calls.length, 0);
   const refused = fixture({ refuseKey: true });
-  await assert.rejects(refused.runpod.deploy(), /refused the API key/);
+  await assert.rejects(refused.runpod.deploy(), /refused the API key \(this token does not grant pods:write\)/);
   assert.equal(refused.runpod.status().phase, 'retired');
 });
 

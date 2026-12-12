@@ -349,7 +349,7 @@ export class RunPodSelfHostedModel {
         // Refused: no pod was created.
         this.#setPod(index, null);
         if (created.status === 402) throw notApplied('The RunPod balance is too low to start the pod.');
-        if (created.status === 401 || created.status === 403) throw notApplied('RunPod refused the API key.');
+        if (created.status === 401 || created.status === 403) throw notApplied(`RunPod refused the API key${short(created.data?.detail) ? ` (${short(created.data.detail)})` : ''}.`);
         // An account limit (GPU concurrency, hourly spend): retrying does not help until something stops or the limit rises.
         if (created.status === 409) throw notApplied(`RunPod refused the pod at an account limit (${short(created.data?.code) || 'no code given'}): ${short(created.data?.detail) || 'no reason given'}.`);
         if (created.status === 422) throw notApplied(`RunPod refused the pod settings: ${short(created.data?.detail ?? created.data?.message) || 'no reason given'}.`);
