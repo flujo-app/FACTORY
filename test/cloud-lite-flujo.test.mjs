@@ -645,6 +645,33 @@ test('a fleet can have its own private network', async () => {
   assert.deepEqual(calls[1], ['apps', 'create', 'factory-flujo-test', '--org', 'my-org']);
 });
 
+test('a fleet can use an app made beforehand, and retiring it removes only its own Machines and volumes', async () => {
+  assert.throws(() => plan({ existingApp: 'yes' }), /existingApp/);
+  assert.throws(() => plan({ existingApp: true, network: 'goal-network' }), /existing app/);
+  const root = fresh(), calls = [];
+  let machines = [], volumes = [];
+  const infrastructure = {
+    run: async args => { calls.push(args);
+      if (args[0] === 'volumes' && args[1] === 'create') { volumes.push({ id: 'vol_1' }); return JSON.stringify({ id: 'vol_1' }); }
+      if (args[0] === 'volumes' && args[1] === 'list') return JSON.stringify(volumes);
+      if (args[0] === 'machine' && args[1] === 'list') return JSON.stringify(machines);
+      return ''; },
+    buildMachineConfig: () => ({ init: { cmd: ['upstream'] }, services: [] }),
+    createMachine: async ({ name, config }) => { machines.push({ id: 'mine', name, config: { ...config, metadata: { 'factory.run': 'flujo-test', 'factory.machine': 'm0' } } }); },
+  };
+  const fleet = new FactoryCloudLiteFleet({ directory: join(root, 'fleet'), infrastructure });
+  const image = 'ghcr.io/example/worker@sha256:' + 'a'.repeat(64);
+  await fleet.deploy(plan({ machines: 1, existingApp: true }), { image, providerKey: key });
+  assert.equal(calls.some(args => args[0] === 'apps'), false, 'no app is created');
+  assert.equal(fleet.snapshot().machines.length, 1);
+  machines.push({ id: 'theirs', name: 'someone-else', config: { metadata: { 'factory.run': 'another-run' } } });
+  volumes.push({ id: 'vol_theirs' });
+  await fleet.retire();
+  assert.equal(fleet.snapshot().status, 'retired');
+  assert.equal(calls.some(args => args[0] === 'apps'), false, 'the app is never destroyed');
+  assert.deepEqual(calls.filter(args => args[1] === 'destroy').map(args => args.slice(0, 3)), [['machine', 'destroy', 'mine'], ['volumes', 'destroy', 'vol_1']]);
+});
+
 test('a fleet that stopped part way can still be retired, and foreign resources still block it', async () => {
   const root = fresh(); const calls = [];
   let machines = [], volumes = [{ id: 'vol_1' }];

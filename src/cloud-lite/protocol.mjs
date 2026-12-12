@@ -19,6 +19,8 @@ export function validateCloudLitePlan(input) {
   if (plan.memoryMb % 256) throw new TypeError('memoryMb must be a multiple of 256.');
   if (!/^[a-z]{3}$/.test(plan.region)) throw new TypeError('Invalid region.');
   if (plan.network !== undefined && !/^[a-z][a-z0-9-]{2,62}$/.test(plan.network)) throw new TypeError('Invalid network.');
+  if (plan.existingApp !== undefined && typeof plan.existingApp !== 'boolean') throw new TypeError('existingApp must be true or false.');
+  if (plan.existingApp && plan.network !== undefined) throw new TypeError('An existing app keeps its own network; leave out network.');
   if (plan.repository !== undefined && !/^[\w.-]+\/[\w.-]+$/.test(plan.repository)) throw new TypeError('Optional repository must be a GitHub owner/repository.');
   if (typeof plan.goal !== 'string' || !plan.goal.trim()) throw new TypeError('A goal is required.');
   if (plan.workflow !== undefined && plan.workflow !== 'verified-v1') throw new TypeError('Unsupported workflow profile.');

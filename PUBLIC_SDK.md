@@ -517,6 +517,11 @@ const observation = await fleet.observe();
 await fleet.disconnect();
 ```
 
+To run the fleet inside an app that already exists (for example one whose deploy token may touch only that
+app), set `existingApp: true` in the plan. The fleet then never creates or destroys the app: `retire()` deletes
+only this run's own Machines (by run label and journal) and the volumes its journal created, and leaves everything
+else in the app alone.
+
 The coordinator lives on the first machine and retains the one authoritative
 FactoryControl database on its volume. Orchestrators can message other
 orchestrators and their own machine's agents; subagents can message only their

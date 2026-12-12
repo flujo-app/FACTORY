@@ -225,7 +225,17 @@ export class FactoryCloudLiteFleet {
       writeFileSync(join(this.directory, 'credentials.json'), JSON.stringify({ credentials, operatorToken: secret() }), { mode: 0o600, flag: 'wx' });
       this.state = { schemaVersion: 1, plan, image: null, operations: {}, machines: [], createdAt: new Date().toISOString() }; this.save();
     }
-    await this.stage('app.create', async () => { await this.fly(['apps', 'create', plan.app, '--org', plan.org ?? 'personal', ...(plan.network ? ['--network', plan.network] : [])]); return { app: plan.app }; });
+    if (plan.existingApp) {
+      // An app made beforehand (for example with a deploy token that may touch only that app): use it as it is,
+      // never create or delete it. Only this run's Machines and volumes belong to the fleet.
+      await this.stage('app.adopt', async () => {
+        const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', plan.app, '--json']) || '[]');
+        if (!Array.isArray(inventory)) throw new Error('The existing app could not be read.');
+        return { app: plan.app, adopted: true };
+      });
+    } else {
+      await this.stage('app.create', async () => { await this.fly(['apps', 'create', plan.app, '--org', plan.org ?? 'personal', ...(plan.network ? ['--network', plan.network] : [])]); return { app: plan.app }; });
+    }
     return this.snapshot();
   }
   async deploy(input, { image, imageSource, channel, githubToken, bundlePath, evidenceTokens, deployKey, providerKey, mcpSecrets } = {}) {
@@ -699,6 +709,7 @@ export class FactoryCloudLiteFleet {
   async retire() {
     if(this.state.plan.collection && (!this.state.shutdownVerifiedAt || !this.state.verifiedEvidence?.receipts?.length))throw new Error('Verify final archive receipts and provider shutdown before retiring continuous-collection volumes.');
     if(this.state.plan.collection && this.state.status!=='retired')await this.recheckEvidence();
+    if (this.state.plan.existingApp) return this.retireOwnedResources();
     if (this.state.operations['app.retire']?.state !== 'succeeded') {
       const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']));
       const volumes = JSON.parse(await this.fly(['volumes', 'list', '--app', this.state.plan.app, '--json']));
@@ -715,6 +726,25 @@ export class FactoryCloudLiteFleet {
     try {
       await this.stage('app.retire', async () => { await this.fly(['apps', 'destroy', this.state.plan.app, '--yes']); return { app: this.state.plan.app, retired: true }; });
       this.state.status = 'retired'; this.save();
+    } finally { await this.disconnect().catch(() => {}); }
+  }
+  /**
+   * Retirement inside an existing app: the app stays. Only this run's own Machines (by run label and journal)
+   * and the volumes this journal created are deleted; anything else in the app is never touched.
+   */
+  async retireOwnedResources() {
+    const plan = this.state.plan;
+    try {
+      const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', plan.app, '--json']) || '[]');
+      const uncertain = new Set(Object.entries(this.state.operations).filter(([key, operation]) => /^m\d+\.machine-create$/.test(key) && operation.state !== 'succeeded').map(([key]) => `factory-${plan.runId}-${key.split('.')[0]}`));
+      const labelled = value => value.config?.metadata?.['factory.run'] === plan.runId;
+      const owned = inventory.filter(value => labelled(value) && (this.state.machines.some(machine => machine.id === value.id && machine.name === value.name) || uncertain.has(value.name)));
+      for (const machine of owned) await this.stage(`${machine.id}.destroy`, async () => { await this.fly(['machine', 'destroy', machine.id, '--app', plan.app, '--force']); return { machineId: machine.id, destroyed: true }; });
+      const volumes = JSON.parse(await this.fly(['volumes', 'list', '--app', plan.app, '--json']) || '[]');
+      const journaled = new Set(Object.entries(this.state.operations).filter(([key, operation]) => /^m\d+\.volume$/.test(key) && operation.state === 'succeeded').map(([, operation]) => operation.result?.id));
+      for (const volume of volumes.filter(value => journaled.has(value.id))) await this.stage(`${volume.id}.destroy`, async () => { await this.fly(['volumes', 'destroy', volume.id, '--app', plan.app, '--yes']); return { volumeId: volume.id, destroyed: true }; });
+      this.state.status = 'retired'; this.save();
+      return { app: plan.app, kept: true };
     } finally { await this.disconnect().catch(() => {}); }
   }
 }
