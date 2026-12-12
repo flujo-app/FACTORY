@@ -8,6 +8,9 @@ the measure Cline used for its 11,840 tok/s Nemotron result. Also reported: time
 token, per-stream decode speed and the steady-state aggregate while every stream is decoding.
 
 Runs inside the GPU container (local HTTP) or from any machine (--base https://..., --key).
+`--server llamacpp` measures a llama.cpp server the same way: the prompt is built with its
+/apply-template and /tokenize, and output tokens are counted from its usage report (or, if it
+sends none, one token per streamed chunk, which is how llama.cpp streams).
 Prints progress to stderr and one JSON line to stdout. Standard library + aiohttp only.
 """
 import argparse
@@ -70,9 +73,10 @@ def pct(values, q):
 
 
 class Client:
-    def __init__(self, base, model, key):
+    def __init__(self, base, model, key, server='vllm'):
         self.base = base.rstrip('/')
         self.model = model
+        self.server = server
         self.headers = {'Content-Type': 'application/json'}
         if key:
             self.headers['Authorization'] = f'Bearer {key}'
@@ -88,6 +92,15 @@ class Client:
         await self.session.close()
 
     async def tokenize(self, user: str) -> list:
+        if self.server == 'llamacpp':
+            async with self.session.post(f'{self.base}/apply-template',
+                                         json={'messages': [{'role': 'user', 'content': user}]}) as r:
+                r.raise_for_status()
+                prompt = (await r.json())['prompt']
+            async with self.session.post(f'{self.base}/tokenize',
+                                         json={'content': prompt, 'add_special': True, 'parse_special': True}) as r:
+                r.raise_for_status()
+                return (await r.json())['tokens']
         body = {'model': self.model, 'messages': [{'role': 'user', 'content': user}],
                 'add_generation_prompt': True}
         async with self.session.post(f'{self.base}/tokenize', json=body) as r:
@@ -98,6 +111,8 @@ class Client:
         body = {'model': self.model, 'prompt': prompt_ids, 'max_tokens': output_len,
                 'min_tokens': output_len, 'ignore_eos': True, 'temperature': temperature,
                 'seed': seed, 'stream': True, 'stream_options': {'include_usage': True}}
+        if self.server == 'llamacpp':
+            body['n_predict'] = output_len
         stamps = []
         usage = None
         await release.wait()
@@ -117,6 +132,8 @@ class Client:
                 usage = json.loads(last[5:]).get('usage')
         t_end = time.perf_counter()
         tokens = (usage or {}).get('completion_tokens') or 0
+        if not tokens and self.server == 'llamacpp':
+            tokens = len(stamps)  # llama.cpp streams one token per chunk
         # The last chunk carries only usage; the text chunks are the ones before it.
         text_stamps = stamps[:-1] if usage else stamps
         return {'t0': t0, 'first': text_stamps[0] if text_stamps else None, 'end': t_end,
@@ -203,7 +220,7 @@ async def main(args):
     levels = [int(x) for x in args.levels.split(',') if x]
     out = {'base': args.base, 'input_len': args.input_len, 'output_len': args.output_len,
            'temperature': args.temperature, 'levels': []}
-    async with Client(args.base, args.model, args.key) as client:
+    async with Client(args.base, args.model, args.key, args.server) as client:
         began = time.perf_counter()
         prompts = await build_prompts(client, max(levels) * (1 + args.repeats), args.input_len, args.seed,
                                       args.prompts_cache)
@@ -250,4 +267,5 @@ if __name__ == '__main__':
     p.add_argument('--temperature', type=float, default=0.0)
     p.add_argument('--seed', type=int, default=1234)
     p.add_argument('--prompts-cache', default='')
+    p.add_argument('--server', choices=('vllm', 'llamacpp'), default='vllm')
     asyncio.run(main(p.parse_args()))

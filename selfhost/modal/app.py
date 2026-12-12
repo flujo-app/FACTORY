@@ -44,6 +44,8 @@ _V = S.volumes()
 hf_cache = modal.Volume.from_name(_V['weights']['name'], create_if_missing=_V['weights']['owned'])
 vllm_cache = modal.Volume.from_name(_V['compile']['name'], create_if_missing=_V['compile']['owned'])
 auth = modal.Secret.from_name(S.app_name + '-auth', required_keys=['VLLM_API_KEY'])
+# Gated weights: a token whose account accepted the repo's terms (never baked into the image).
+hf_token = [modal.Secret.from_name(S.hf_secret, required_keys=['HF_TOKEN'])] if S.hf_secret else []
 VOLUMES = {HF_CACHE: hf_cache, '/root/.cache/vllm': vllm_cache}
 
 # CPU helpers exist only in the short-lived app that the deploy script starts for a weight
@@ -56,7 +58,7 @@ def _helper(**kwargs):
     return app.function(**kwargs) if HELPERS else (lambda f: f)
 
 
-@_helper(image=image, cpu=4, memory=8192, volumes=VOLUMES, timeout=60 * MINUTES)
+@_helper(image=image, cpu=4, memory=8192, volumes=VOLUMES, secrets=hf_token, timeout=60 * MINUTES)
 def download():
     """Fill the weights volume on a cheap CPU container (no GPU billed while downloading)."""
     import time
@@ -89,7 +91,7 @@ def _start_vllm():
 # The short-lived helper app has no serving functions: they need the key's secret, which only
 # the deployment creates, after the weights are in place.
 if not HELPERS:
-    GPU_FUNCTION = dict(image=image, gpu=S.gpu_spec, cpu=S.cpu, memory=S.memory_mib, secrets=[auth],
+    GPU_FUNCTION = dict(image=image, gpu=S.gpu_spec, cpu=S.cpu, memory=S.memory_mib, secrets=[auth, *hf_token],
                         volumes=VOLUMES, scaledown_window=S.scaledown_minutes * MINUTES,
                         min_containers=0, max_containers=1, timeout=S.request_timeout_minutes * MINUTES)
     # A web_server endpoint holds requests while a cold container starts. Modal's own auth stays

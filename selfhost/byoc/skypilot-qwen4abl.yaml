@@ -1,0 +1,52 @@
+# Qwen4-35B-A3B abliterated in the customer's own cloud account, with SkyPilot (AWS, GCP, Azure,
+# Lambda, RunPod, Nebius, Kubernetes, ...). SkyPilot picks the cheapest region and cloud that has
+# the GPU; SkyServe scales replicas with traffic and down to zero when idle.
+#
+#   sky serve up selfhost/byoc/skypilot-qwen4abl.yaml -n qwen4abl \
+#     --secret HF_TOKEN --secret VLLM_API_KEY
+#
+# HF_TOKEN: the customer's own Hugging Face token; their account must have accepted the model's
+# terms once (huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated, "Agree and access").
+# VLLM_API_KEY: at least 32 random characters; clients send it as the bearer key.
+# Same image, revision and flags as selfhost/modal/profiles/qwen4abl.json (measured there).
+
+name: qwen4abl
+
+resources:
+  accelerators: {H100: 1, H200: 1}
+  use_spot: false
+  disk_size: 300
+  ports: 8000
+  image_id: docker:vllm/vllm-openai@sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae
+
+secrets:
+  HF_TOKEN: null
+  VLLM_API_KEY: null
+
+envs:
+  MODEL: orcarouter/Qwen4-35B-A3B-abliterated
+  REVISION: e21b34a6b62ace7287f2473efb86c395f5bc1823
+  HF_XET_HIGH_PERFORMANCE: "1"
+  OMP_NUM_THREADS: "1"
+
+service:
+  readiness_probe:
+    path: /health
+    # First start downloads 114 GB of weights and quantizes them to FP8 while loading.
+    initial_delay_seconds: 1800
+  replica_policy:
+    min_replicas: 0
+    max_replicas: 4
+    target_qps_per_replica: 4
+    upscale_delay_seconds: 60
+    downscale_delay_seconds: 900
+
+run: |
+  python3 -c "import os; assert len(os.environ['VLLM_API_KEY']) >= 32, 'VLLM_API_KEY: 32+ characters'"
+  exec vllm serve "$MODEL" --revision "$REVISION" --code-revision "$REVISION" --tokenizer-revision "$REVISION" \
+    --trust-remote-code --served-model-name qwen4-35b-a3b-abliterated --host 0.0.0.0 --port 8000 \
+    --quantization fp8 --kv-cache-dtype fp8 --attention-config.indexer_kv_dtype fp8 \
+    --max-model-len 262144 --max-num-seqs 256 --max-num-batched-tokens 16384 --gpu-memory-utilization 0.92 \
+    --enable-prefix-caching --async-scheduling --language-model-only --enable-prompt-tokens-details \
+    --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 \
+    --api-key "$VLLM_API_KEY"
