@@ -318,6 +318,7 @@ export function createDockerInfrastructure({ directory, command = 'docker', env 
  * without Docker's system-call filter (`seccomp=unconfined`), which that isolated area needs.
  */
 export class FactoryDockerLiteFleet extends FactoryCloudLiteFleet {
+  get machineRequestLimit() { return Infinity; }
   constructor({ directory, dockerCommand = 'docker', dockerEnv = process.env, dockerExecute, nestedSandbox = false, auth, onEvent } = {}) {
     if (!isAbsolute(directory ?? '')) throw new TypeError('An absolute private fleet directory is required.');
     super({ directory, auth, onEvent, infrastructure: createDockerInfrastructure({ directory, command: dockerCommand, env: dockerEnv, execute: dockerExecute, nestedSandbox }) });

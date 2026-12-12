@@ -633,6 +633,25 @@ test('an app can pack the SDK from its own dependency, and the same files give t
   assert.throws(() => packFactorySdk(), /where to write/);
 });
 
+test('a worker bundle holds only what worker machines run, and fits one Machines API request', async () => {
+  const root = fresh();
+  const full = packFactorySdk(join(root, 'full.tgz')), worker = packFactorySdk(join(root, 'worker.tgz'), { worker: true });
+  assert.ok(worker.files < full.files);
+  assert.ok(statSync(join(root, 'worker.tgz')).size * 4 / 3 < 900 * 1000, 'the encoded worker bundle leaves room in a 1 MB request');
+  const unpacked = join(root, 'unpacked'); mkdirSync(unpacked);
+  assert.equal(spawnSync('tar', ['-xzf', join(root, 'worker.tgz'), '-C', unpacked]).status, 0);
+  for (const file of ['package.json', 'bin/factory-cloud-runtime.mjs', 'src/cloud-lite/runtime.mjs']) assert.equal(existsSync(join(unpacked, 'package', file)), true, file);
+  for (const folder of ['selfhost', 'scripts']) assert.equal(existsSync(join(unpacked, 'package', folder)), false, folder);
+  // A request that would be too large is refused before anything is sent.
+  let created = 0;
+  const infrastructure = { run: async args => (args[0] === 'volumes' && args[1] === 'create' ? JSON.stringify({ id: 'vol_1' }) : args[0] === 'machine' ? '[]' : ''),
+    buildMachineConfig: () => ({ init: { cmd: ['upstream'] }, services: [] }), createMachine: async () => { created++; } };
+  const big = join(root, 'big.tgz'); writeFileSync(big, Buffer.alloc(800 * 1000, 1));
+  const fleet = new FactoryCloudLiteFleet({ directory: join(root, 'fleet'), infrastructure });
+  await assert.rejects(fleet.deploy(plan({ machines: 1 }), { image: 'ghcr.io/example/worker@sha256:' + 'a'.repeat(64), providerKey: key, bundlePath: big }), /1 MB/);
+  assert.equal(created, 0);
+});
+
 test('a fleet can have its own private network', async () => {
   assert.throws(() => plan({ network: 'Bad Name' }), /Invalid network/);
   const root = fresh(), calls = [];
