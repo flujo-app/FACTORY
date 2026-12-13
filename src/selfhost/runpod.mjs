@@ -218,6 +218,16 @@ export class RunPodSelfHostedModel {
     });
   }
 
+  #placeOf(choice) { return placeKey({ gpu: choice.gpu, cloud: choice.cloud ?? this.record.options?.cloud }); }
+
+  // The places a new pod tries, in order: the caller's latest order when it gave one, else the prepared order.
+  #choicesToTry() {
+    const { gpus, order } = this.record;
+    if (!Array.isArray(order) || !order.length) return gpus;
+    const picked = order.map(key => gpus.find(choice => this.#placeOf(choice) === key)).filter(Boolean);
+    return picked.length ? picked : gpus;
+  }
+
   // The choice a pod was placed with (journals from before per-place clouds have no cloud on the pod).
   #choiceOf(pod) {
     const cloud = pod?.cloud ?? this.record.options?.cloud;
@@ -269,8 +279,13 @@ export class RunPodSelfHostedModel {
       if (redeploy && (record.profile !== profile || JSON.stringify(record.overrides ?? {}) !== JSON.stringify(overrides))) {
         throw notApplied('A stopped model keeps its profile and settings; retire it to change them.');
       }
-      if (redeploy) await this.#confirmAccount(signal);
-      else await this.#prepare({ profile, overrides, gpus, waitForGpuMinutes, cloud, volumeGb, diskGb, networkVolumeId, dataCenterIds, signal });
+      if (redeploy) {
+        await this.#confirmAccount(signal);
+        // A stopped pod whose GPU went to someone else is replaced: in the caller's current order of places (say,
+        // secure first while a customer waits, or without a place that just failed), among those prepared here.
+        const wanted = gpus === undefined ? null : runpodPlaces(gpus, cloud).map(placeKey).filter(key => this.record.gpus?.some(choice => this.#placeOf(choice) === key));
+        this.#save({ ...this.record, order: wanted?.length ? wanted : undefined });
+      } else await this.#prepare({ profile, overrides, gpus, waitForGpuMinutes, cloud, volumeGb, diskGb, networkVolumeId, dataCenterIds, signal });
       record = this.#save({ ...this.record, phase: 'deploying', verification: undefined, stoppedBy: undefined });
       try {
         const key = await this.store.get(this.keyName);
@@ -355,14 +370,14 @@ export class RunPodSelfHostedModel {
       }
       this.#setPod(index, null);
     }
-    const { options, gpus, launch, settings, appName } = this.record;
+    const { options, launch, settings, appName } = this.record;
     const name = podName(appName, index);
     const hfToken = this.record.needsHfToken ? this.#hfToken() : null;
     if (this.record.needsHfToken && !hfToken) throw notApplied(`This model is gated on Hugging Face: set ${HF_TOKEN_ENV} before starting a pod.`);
     const deadline = this.clock() + options.waitForGpuMinutes * MINUTE;
     for (;;) {
       const busy = [];
-      for (const choice of gpus) {
+      for (const choice of this.#choicesToTry()) {
         const cloud = choice.cloud ?? options.cloud;
         const body = runpodPodRequest({ name, gpuId: choice.id, gpuCount: settings.gpuCount, image: this.record.image, launch, key, cloud,
           diskGb: options.diskGb, volumeGb: options.volumeGb, networkVolumeId: options.networkVolumeId ?? undefined, dataCenterIds: options.dataCenterIds ?? undefined, hfToken });
