@@ -891,12 +891,6 @@ await fleet.command('m0-a1', { id: 'job-1', action: 'message', message: 'First j
   compaction point, and no telemetry or per-turn token reminder. That reminder
   would be an extra system message that templates move to the front of the
   prompt, which defeats the server's prompt cache.
-- **Text-only models.** A provider whose `inputModalities` leaves out `image` (`["text"]`) serves a model
-  that reads text only, and such a server refuses every request that carries a picture. Its workers
-  never get one: Codex has no image viewer (`features.view_image = false`), Claude Code may not `Read`
-  pictures or PDFs, and FLUJO's model record lists only text. A provider that does not say is treated
-  as reading images, as before. Pictures can still arrive from elsewhere (a tool server's screenshot),
-  so a refused thread is also cured on its own; see "When the model refuses a thread" below.
 - **Moving to another endpoint.** A running fleet may move to another endpoint that serves the
   same `model` (a shared pool, more replicas, a new address or key) with `fleet.updatePlan({ modelProvider })`;
   see [Changing a running fleet's reasoning effort or model endpoint](#changing-a-running-fleets-reasoning-effort-or-model-endpoint).
@@ -909,6 +903,12 @@ await fleet.command('m0-a1', { id: 'job-1', action: 'message', message: 'First j
   The self-hosted models fill it in from the profile (`qwen4abl` and `qwen` read images). A server that
   takes text only refuses a whole request that carries an image, so a worker program must not send one
   to it. Left out, it is not known.
+- **Text-only models.** A provider whose `inputModalities` leaves out `image` (`["text"]`) serves a model
+  that reads text only, and such a server refuses every request that carries a picture. Its workers
+  never get one: Codex has no image viewer (`features.view_image = false`), Claude Code may not `Read`
+  pictures or PDFs, and FLUJO's model record lists only text. A provider that does not say is treated
+  as reading images, as before. Pictures can still arrive from elsewhere (a tool server's screenshot),
+  so a refused thread is also cured on its own; see "When the model refuses a thread" below.
 - **`supervision: 'operator'`**: agents start idle. There is no automatic first
   turn, follow-up or wake; every turn comes from a durable
   `fleet.command(agent, { id, action: 'message' | 'stop' })`. The default,
