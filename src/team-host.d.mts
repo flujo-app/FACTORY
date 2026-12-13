@@ -43,7 +43,10 @@ export class FactoryTeamMember {
   /** Runs one tool under this agent's name; refusals throw an Error (with `code` where the board gives one). */
   call(name: string, args?: Record<string, unknown>): Promise<any>;
   pending(): MemberPending;
-  waitForWork(options?: { signal?: AbortSignal; nudgeMs?: number }): Promise<WaitResult>;
+  /** Waits for work; while waiting, tasks past their time limit are released every `limitCheckMs` (default 30 seconds). */
+  waitForWork(options?: { signal?: AbortSignal; nudgeMs?: number; limitCheckMs?: number }): Promise<WaitResult>;
+  /** One turn of this agent ended, for the no-progress limit (maxIdleTurns) of its tasks. */
+  recordTurn(options?: { turnId?: string }): { agentId: string; counted: { taskId: string; idleTurns: number }[]; released: TaskRelease[]; duplicate?: boolean; progressed?: boolean };
 }
 
 export class FactoryTeam {
@@ -59,9 +62,14 @@ export class FactoryTeam {
   status(): Promise<any>;
   subscribe(listener: (batch: TeamBatch) => void): () => void;
   changes(options?: { after?: string | 0; signal?: AbortSignal }): AsyncGenerator<TeamBatch>;
+  /** Releases the tasks whose time limit (maxTaskMinutes) passed. */
+  enforceLimits(options?: { now?: number }): { released: TaskRelease[] };
   notify(): void;
   close(): void;
 }
+
+/** One time a limit took a task from its owner: to its lead, another agent, or the supervisor (paused). */
+export interface TaskRelease { taskId: string; at: number; rule: 'time-limit' | 'no-progress'; reason: string; from: string; to: string }
 
 export const MESSAGE_KINDS: MessageKind[];
 export const CHECKLIST_STATUSES: Array<'pending' | 'in_progress' | 'done' | 'cancelled'>;

@@ -173,6 +173,15 @@ owner leaves out stays on the list with its last status. `factory_status`, `fact
 observatory feed and the reviewer's packet show "3 of 5 done", and the items still open travel
 with the hand-in, so the reviewer sees them.
 
+**Limits for long tasks.** `factory_assign` also takes `maxTaskMinutes` (no accepted hand-in
+this many minutes after the task was given to its owner) and `maxIdleTurns` (this many turns of
+the owner in a row with no hand-in, no new child task and no further checklist item done). Either
+takes the task from its owner and gives it to the owner's lead, or as `releaseTo` says: `'lead'`,
+`'supervisor'` (paused until you decide) or a list of agents tried in order. Both are off unless
+given. The old owner is told why, the new owner is woken, and the task lists its `releases`.
+Workers count their turns and check the time on their own; see "Stop rules for long tasks" in
+[WORKFLOWS.md](WORKFLOWS.md).
+
 **Handing in text.** An agent without a folder of its own hands in with
 `factory_submit_workspace {taskId, submissionId, summary, files: [{path, content}]}` instead of
 `paths`.
@@ -425,7 +434,10 @@ stop(); team.close();
   lead, is left open. Assign the job before you start waiting, or every member is done at once.
 - `member.waitForWork({ signal, nudgeMs })` resolves when the member has something new to do, when
   work it left undone is offered again (after `nudgeMs`, each time twice as late), or when its team
-  is finished.
+  is finished. While it waits, tasks past their time limit (`maxTaskMinutes`) are released.
+- `member.recordTurn({ turnId })` tells the board one turn of the member ended, for the
+  no-progress limit of its tasks (`maxIdleTurns`); call it after every turn you run.
+  `team.enforceLimits()` releases tasks past their time limit when nobody waits.
 - `team.subscribe(listener)` and `team.changes({ after, signal })` (an async iterator) deliver
   changes as they happen: writes made through the handles at once, writes by other processes
   through the file system, with a slow check only as a backstop. Each batch has a `cursor`;

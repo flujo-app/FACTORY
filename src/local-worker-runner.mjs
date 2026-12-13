@@ -26,7 +26,19 @@ const sleep = ms => new Promise(done => setTimeout(done, ms));
 /** What is open for this agent on the board, what it can do now (new mail too), and a fingerprint that changes with any progress. */
 function boardFor(database, agentId) {
   const workflow = new FactoryWorkflow(database);
-  try { return memberBoard(workflow, agentId); } finally { workflow.close(); }
+  try {
+    // Tasks past their time limit (maxTaskMinutes) are released before the worker looks, whoever else watches the board.
+    try { workflow.enforceLimits(); } catch (error) { if (locked(error)) throw error; }
+    return memberBoard(workflow, agentId);
+  } finally { workflow.close(); }
+}
+
+/** Tells the board a turn of this agent ended, for the no-progress limit of its tasks (maxIdleTurns). Never ends the worker. */
+function countTurn(database, agentId, turnId) {
+  try {
+    const workflow = new FactoryWorkflow(database);
+    try { workflow.recordTurn(agentId, { turnId }); } finally { workflow.close(); }
+  } catch { /* a busy board: this turn is not counted */ }
 }
 
 // Many workers share one board, so a look at it can meet a passing lock: try again shortly instead of ending the worker.
@@ -60,6 +72,7 @@ async function main(spec) {
   // Only turns that changed nothing on the board count against maxTurns: the team's one reviewer, or its lead,
   // may need many turns of real work. Ten times as many turns in all is the last stop.
   let idle = 0, failed = 0, nudges = 0;
+  const run = `${process.pid}.${Date.now()}`;
   for (let turns = 1; ; turns++) {
     const before = database ? await lookAt(database, agentId, pollMs) : null;
     const woken = turns > 1 && before?.actions.length ? wakeReason(before.actions) : null;
@@ -67,6 +80,7 @@ async function main(spec) {
     const ended = await turn(spec, woken ? `${prompt}\n\nYou were woken up because the board has something for you now: ${woken}.` : prompt);
     if (ended.error) return save({ state: 'failed', error: ended.error, turns, endedAt: Date.now() });
     save({ turns, exitCode: ended.code, signal: ended.signal ?? null });
+    if (database) countTurn(database, agentId, `${run}.${turns}`);
     if (!database) return save({ state: 'exited', endedAt: Date.now(), reason: ended.code !== 0 ? 'the program ended with an error' : 'its turn ended' });
     let after = await lookAt(database, agentId, pollMs);
     if (!after.open) return save({ state: 'exited', endedAt: Date.now(), reason: 'nothing assigned to it is left open' });

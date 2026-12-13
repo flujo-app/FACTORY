@@ -6,6 +6,7 @@ import { interpretVerification } from './verifier.mjs';
 import { randomUUID } from 'node:crypto';
 import { verifyWorkspaceArtifacts, workspacePath } from './workspace.mjs';
 import { assignedChecklist, checklistSummary, updatedChecklist } from './checklist.mjs';
+import { hasLimits, minutesInWords, taskLimits } from './limits.mjs';
 
 const parse = row => row ? JSON.parse(row.body) : null;
 const required = (value, name) => { if (typeof value !== 'string' || !value.trim()) throw new TypeError(`${name} is required.`); return value; };
@@ -29,6 +30,9 @@ export class FactoryWorkflow {
       CREATE TABLE IF NOT EXISTS workflow_runs(id TEXT PRIMARY KEY, candidate TEXT NOT NULL, gate TEXT NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_meta(id INTEGER PRIMARY KEY CHECK(id=1), stream TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_checklists(task TEXT PRIMARY KEY REFERENCES tasks(id), body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workflow_owners(task TEXT PRIMARY KEY REFERENCES tasks(id), body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workflow_limit_state(task TEXT PRIMARY KEY REFERENCES tasks(id), body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workflow_turns(agent TEXT PRIMARY KEY, body TEXT NOT NULL);
     `);
     this.db.prepare('INSERT OR IGNORE INTO workflow_meta VALUES(1,?)').run(randomUUID());
   }
@@ -44,7 +48,7 @@ export class FactoryWorkflow {
   createTask(input) {
     const { taskId, projectId = 'swarm', branch = `codex/task-${contentDigest(taskId ?? '').slice(0,24)}`, problem, acceptance, baseline = 'initial', assignee, reviewerId, parentTask = null,
       dependencies = [], gates = [], template = { name: 'verified-task', revision: 1 }, context = {}, verificationPolicy = { mode:'objective' } } = input;
-    const checklist = assignedChecklist(input.checklist);
+    const checklist = assignedChecklist(input.checklist), limits = taskLimits(input);
     id(taskId); id(projectId); this.actor(assignee, ['developer','coordinator']); this.actor(reviewerId, ['verifier']);
     if (assignee === reviewerId) throw new Error('Implementer and reviewer must be independent.');
     required(problem, 'problem'); required(acceptance, 'acceptance'); required(baseline, 'baseline');
@@ -64,8 +68,10 @@ export class FactoryWorkflow {
       if(gate.writablePaths!==undefined)list(gate.writablePaths).forEach(path=>workspacePath(this.artifacts.directory,path));
     });
     if (new Set(gates.map(g => g.id)).size !== gates.length) throw new TypeError('Gate identifiers must be unique.');
-    // A task without a checklist keeps exactly the body (and so the identity) it always had.
-    const body = JSON.parse(JSON.stringify({ taskId, projectId, branch, problem, acceptance, baseline, assignee, reviewerId, parentTask, dependencies, gates, template, context:taskContext, verificationPolicy, ...(checklist ? { checklist } : {}) }));
+    for (const member of Array.isArray(limits.releaseTo) ? limits.releaseTo : [])
+      if (member === 'root' || !this.db.prepare("SELECT 1 FROM cells WHERE id=? AND status='ready' AND role IN ('developer','coordinator')").get(member)) throw new Error(`releaseTo names ${member}, who is not a ready builder or lead on this board.`);
+    // A task without a checklist or limits keeps exactly the body (and so the identity) it always had.
+    const body = JSON.parse(JSON.stringify({ taskId, projectId, branch, problem, acceptance, baseline, assignee, reviewerId, parentTask, dependencies, gates, template, context:taskContext, verificationPolicy, ...(checklist ? { checklist } : {}), ...limits }));
     return this.control.transaction(() => {
       for (const dependency of dependencies) this.getTask(dependency);
       if (parentTask) {
@@ -77,7 +83,11 @@ export class FactoryWorkflow {
       this.control.createTask({ taskId, projectId, branch, specification: { problem, acceptance, baseline, workflow: body } });
       if (!old) {
         this.db.prepare('INSERT INTO workflow_tasks(id,body) VALUES(?,?)').run(taskId, JSON.stringify(body));
+        // The clock of a limited task starts now; one waiting for a dependency starts again once it can begin.
+        if (hasLimits(body)) this.#saveLimitState(taskId, { since: this.clock(), idleTurns: 0, bestDone: 0 });
         this.event('assignment_available', taskId, assignee, { dependencies });
+        // Splitting work into child tasks is progress on the parent.
+        if (parentTask) this.#progressed(parentTask);
       }
       return this.getTask(taskId);
     });
@@ -100,7 +110,12 @@ export class FactoryWorkflow {
     let status = ({ ready: 'ready', running: 'running', review: review?.accepted ? 'verification' : 'review', verified: 'accepted', rejected: 'revision_required', delivered: 'delivered' })[core.status] ?? core.status;
     if (row.paused) status = 'paused'; else if (waitingFor.length) status = 'waiting_dependency';
     const progress = this.checklist(taskId, spec);
-    return { ...spec, ...(progress ? { checklist: progress } : {}), status, coreStatus: core.status, candidate, review, verifications, waitingFor, paused: Boolean(row.paused),
+    // A task a limit took from its owner: who has it now, and each time it moved. Nothing changes for any other task.
+    const owner = parse(this.db.prepare('SELECT body FROM workflow_owners WHERE task=?').get(taskId));
+    const limit = hasLimits(spec) ? this.#limitState(taskId, false) : null;
+    return { ...spec, ...(owner ? { assignee: owner.assignee, reviewerId: owner.reviewerId, releases: owner.releases } : {}), ...(progress ? { checklist: progress } : {}),
+      ...(limit ? { limitState: { since: limit.since, idleTurns: limit.idleTurns, ...(spec.maxTaskMinutes ? { dueAt: limit.since + spec.maxTaskMinutes * 60000 } : {}) } } : {}),
+      status, coreStatus: core.status, candidate, review, verifications, waitingFor, paused: Boolean(row.paused),
       lease: core.status === 'running' ? { owner: core.owner, epoch: core.epoch, expires: core.expires, controlEpoch: core.control_epoch } : null };
   }
   /** The task's checklist as its owner last reported it ("3 of 5 done"), or null for a task without one. */
@@ -114,7 +129,7 @@ export class FactoryWorkflow {
   reportProgress(taskId, actor, items, { supervisor = false } = {}) {
     return this.control.transaction(() => {
       const task = this.getTask(taskId);
-      if (actor !== task.assignee && !supervisor) throw new Error(`Only ${task.assignee}, who owns ${taskId}, reports its progress.`);
+      if (actor !== task.assignee && !supervisor) throw new Error(this.#notOwner(task, actor, `Only ${task.assignee}, who owns ${taskId}, reports its progress.`));
       if (['accepted','delivered'].includes(task.status)) throw new Error(`${taskId} is already accepted; its checklist is final.`);
       const previous = parse(this.db.prepare('SELECT body FROM workflow_checklists WHERE task=?').get(taskId))?.items ?? [];
       const assigned = parse(this.db.prepare('SELECT body FROM workflow_tasks WHERE id=?').get(taskId)).checklist ?? [];
@@ -122,6 +137,9 @@ export class FactoryWorkflow {
       const body = { items: next, by: actor, updatedAt: this.clock() };
       this.db.prepare('INSERT INTO workflow_checklists VALUES(?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body').run(taskId, JSON.stringify(body));
       const summary = checklistSummary(next);
+      // Progress for the no-progress limit: more items done than ever before, so ticking one item off and on again does not count.
+      const limit = this.#limitState(taskId, false), best = limit ? limit.bestDone : checklistSummary(previous).done;
+      if (summary.done > best) { if (limit) this.#saveLimitState(taskId, { ...limit, bestDone: summary.done }); this.#progressed(taskId); }
       this.event('checklist_updated', taskId, task.assignee, { done: summary.done, total: summary.total, summary: summary.summary });
       this.control.event('task_progress', taskId, { done: summary.done, total: summary.total });
       return { taskId, checklist: { ...summary, updatedAt: body.updatedAt }, ...(kept.length ? { kept, note: 'Items given out with the task that you left out were kept with their last status; mark one cancelled instead of leaving it out.' } : {}) };
@@ -135,7 +153,7 @@ export class FactoryWorkflow {
   }
   claim(taskId, actor, { ttlMs = 300000 } = {}) {
     return this.control.transaction(() => {
-      const task = this.active(taskId); if (task.assignee !== actor) throw new Error('Only the assigned implementer may claim work.');
+      const task = this.active(taskId); if (task.assignee !== actor) throw new Error(this.#notOwner(task, actor, 'Only the assigned implementer may claim work.'));
       const existing = parse(this.db.prepare('SELECT body FROM workflow_leases WHERE task=?').get(taskId));
       let lease;
       if (task.coreStatus === 'running' && existing?.cellId === actor && existing.epoch === task.lease.epoch && existing.expires === task.lease.expires && existing.expires > this.clock()
@@ -157,7 +175,7 @@ export class FactoryWorkflow {
     const manifest = { schemaVersion: 1, taskId, submissionId, source, artifacts, summary, resolvedFindings: list(resolvedFindings).map(id), ...(contributions.length?{contributions}:{}) };
     const manifestRef = this.artifacts.putJSON(manifest).ref;
     return this.control.transaction(() => {
-      const task = this.active(taskId); if (actor !== task.assignee) throw new Error('Only the assigned implementer may submit.');
+      const task = this.active(taskId); if (actor !== task.assignee) throw new Error(this.#notOwner(task, actor, 'Only the assigned implementer may submit.'));
       const old = parse(this.db.prepare('SELECT body FROM workflow_candidates WHERE id=?').get(submissionId));
       if (old) { if (old.manifestRef !== manifestRef || old.taskId !== taskId) throw new Error('Submission identity conflicts.'); return old; }
       const children=this.listTasks().filter(child=>child.parentTask===taskId);
@@ -182,6 +200,7 @@ export class FactoryWorkflow {
       this.db.prepare('UPDATE workflow_tasks SET current=? WHERE id=?').run(submissionId, taskId);
       this.control.submit(lease, { artifactPath: this.artifacts.path(manifestRef) });
       this.event('candidate_submitted', taskId, task.reviewerId, { candidateId: submissionId, round, ...(progress ? { checklist: progress.summary, openItems: progress.open } : {}) });
+      this.#progressed(taskId);
       return candidate;
     });
   }
@@ -254,12 +273,15 @@ export class FactoryWorkflow {
       this.control.reviewTask(taskId, task.reviewerId, { accepted: Boolean(accepted), evidencePath: this.artifacts.path(receipt.ref) });
     }
     this.event(accepted ? 'candidate_accepted' : 'revision_required', taskId, task.assignee, { candidateId: task.candidate.id });
-    if (accepted) for (const dependent of this.listTasks().filter(t => t.dependencies.includes(taskId) && !t.waitingFor.length)) this.event('dependency_ready', dependent.taskId, dependent.assignee, { dependency: taskId });
+    if (accepted) for (const dependent of this.listTasks().filter(t => t.dependencies.includes(taskId) && !t.waitingFor.length)) {
+      this.event('dependency_ready', dependent.taskId, dependent.assignee, { dependency: taskId });
+      this.#restartClock(dependent.taskId);
+    }
     if(accepted && task.parentTask){const parent=this.getTask(task.parentTask);this.event('dependency_ready',parent.taskId,parent.assignee,{child:taskId,candidateRef:task.candidate.manifestRef});}
   }
   revise(taskId, actor) {
     return this.control.transaction(() => {
-      const task = this.active(taskId); if (actor !== task.assignee) throw new Error('Only the implementer can start a revision.');
+      const task = this.active(taskId); if (actor !== task.assignee) throw new Error(this.#notOwner(task, actor, 'Only the implementer can start a revision.'));
       this.control.reviseTask(taskId, this.control.task(taskId).candidate?.sha256);
       this.event('assignment_available', taskId, actor, { previousCandidate: task.candidate.id }); return this.getTask(taskId);
     });
@@ -274,6 +296,8 @@ export class FactoryWorkflow {
         // Revoke any outstanding implementer lease; a resumed worker must claim again.
         if (task.coreStatus === 'running') this.db.prepare('UPDATE tasks SET expires=0 WHERE id=?').run(taskId);
         this.event(paused ? 'interrupted' : 'resumed', taskId, task.assignee, {});
+        // A resumed task gets its limits afresh: a new stretch of work starts the count again.
+        if (!paused) this.#restartClock(taskId);
       }
       return this.getTask(taskId);
     });
@@ -285,6 +309,118 @@ export class FactoryWorkflow {
       contributions:candidate.contributions??[], ...(task.checklist ? { checklist: task.checklist } : {}),
       instructions: 'Inspect frozen bytes against the original requirements. Return findings; do not silently repair the candidate.'
         + (candidate.checklist ? ` Checklist at hand-in: ${candidate.checklist.summary}.${open.length ? ` Still open: ${open.join('; ')}.` : ''}` : '') };
+  }
+  /**
+   * One turn of `agentId` ended (any end: done, failed or stopped). For each task with `maxIdleTurns` that waits on
+   * this agent, a turn in which the agent made no progress on any of its tasks counts; at the limit the task is released.
+   * `turnId` makes a replayed report count once. Boards without limits write nothing.
+   */
+  recordTurn(agentId, { turnId } = {}) {
+    id(agentId);
+    if (turnId !== undefined && turnId !== null && (typeof turnId !== 'string' || !turnId || turnId.length > 200)) throw new TypeError('turnId is a short text that names the turn.');
+    const none = { agentId, counted: [], released: [] };
+    if (!this.#limitsInUse() || !this.db.prepare("SELECT 1 FROM cells WHERE id=? AND status='ready'").get(agentId)) return none;
+    return this.control.transaction(() => {
+      const state = this.#turnState(agentId);
+      if (turnId && state.recent.includes(turnId)) return { ...none, duplicate: true };
+      this.#saveTurnState(agentId, { turns: state.turns + 1, progressed: false, recent: turnId ? [...state.recent, turnId].slice(-50) : state.recent, lastTurnAt: this.clock() });
+      // Work on one task is not idleness on another: an agent that finishes its tasks one after the other is never stuck.
+      if (state.progressed) return { ...none, progressed: true };
+      const tasks = this.listTasks();
+      const waiting = new Set(this.nextActions(agentId, tasks).filter(action => action.action !== 'review').map(action => action.taskId));
+      const counted = [], released = [];
+      for (const task of tasks) {
+        if (task.assignee !== agentId || !task.maxIdleTurns || !waiting.has(task.taskId)) continue;
+        const limit = this.#limitState(task.taskId), idleTurns = limit.idleTurns + 1;
+        this.#saveLimitState(task.taskId, { ...limit, idleTurns });
+        counted.push({ taskId: task.taskId, idleTurns });
+        if (idleTurns >= task.maxIdleTurns) released.push(this.#release(task, 'no-progress',
+          `${idleTurns} turn${idleTurns === 1 ? '' : 's'} of ${agentId} in a row without a hand-in, a new child task or a further checklist item done`));
+      }
+      return { agentId, counted, released };
+    });
+  }
+  /**
+   * Releases every task whose `maxTaskMinutes` passed without an accepted hand-in. Hosts call it now and then (the
+   * cloud board every 30 seconds); it is cheap when nothing is due. A hand-in waiting for review is never released:
+   * if it comes back rejected after the limit, the task is released then. `now` is for callers with their own clock.
+   */
+  enforceLimits({ now = this.clock() } = {}) {
+    if (!Number.isSafeInteger(now)) throw new TypeError('now is a time in milliseconds.');
+    const due = this.db.prepare('SELECT s.task, s.body AS state, w.body AS spec FROM workflow_limit_state s JOIN workflow_tasks w ON w.id=s.task').all()
+      .filter(row => { const minutes = JSON.parse(row.spec).maxTaskMinutes; return minutes && JSON.parse(row.state).since + minutes * 60000 <= now; });
+    // A paused factory waits as a whole: nothing is released while it is paused.
+    if (!due.length || this.control.control().status !== 'active') return { released: [] };
+    return this.control.transaction(() => {
+      const released = [];
+      for (const { task: taskId } of due) {
+        const task = this.getTask(taskId), limit = this.#limitState(taskId);
+        if (!['ready', 'running', 'revision_required'].includes(task.status) || limit.since + task.maxTaskMinutes * 60000 > now) continue;
+        released.push(this.#release(task, 'time-limit', `no accepted hand-in ${minutesInWords(task.maxTaskMinutes)} after it was given to ${task.assignee}`, now));
+      }
+      return { released };
+    });
+  }
+  /** Takes a task from its owner, records why, and gives it to the next owner its releaseTo names, or to the supervisor (paused). */
+  #release(task, rule, reason, at = this.clock()) {
+    const from = task.assignee, previous = parse(this.db.prepare('SELECT body FROM workflow_owners WHERE task=?').get(task.taskId));
+    const releases = previous?.releases ?? [], original = parse(this.db.prepare('SELECT body FROM workflow_tasks WHERE id=?').get(task.taskId)).assignee;
+    const tried = new Set([original, from, ...releases.flatMap(release => [release.from, release.to])]);
+    const target = this.#releaseTarget(task, tried);
+    const release = { at, rule, reason, from, to: target?.assignee ?? 'supervisor' };
+    // The old owner's claim ends at once: it can no longer renew it or hand in, and a new owner can claim.
+    if (task.coreStatus === 'running') this.db.prepare('UPDATE tasks SET expires=0 WHERE id=?').run(task.taskId);
+    const owner = target ?? { assignee: from, reviewerId: task.reviewerId };
+    this.db.prepare('INSERT INTO workflow_owners VALUES(?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body')
+      .run(task.taskId, JSON.stringify({ assignee: owner.assignee, reviewerId: owner.reviewerId, since: at, releases: [...releases, release] }));
+    if (!target) this.db.prepare('UPDATE workflow_tasks SET paused=1 WHERE id=?').run(task.taskId);
+    const limit = this.#limitState(task.taskId);
+    this.#saveLimitState(task.taskId, { ...limit, since: at, idleTurns: 0 });
+    this.event('task_released', task.taskId, from, release);
+    if (target) this.event('assignment_available', task.taskId, target.assignee, { releasedFrom: from, rule, reason });
+    return { taskId: task.taskId, ...release };
+  }
+  #releaseTarget(task, tried) {
+    const rule = task.releaseTo ?? 'lead';
+    if (rule === 'supervisor') return null;
+    const usable = agent => agent !== 'root' && !tried.has(agent)
+      && Boolean(this.db.prepare("SELECT 1 FROM cells WHERE id=? AND status='ready' AND role IN ('developer','coordinator')").get(agent));
+    // 'lead': the owner's team lead. A lead's own task, or one its lead already had, goes to the supervisor.
+    const next = rule === 'lead'
+      ? [this.db.prepare("SELECT p.id FROM cells c JOIN cells p ON p.id=c.parent_id WHERE c.id=? AND p.role='coordinator'").get(task.assignee)?.id].find(agent => agent && usable(agent))
+      : rule.find(usable);
+    if (!next) return null;
+    // The new owner's team reviews: its one ready reviewer, as factory_assign picks it, or the current reviewer.
+    const cell = this.db.prepare('SELECT role,parent_id FROM cells WHERE id=?').get(next);
+    const reviewers = this.db.prepare("SELECT id FROM cells WHERE parent_id=? AND role='verifier' AND status='ready'").all(cell.role === 'coordinator' ? next : cell.parent_id);
+    return { assignee: next, reviewerId: reviewers.length === 1 ? reviewers[0].id : task.reviewerId };
+  }
+  #notOwner(task, actor, text) {
+    const release = (task.releases ?? []).findLast(item => item.from === actor);
+    return release ? `${task.taskId} was taken from you: ${release.reason}. It belongs to ${release.to === 'supervisor' ? 'the supervisor' : release.to} now.` : text;
+  }
+  #limitsInUse() { return Boolean(this.db.prepare('SELECT 1 FROM workflow_limit_state LIMIT 1').get()); }
+  #limitState(taskId, create = true) {
+    return parse(this.db.prepare('SELECT body FROM workflow_limit_state WHERE task=?').get(taskId)) ?? (create ? { since: this.clock(), idleTurns: 0, bestDone: 0 } : null);
+  }
+  #saveLimitState(taskId, state) {
+    this.db.prepare('INSERT INTO workflow_limit_state VALUES(?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body').run(taskId, JSON.stringify(state));
+  }
+  #restartClock(taskId) {
+    const limit = this.#limitState(taskId, false);
+    if (limit) this.#saveLimitState(taskId, { ...limit, since: this.clock(), idleTurns: 0 });
+  }
+  #turnState(agentId) { return parse(this.db.prepare('SELECT body FROM workflow_turns WHERE agent=?').get(agentId)) ?? { turns: 0, progressed: false, recent: [] }; }
+  #saveTurnState(agentId, state) {
+    this.db.prepare('INSERT INTO workflow_turns VALUES(?,?) ON CONFLICT(agent) DO UPDATE SET body=excluded.body').run(agentId, JSON.stringify(state));
+  }
+  /** A hand-in, a new child task or a further checklist item done: the task's idle count starts again, and its owner's turn counts as working. */
+  #progressed(taskId) {
+    if (!this.#limitsInUse()) return;
+    const limit = this.#limitState(taskId, false);
+    if (limit?.idleTurns) this.#saveLimitState(taskId, { ...limit, idleTurns: 0 });
+    const owner = this.getTask(taskId).assignee, state = this.#turnState(owner);
+    if (!state.progressed) this.#saveTurnState(owner, { ...state, progressed: true });
   }
   /** `tasks`: the board's task list when the caller has just read it, so it is not read a second time. */
   nextActions(actor, tasks = null) {

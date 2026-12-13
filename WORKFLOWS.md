@@ -47,6 +47,56 @@ The recommended agent operations are:
 * `factory_candidate_files`: list or read bounded ranges of the immutable files.
 * `factory_review`: exact candidate ID, boolean verdict, rationale and any findings.
 
+### Stop rules for long tasks
+
+A task can carry two optional limits, so a stuck owner does not hold a job for
+hours. Both are off unless `factory_assign` (or `createTask`) names them; a task
+without them keeps exactly the record and behavior it always had.
+
+* `maxTaskMinutes`: a time limit. A task with no accepted hand-in this many minutes
+  after it was given to its owner is taken from that owner. The clock starts when
+  the task could start (a task waiting for a dependency starts once the dependency is
+  accepted), starts again when a paused task is resumed and when the task moves to a
+  new owner, and runs while the owner's child tasks are open. A hand-in waiting for
+  its review is never taken away; if it comes back rejected after the limit, the
+  task is released then.
+* `maxIdleTurns`: a no-progress limit. After this many turns of its owner in a row
+  with no hand-in, no new child task and no further checklist item done (more items
+  done than ever before, so ticking one item off again does not count), the task is
+  taken from its owner. A turn counts only while the task waits on its owner (not
+  while a lead waits for its child tasks), and a turn in which the owner made
+  progress on any of its tasks does not count, so working through tasks one after
+  another is not idleness.
+* `releaseTo`: where a task a limit stops goes. `'lead'` (the default) gives it to
+  the owner's team lead; a lead's own task, or one its lead already had, goes to the
+  supervisor. `'supervisor'` pauses it until the supervisor decides. A list of agent
+  ids is tried in order, skipping anyone who already had the task, then the
+  supervisor. The new owner's team reviewer reviews it; a lead may name only its own
+  team.
+
+A release is recorded as a `task_released` event for the old owner (`rule`
+`time-limit` or `no-progress`, a plain `reason`, `from` and `to`) and an
+`assignment_available` event that wakes the new owner. The task lists its `releases`
+and its `limitState` (`since`, `idleTurns`, `dueAt`). The old owner's claim ends at
+once; a late hand-in, claim or progress report from it is refused with the reason.
+The stored task keeps its original assignment, so retrying the original
+`factory_assign` still finds it.
+
+Turns and time are counted where the agents run. The cloud board counts every
+finished native turn (done, failed or stopped) and its coordinator checks time limits
+every 30 seconds. A local worker counts each program run, and workers and the
+supervisor's `factory_wait` check time limits whenever they look at the board.
+`FactoryTeam` members report turns with `member.recordTurn()`, and `waitForWork` checks
+time limits while it waits. `FactoryWorkflow` offers `recordTurn(agentId, {turnId})`
+and `enforceLimits({now})` for other hosts.
+
+Progress is what the board can see. The `no-change` rule of `factory swarm stuck`
+(no changed file for many turns) does not fit a team board: a review, a check that
+work is already done on main or a piece of research reads code for many turns and
+changes no file, yet is healthy, while an agent can change files every turn without
+getting closer to a hand-in. A single turn that hangs never ends, so it never counts
+as idle; `maxTaskMinutes` is what frees its task.
+
 Review, executable verification and permission to publish remain separate. An
 unavailable verifier leaves its gate open and does not prevent unrelated tasks
 from progressing. A review-only decision is never reported as an objective pass.

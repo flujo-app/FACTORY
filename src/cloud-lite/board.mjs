@@ -186,8 +186,15 @@ export class CloudLiteBoard {
       turn_status=excluded.turn_status,failure=excluded.failure,updated=excluded.updated`)
       .run(actor.id, threadId, eventSequence, nextLifecycle, nextThreadStatus, nextTurnId, nextTurnStatus,
         nextFailure ? JSON.stringify(nextFailure) : null, Date.now());
+    // A finished turn (done, failed or stopped) counts for the no-progress limit of the agent's tasks.
+    if (event === 'turn.completed' && this.workflow) {
+      // A turn that cannot be counted must never keep the trace from being stored: the runtime would resend it forever.
+      try { this.workflow.recordTurn(actor.id, { turnId: turnId ?? `${threadId}:${eventSequence}` }); } catch { /* not counted */ }
+    }
     return { recorded: true };
   }
+  /** Releases the tasks whose time limit passed (maxTaskMinutes). The coordinator server calls it every 30 seconds. */
+  enforceLimits(options) { return this.workflow ? this.workflow.enforceLimits(options) : { released: [] }; }
   snapshot() { return { plan: JSON.parse(this.db.prepare('SELECT plan FROM cloud_lite_run WHERE id=1').get().plan),
     ...(this.workflow ? { workflows: this.workflow.listTasks(), workflowSequence: this.workflow.events({limit:1}).through } : {}),
     agents: this.inventory(), claims: this.db.prepare('SELECT * FROM cloud_lite_claims ORDER BY updated DESC').all().map(r => ({ ...r, details: JSON.parse(r.details) })),
@@ -199,7 +206,7 @@ export class CloudLiteBoard {
       return callWorkflowTool(this.workflow, actor.id === 'operator' ? 'root' : actor.id, name, args, {
         supervisor: actor.role === 'operator', authorize: task => {
           if (actor.role === 'operator') return;
-          for (const member of [task.assignee,task.reviewerId]) {
+          for (const member of [task.assignee,task.reviewerId,...(Array.isArray(task.releaseTo) ? task.releaseTo : [])]) {
             if (this.db.prepare('SELECT machine FROM cloud_lite_agents WHERE id=?').get(member)?.machine !== actor.machine) throw new Error('An orchestrator assigns only its own machine; the supervisor may coordinate cross-machine work.');
           }
         },

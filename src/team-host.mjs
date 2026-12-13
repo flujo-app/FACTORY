@@ -88,6 +88,18 @@ export class FactoryTeam {
     }
   }
 
+  /**
+   * Releases the tasks whose time limit (maxTaskMinutes) passed. Members waiting with waitForWork do this on their own
+   * every 30 seconds; call it yourself when nobody waits. `now` is for a clock of your own.
+   */
+  enforceLimits(options) {
+    const workflow = new FactoryWorkflow(this.database);
+    let result;
+    try { result = workflow.enforceLimits(options); } finally { workflow.close(); }
+    if (result.released.length) this.notify();
+    return result;
+  }
+
   /** Tell the feed that this process changed the board (member handles do this after every tool call). */
   notify() { this.#feed?.poke(); }
 
@@ -145,11 +157,26 @@ export class FactoryTeamMember {
   }
 
   /**
+   * Tells the board that one turn of this agent ended (done, failed or stopped), for the no-progress limit of its
+   * tasks (maxIdleTurns). Call it after every turn you run; `turnId` makes a retried report count once.
+   */
+  recordTurn({ turnId } = {}) {
+    const workflow = new FactoryWorkflow(this.#team.database);
+    let result;
+    try { result = workflow.recordTurn(this.agentId, { turnId }); } finally { workflow.close(); }
+    if (result.released.length) this.#team.notify();
+    return result;
+  }
+
+  /**
    * Waits, without using any AI, until this agent has something new to do (reason "work"), work it left undone is
    * offered again (reason "nudge", after `nudgeMs`, each time twice as late), or its team is finished (reason
    * "done"). Resolves at once when something new is already waiting. `signal` ends the wait (reason "aborted").
+   * While it waits, tasks past their time limit are released every `limitCheckMs`.
    */
-  waitForWork({ signal, nudgeMs = 60000 } = {}) {
+  waitForWork({ signal, nudgeMs = 60000, limitCheckMs = 30000 } = {}) {
+    const enforce = () => { try { this.#team.enforceLimits(); } catch { /* a passing lock: the next check tries again */ } };
+    enforce();
     const check = () => {
       const now = this.pending();
       if (now.done) return { reason: 'done', ...now };
@@ -161,9 +188,11 @@ export class FactoryTeamMember {
     const waiting = this.pending().actions.length > 0;
     return new Promise(resolveWait => {
       let timer = null, settled = false;
+      const limits = setInterval(enforce, limitCheckMs);
+      limits.unref?.();
       const finish = value => {
         if (settled) return; settled = true;
-        stop(); clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolveWait(value);
+        stop(); clearTimeout(timer); clearInterval(limits); signal?.removeEventListener('abort', onAbort); resolveWait(value);
       };
       const onAbort = () => finish({ reason: 'aborted', ...this.pending() });
       const stop = this.#team.subscribe(() => { try { const value = check(); if (value) finish(value); } catch { /* A passing lock: the next change looks again. */ } });
