@@ -41,8 +41,12 @@ const MESSAGE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 export { planIdentity };
 
 export class CloudLiteBoard {
-  constructor(database, { plan, credentials, operatorToken } = {}) {
+  constructor(database, options = {}) {
     this.control = new FactoryControl(database);
+    // A refused plan or credential closes the database again: an open file stays locked (on Windows it cannot be deleted).
+    try { this.#open(database, options); } catch (error) { this.control.close(); throw error; }
+  }
+  #open(database, { plan, credentials, operatorToken }) {
     this.db = this.control.db;
     this.operatorHash = operatorToken && hash(operatorToken);
     this.db.exec(`CREATE TABLE IF NOT EXISTS cloud_lite_agents(id TEXT PRIMARY KEY, machine TEXT NOT NULL, role TEXT NOT NULL, token_hash TEXT NOT NULL, session TEXT, status TEXT NOT NULL DEFAULT 'pending', updated INTEGER);
