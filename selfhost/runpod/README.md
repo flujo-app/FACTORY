@@ -83,8 +83,12 @@ changes, so hand the workers a fresh `endpoint`.
 | B300 288 GB | $8.99 | $6.94 |
 | B200 180 GB | $7.99 | $5.98 |
 | H200 141 GB | $5.29 | $3.59 |
+| RTX PRO 6000 96 GB (`RTX-PRO-6000`, Server Edition) | $2.69 | $1.69 |
+| RTX PRO 6000 96 GB (`RTX-PRO-6000-WK`, Workstation Edition) | $2.79 | $1.69 |
+| H100 PCIe 80 GB (`H100-PCIE`) | $2.89 | $1.99 |
+| H100 SXM 80 GB (`H100`) | $4.39 | $2.69 |
 
-RunPod list prices, read 2026-11-23 ([gpus.json](gpus.json)); at start FACTORY reads RunPod's live
+RunPod list prices, read from RunPod's live catalogue on 2026-12-12 ([gpus.json](gpus.json)); at start FACTORY reads RunPod's live
 prices when the key may. The weights disk is 110 GB: about $11 a month while running, $22 a month
 while stopped. `retire` ends that.
 
@@ -93,6 +97,7 @@ while stopped. `retire` ends that.
 | CLI | SDK (`deploy({...})`) | Meaning |
 |---|---|---|
 | `--gpu B300,B200` | `gpus: ['B300', 'B200']` | GPU types to try, in order |
+| `--gpu RTX-PRO-6000@community,RTX-PRO-6000` | `gpus: [{ gpu: 'RTX-PRO-6000', cloud: 'COMMUNITY' }, 'RTX-PRO-6000']` | a cloud for each GPU: here a community pod first, a secure one when no community GPU is free |
 | `--wait-gpu 60` | `waitForGpuMinutes: 60` | keep trying that long when no GPU is free |
 | `--community` | `cloud: 'COMMUNITY'` | RunPod's community cloud (machines of other hosts) instead of its own data centres |
 | `--volume-gb 150` | `volumeGb: 150` | size of the weights disk |

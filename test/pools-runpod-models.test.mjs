@@ -92,3 +92,19 @@ test('works under reconcile with the autoscaler: up at once, never zero while wo
   assert.throws(() => runpodModelsBackend({ models: [] }), /models/);
   await assert.rejects(burst.scaleTo(5), /n must be/);
 });
+
+test('deploy options asked at each start, and stopped replicas retired on request', async () => {
+  const models = ['pa', 'pb'].map(name => fakeModel(name));
+  let gpus = [{ gpu: 'RTX-PRO-6000', cloud: 'COMMUNITY' }, 'H100-PCIE'];
+  const pool = runpodModelsBackend({ models, keepStopped: 2, deploy: () => ({ profile: 'qwen4abl', gpus }) });
+  await pool.scaleTo(1); await pool.settle();
+  gpus = ['H100-PCIE'];
+  await pool.scaleTo(2); await pool.settle();
+  assert.deepEqual(models.map(m => m.calls[0][1].gpus), [[{ gpu: 'RTX-PRO-6000', cloud: 'COMMUNITY' }, 'H100-PCIE'], ['H100-PCIE']]);
+  await pool.scaleTo(0); await pool.settle();
+  assert.deepEqual(models.map(m => m.status().phase), ['stopped', 'stopped']);
+  assert.deepEqual(pool.retireStopped(status => status.phase === 'stopped'), ['r1', 'r2']);
+  await pool.settle();
+  assert.deepEqual(models.map(m => m.status().phase), ['retired', 'retired']);
+  assert.deepEqual(pool.retireStopped(() => true), [], 'nothing stopped is left');
+});

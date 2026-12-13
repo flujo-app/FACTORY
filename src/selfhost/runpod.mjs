@@ -36,6 +36,20 @@ const podName = (appName, index) => `${appName}-r${index + 1}`;
 const podOrigin = (id, port) => `https://${id}-${port}.proxy.runpod.net`;
 const short = value => String(value ?? '').replace(/[^\w .,:;()/'-]/g, ' ').slice(0, 200).trim();
 const base64 = value => Buffer.from(value).toString('base64');
+const GPU_NAME = /^[A-Z][A-Z0-9-]{1,15}$/;
+const placeKey = place => `${place.gpu}/${place.cloud}`;
+
+/**
+ * The GPU places to try, in order: each is a GPU name with its own cloud. `gpus` items are a name (the
+ * deploy's `cloud`) or { gpu, cloud }, so one list can say "PRO 6000 community, then PRO 6000 secure".
+ */
+export function runpodPlaces(gpus, cloud = 'SECURE') {
+  if (!Array.isArray(gpus) || !gpus.length || gpus.length > 8) return null;
+  const places = gpus.map(item => (typeof item === 'string' ? { gpu: item, cloud } : { gpu: item?.gpu, cloud: item?.cloud ?? cloud }));
+  if (!places.every(place => typeof place.gpu === 'string' && GPU_NAME.test(place.gpu) && CLOUDS.includes(place.cloud))) return null;
+  const seen = new Set();
+  return places.filter(place => !seen.has(placeKey(place)) && seen.add(placeKey(place)));
+}
 
 /** RunPod GPU types FACTORY can start, with list prices (selfhost/runpod/gpus.json). */
 export function runpodGpus() {
@@ -186,8 +200,8 @@ export class RunPodSelfHostedModel {
     throw uncertain();
   }
 
-  // The GPU types to try, in order, with RunPod's id and price; the live catalogue wins over the table.
-  async #gpuChoices(names, cloud, signal) {
+  // The GPU places to try, in order, with RunPod's id and the price in that place's cloud; the live catalogue wins over the table.
+  async #gpuChoices(places, signal) {
     const table = runpodGpus().gpus;
     let catalogue = null;
     try {
@@ -195,13 +209,19 @@ export class RunPodSelfHostedModel {
       const items = Array.isArray(data) ? data : data?.gpus;
       if (status === 200 && Array.isArray(items)) catalogue = items;
     } catch { catalogue = null; }
-    return names.map(name => {
+    return places.map(({ gpu: name, cloud }) => {
       const known = table[name];
       const live = catalogue?.find(item => item?.id === known.id) ?? catalogue?.find(item => item?.name === name);
       const price = Number(live?.price?.[cloud.toLowerCase()]);
-      return { gpu: name, id: typeof live?.id === 'string' && live.id ? live.id : known.id,
+      return { gpu: name, cloud, id: typeof live?.id === 'string' && live.id ? live.id : known.id,
         usdPerHour: price > 0 ? price : known.usdPerHour[cloud], priceSource: price > 0 ? 'catalogue' : 'table' };
     });
+  }
+
+  // The choice a pod was placed with (journals from before per-place clouds have no cloud on the pod).
+  #choiceOf(pod) {
+    const cloud = pod?.cloud ?? this.record.options?.cloud;
+    return this.record.gpus?.find(choice => choice.gpu === pod?.gpu && (choice.cloud ?? this.record.options?.cloud) === cloud);
   }
 
   /** Safe state: no key, URL, pod id or account. */
@@ -209,7 +229,8 @@ export class RunPodSelfHostedModel {
     const r = this.record, s = r?.settings;
     const phase = r?.phase ?? 'off';
     return { phase, ready: phase === 'ready' && !this.busy, busy: this.busy, cloud: 'runpod', profile: r?.profile ?? null, label: s?.label ?? null,
-      model: s?.model ?? null, gpu: s?.gpu ?? null, replicas: s?.replicas ?? null, endpoints: r?.endpoints?.length ?? 0, contextWindow: s?.contextWindow ?? null,
+      model: s?.model ?? null, gpu: s?.gpu ?? null, placement: s?.placement ?? r?.options?.cloud ?? null,
+      lastPlaced: r?.lastPlaced ?? null, replicas: s?.replicas ?? null, endpoints: r?.endpoints?.length ?? 0, contextWindow: s?.contextWindow ?? null,
       usdPerHourPerReplica: s?.usdPerHourPerReplica ?? null, scaledownMinutes: s?.scaledownMinutes ?? null,
       verified: Boolean(r?.verification && phase === 'ready'), cleanupVerified: r?.cleanupVerified === true,
       stoppedBy: phase === 'stopped' ? r?.stoppedBy ?? null : null, updatedAt: r?.updatedAt ?? null };
@@ -218,7 +239,9 @@ export class RunPodSelfHostedModel {
   /**
    * Start the model: new pods (or the stopped ones again) and, by default, verify that each serves
    * the expected model. GPUs are tried in order: `gpus`, else the profile's GPU and its
-   * `gpu_fallbacks`. With `waitForGpuMinutes`, a moment with no free GPU is waited out.
+   * `gpu_fallbacks`. Each item of `gpus` is a GPU name (in `cloud`) or { gpu, cloud }, so a list
+   * can try a community pod first and a secure one next. With `waitForGpuMinutes`, a moment with
+   * no free GPU is waited out.
    */
   async deploy({ profile = 'nemotron', overrides = {}, gpus, waitForGpuMinutes = 0, cloud = 'SECURE', volumeGb, diskGb = 60, networkVolumeId, dataCenterIds,
     signal, verify = true } = {}) {
@@ -227,9 +250,9 @@ export class RunPodSelfHostedModel {
     if (!/^[a-z][a-z0-9]{1,15}$/.test(profile) || !overrides || typeof overrides !== 'object' || Array.isArray(overrides)) throw notApplied('Select a profile and an overrides object.');
     const refused = Object.keys(overrides).filter(name => REFUSED_OVERRIDES[name]);
     if (refused.length) throw notApplied(`On RunPod these settings cannot be changed: ${refused.map(name => `${name} (${REFUSED_OVERRIDES[name]})`).join(', ')}.`);
-    if (gpus !== undefined && (!Array.isArray(gpus) || !gpus.length || gpus.length > 6 || !gpus.every(name => typeof name === 'string' && /^[A-Z][A-Z0-9-]{1,15}$/.test(name)))) throw notApplied('gpus must list GPU names such as B300.');
-    if (!Number.isSafeInteger(waitForGpuMinutes) || waitForGpuMinutes < 0 || waitForGpuMinutes > 24 * 60) throw notApplied('waitForGpuMinutes must be 0 to 1440.');
     if (!CLOUDS.includes(cloud)) throw notApplied(`cloud must be ${CLOUDS.join(' or ')}.`);
+    if (gpus !== undefined && !runpodPlaces(gpus, cloud)) throw notApplied(`gpus must list 1 to 8 GPU names such as B300, or { gpu, cloud } with cloud ${CLOUDS.join(' or ')}.`);
+    if (!Number.isSafeInteger(waitForGpuMinutes) || waitForGpuMinutes < 0 || waitForGpuMinutes > 24 * 60) throw notApplied('waitForGpuMinutes must be 0 to 1440.');
     if (volumeGb !== undefined && (!Number.isSafeInteger(volumeGb) || volumeGb < 20 || volumeGb > 4000)) throw notApplied('volumeGb must be 20 to 4000.');
     if (!Number.isSafeInteger(diskGb) || diskGb < 20 || diskGb > 1000) throw notApplied('diskGb must be 20 to 1000.');
     if (networkVolumeId !== undefined && !POD_ID.test(networkVolumeId)) throw notApplied('networkVolumeId must be a RunPod volume id.');
@@ -257,9 +280,10 @@ export class RunPodSelfHostedModel {
         const endpoints = this.record.pods.map(pod => podOrigin(pod.id, this.record.launch.port));
         if (endpoints.some(origin => !runpodEndpointOrigin(origin))) throw uncertain();
         const used = [...new Set(this.record.pods.map(pod => pod.gpu))];
-        const price = Math.max(...this.record.pods.map(pod => this.record.gpus.find(choice => choice.gpu === pod.gpu)?.usdPerHour ?? 0));
+        const clouds = [...new Set(this.record.pods.map(pod => pod.cloud ?? this.record.options.cloud))];
+        const price = Math.max(...this.record.pods.map(pod => this.#choiceOf(pod)?.usdPerHour ?? 0));
         this.#save({ ...this.record, phase: 'unverified', endpoints, deployedAt: new Date(this.clock()).toISOString(),
-          settings: { ...this.record.settings, gpu: used.join(', '), usdPerHourPerReplica: Math.round(price * this.record.settings.gpuCount * 100) / 100 } });
+          settings: { ...this.record.settings, gpu: used.join(', '), placement: clouds.join(', '), usdPerHourPerReplica: Math.round(price * this.record.settings.gpuCount * 100) / 100 } });
       } catch (error) {
         if (error?.outcome === 'not_applied') await this.#undoPlacement(redeploy, signal);
         else this.#save({ ...this.record, phase: 'unknown' });
@@ -275,14 +299,15 @@ export class RunPodSelfHostedModel {
     this.#save({ version: 1, cloud: 'runpod', attemptId: randomUUID(), appName, profile, overrides, phase: 'prepared', createdAt: new Date(this.clock()).toISOString() });
     try {
       const listed = JSON.parse(readFileSync(join(SELFHOST_MODAL_DIR, 'profiles', `${profile}.json`), 'utf8'));
-      const names = [...new Set(gpus ?? (overrides.gpu ? [overrides.gpu] : [listed.gpu, ...(listed.gpu_fallbacks ?? [])]))];
+      const places = runpodPlaces(gpus ?? (overrides.gpu ? [overrides.gpu] : [listed.gpu, ...(listed.gpu_fallbacks ?? [])]), cloud);
+      const names = [...new Set(places.map(place => place.gpu))];
       const table = runpodGpus().gpus;
       const unknown = names.filter(name => !table[name]);
       if (unknown.length) throw notApplied(`RunPod GPUs here are ${Object.keys(table).join(', ')}; ${unknown.map(short).join(', ')} ${unknown.length > 1 ? 'are' : 'is'} not among them.`);
-      const described = [];
+      const byGpu = new Map();
       // A RunPod GPU name may size the model as another of the same memory (H100-PCIE as H100).
-      for (const gpu of names) described.push({ gpu, ...await this.#describe({ appName, profile, overrides: { ...overrides, gpu: table[gpu].settingsAs ?? gpu } }, signal) });
-      const fitting = described.filter(item => item.settings.estimateGib?.fits === true);
+      for (const gpu of names) byGpu.set(gpu, await this.#describe({ appName, profile, overrides: { ...overrides, gpu: table[gpu].settingsAs ?? gpu } }, signal));
+      const fitting = places.map(place => ({ ...place, ...byGpu.get(place.gpu) })).filter(item => item.settings.estimateGib?.fits === true);
       if (!fitting.length) throw notApplied('The model does not fit any of the selected GPUs.');
       const s = fitting[0].settings;
       if (!OFFICIAL_IMAGE.test(s.image ?? '')) throw notApplied('RunPod runs the official vLLM image pinned by digest (vllm/vllm-openai@sha256:...); set it with the image override.');
@@ -290,7 +315,7 @@ export class RunPodSelfHostedModel {
         throw notApplied('The model settings could not be confirmed.');
       }
       const account = fingerprint(this.#accountKey());
-      const choices = await this.#gpuChoices(fitting.map(item => item.gpu), cloud, signal);
+      const choices = await this.#gpuChoices(fitting.map(item => ({ gpu: item.gpu, cloud: item.cloud })), signal);
       const launch = { version: 1, argv: s.vllmCommand, env: s.env ?? {}, inputModalities: s.inputModalities, port: s.port,
         idleMinutes: s.scaledownMinutes, startupMinutes: s.startupTimeoutMinutes };
       await this.store.set(this.keyName, randomBytes(48).toString('base64url'));
@@ -298,7 +323,7 @@ export class RunPodSelfHostedModel {
       this.#save({ ...this.record, account, hints: fitting[0].hints ?? {}, gpus: choices, launch, image: s.image, pods: [], needsHfToken: Boolean(listed.hf_secret),
         options: { cloud, diskGb, volumeGb: networkVolumeId ? null : volumeGb ?? Math.ceil((s.weightsGib + 40) / 10) * 10,
           networkVolumeId: networkVolumeId ?? null, dataCenterIds: dataCenterIds ?? null, waitForGpuMinutes },
-        settings: { label: s.label, model: s.model, gpu: choices[0].gpu, gpuCount: s.gpuCount, replicas: s.replicas, contextWindow: s.contextWindow,
+        settings: { label: s.label, model: s.model, gpu: choices[0].gpu, placement: choices[0].cloud, gpuCount: s.gpuCount, replicas: s.replicas, contextWindow: s.contextWindow,
           usdPerHourPerReplica: Math.round(choices[0].usdPerHour * s.gpuCount * 100) / 100, scaledownMinutes: s.scaledownMinutes,
           startupTimeoutMinutes: s.startupTimeoutMinutes, variant: s.variant ?? null } });
       if (signal?.aborted) throw notApplied('Deployment was cancelled before remote work started.');
@@ -338,13 +363,19 @@ export class RunPodSelfHostedModel {
     for (;;) {
       const busy = [];
       for (const choice of gpus) {
-        const body = runpodPodRequest({ name, gpuId: choice.id, gpuCount: settings.gpuCount, image: this.record.image, launch, key, cloud: options.cloud,
+        const cloud = choice.cloud ?? options.cloud;
+        const body = runpodPodRequest({ name, gpuId: choice.id, gpuCount: settings.gpuCount, image: this.record.image, launch, key, cloud,
           diskGb: options.diskGb, volumeGb: options.volumeGb, networkVolumeId: options.networkVolumeId ?? undefined, dataCenterIds: options.dataCenterIds ?? undefined, hfToken });
         if (JSON.stringify(body).length > MAX_BODY) throw notApplied('The pod request is too large for RunPod.');
         // Journaled first: if the answer is lost, retire finds the pod by its name.
-        this.#setPod(index, { name, id: null, gpu: choice.gpu, creating: true });
+        this.#setPod(index, { name, id: null, gpu: choice.gpu, cloud, creating: true });
         const created = await this.#api('POST', '/pods', { body, signal });
-        if (created.status === 201 && POD_ID.test(created.data?.id ?? '')) { this.#setPod(index, { name, id: created.data.id, gpu: choice.gpu }); return; }
+        if (created.status === 201 && POD_ID.test(created.data?.id ?? '')) {
+          this.#setPod(index, { name, id: created.data.id, gpu: choice.gpu, cloud });
+          // Kept through later saves, so a caller can tell which place a pod that then failed was on.
+          this.#save({ ...this.record, lastPlaced: { gpu: choice.gpu, cloud, at: new Date(this.clock()).toISOString() } });
+          return;
+        }
         if (![400, 401, 402, 403, 409, 422].includes(created.status)) throw uncertain();
         // Refused: no pod was created.
         this.#setPod(index, null);
@@ -353,7 +384,7 @@ export class RunPodSelfHostedModel {
         // An account limit (GPU concurrency, hourly spend): retrying does not help until something stops or the limit rises.
         if (created.status === 409) throw notApplied(`RunPod refused the pod at an account limit (${short(created.data?.code) || 'no code given'}): ${short(created.data?.detail) || 'no reason given'}.`);
         if (created.status === 422) throw notApplied(`RunPod refused the pod settings: ${short(created.data?.detail ?? created.data?.message) || 'no reason given'}.`);
-        busy.push(choice.gpu);
+        busy.push(cloud === 'COMMUNITY' ? `${choice.gpu} (community)` : choice.gpu);
       }
       if (this.clock() >= deadline) throw notApplied(`No ${busy.join(', ')} GPU is free on RunPod right now. Try again later, or wait for one with waitForGpuMinutes.`);
       await pause(Math.min(this.gpuRetryMs, Math.max(1, deadline - this.clock())), signal);

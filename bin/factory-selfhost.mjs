@@ -25,6 +25,7 @@ uses the key in RUNPOD_API_KEY and any Python 3.10+ (it builds the same server s
 Modal only: --prefetch (CPU weight download before the deployment). The default profile is qwen.
 RunPod only (the default profile is nemotron):
   --gpu B300,B200,H200   GPU types to try in order (default: the profile's GPU and its fallbacks)
+                         NAME@community or NAME@secure sets that GPU's cloud, e.g. RTX-PRO-6000@community,RTX-PRO-6000
   --wait-gpu <minutes>   keep trying that long when no GPU is free (default 0)
   --community            RunPod's community cloud instead of its secure cloud
   --volume-gb <n>        disk for the weights (default: weights + 40 GB)
@@ -101,7 +102,9 @@ async function main() {
     }
     if (values.prefetch) throw new Error('--prefetch is for Modal; a RunPod pod downloads the weights to its own disk when it first starts.');
     return print(await model.deploy({ profile: values.profile ?? 'nemotron', overrides, verify, signal,
-      ...(values.gpu ? { gpus: values.gpu.split(',').map(name => name.trim()).filter(Boolean) } : {}),
+      // NAME@community or NAME@secure picks that GPU's cloud; a bare NAME uses --community or the secure cloud.
+      ...(values.gpu ? { gpus: values.gpu.split(',').map(name => name.trim()).filter(Boolean)
+        .map(name => (name.includes('@') ? { gpu: name.split('@')[0], cloud: name.split('@')[1].toUpperCase() } : name)) } : {}),
       ...(values['wait-gpu'] ? { waitForGpuMinutes: whole('wait-gpu', values['wait-gpu']) } : {}),
       ...(values.community ? { cloud: 'COMMUNITY' } : {}),
       ...(values['volume-gb'] ? { volumeGb: whole('volume-gb', values['volume-gb']) } : {}),
