@@ -98,6 +98,34 @@ changes no file, yet is healthy, while an agent can change files every turn with
 getting closer to a hand-in. A single turn that hangs never ends, so it never counts
 as idle; `maxTaskMinutes` is what frees its task.
 
+### Plan large jobs in parts
+
+A job far too large for one run is planned in parts with `flujo-factory/work-parts`,
+independent of what a part contains. It cuts a large dependency graph into parts of
+a limited size (circles stay together when they fit, widely used nodes go into
+foundation parts first, the rest is grouped by size-constrained label propagation,
+Meyerhenke, Sanders and Schulz 2014), orders them in waves, keeps a `PartLedger` with one atomically written file per part and
+resumable stages, marks parts for a new check when something they read changes, and
+shares one budget (`shareFor`, `ledgerShare`). Greenswarm plans jobs of up to
+500,000 objects with them.
+
+```js
+import { partition, waves, PartLedger, fileLedgerStore, ledgerShare } from 'flujo-factory/work-parts';
+
+const graph = { off, adj };                      // who needs whom, as compressed rows
+const cut = partition(graph, { maxObjects: 400 });
+const order = waves(graph, cut.partOf, cut.count, cut.foundation);
+const ledger = PartLedger.create(fileLedgerStore('/private/job/parts'), {
+  stages: ['prepared', 'built', 'checked'],
+  parts: Array.from({ length: cut.count }, (_, p) => ({ id: `p${p + 1}`, wave: order.wave[p] })),
+});
+for (const id of ledger.ready()) {
+  const { share, refused } = ledgerShare(ledger, { usd: 50 }, { slots: 3 });
+  if (refused) break;
+  ledger.start(id, { inputs: ledger.inputsOf(id), reserve: share });
+}
+```
+
 Review, executable verification and permission to publish remain separate. An
 unavailable verifier leaves its gate open and does not prevent unrelated tasks
 from progressing. A review-only decision is never reported as an objective pass.
