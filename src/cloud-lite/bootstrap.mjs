@@ -2,8 +2,8 @@
 // 2.1.311 ran Claude Fable 5.2 but reported it as an unrecognized model; 2.1.323 (stable on 2026-11-23) knows it.
 const CLAUDE_CODE_VERSION = '2.1.323';
 const CLAUDE_CODE_LINUX_X64_SHA256 = '604d29a6869409106b6a1110bdadcc8b72e8654a5a865d23258f938a696e348e';
-const FLUJO_VERSION = '3.48.3';
-const FLUJO_SHA256 = '09e954ec5b15e30748c28576b2c0bbe3d4f5cdc34afbbbc139d92759474b6b98';
+const FLUJO_VERSION = '3.49.9';
+const FLUJO_SHA256 = '2b3fe0fd434611454dfe32ae11914dae284f9fca47e8eae36e56b7a5526f3283';
 const programInstall = {
   codex: {
     folder: '/data/codex', packages: '', home: 'CODEX_HOME=/data/codex',
