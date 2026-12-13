@@ -2,8 +2,11 @@ import { createServer } from 'node:http';
 import { CloudLiteBoard } from './board.mjs';
 import { redact, hash } from './protocol.mjs';
 
-export async function startCloudLiteCoordinator({ database, plan, credentials, operatorToken, auth, githubToken, port = 8080, host = '::' }) {
+export async function startCloudLiteCoordinator({ database, plan, credentials, operatorToken, auth, githubToken, port = 8080, host = '::', limitCheckMs = 30000 }) {
   const board = new CloudLiteBoard(database, { plan, credentials, operatorToken });
+  // Tasks with a time limit (maxTaskMinutes) are released when it passes, whether or not anyone is calling the board.
+  const limitTimer = board.workflow ? setInterval(() => { try { board.enforceLimits(); } catch { /* the next check tries again */ } }, limitCheckMs) : null;
+  limitTimer?.unref?.();
   let currentAuth = auth; let refreshRequested = false;
   const server = createServer(async (request, response) => {
     response.setHeader('Cache-Control', 'no-store'); response.setHeader('Content-Type', 'application/json');
@@ -156,6 +159,6 @@ export async function startCloudLiteCoordinator({ database, plan, credentials, o
       send(error.code === 'AUTH' ? 401 : 400, { error: redact(error.message, [operatorToken, currentAuth.accessToken, githubToken, ...Object.values(credentials)]) });
     }
   });
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
-  return { board, server, close: () => new Promise(resolve => server.close(() => { board.close(); resolve(); })) };
+  await new Promise((resolve, reject) => { server.once('error', error => { clearInterval(limitTimer); reject(error); }); server.listen(port, host, resolve); });
+  return { board, server, close: () => new Promise(resolve => { clearInterval(limitTimer); server.close(() => { board.close(); resolve(); }); }) };
 }

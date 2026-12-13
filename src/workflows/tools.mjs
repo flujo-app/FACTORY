@@ -21,6 +21,9 @@ export const workflowTools = [
   ['factory_assign', 'Assign a generic task to your team. The SDK selects its one independent reviewer. Keep the original goal as a parent task and integrate accepted child outputs into its final candidate.', {
     taskId:{type:'string'}, assignee:{type:'string'}, problem:{type:'string'}, acceptance:{type:'string'}, baseline:{type:'string'}, parentTask:{type:'string',description:'The task this one is part of. A parent can be handed in only after all its child tasks are accepted, and its owner is woken then to integrate them.'}, dependencies:{type:'array',items:{type:'string'}}, gates:{type:'array',items:gateSchema}, verificationPolicy:verificationPolicySchema,
     checklist:{type:'array',maxItems:100,items:{type:'string'},description:'Optional short items its owner ticks off with factory_task_progress, for example the parts of what counts as done. The reviewer sees which are still open at hand-in.'},
+    maxTaskMinutes:{type:'integer',minimum:1,maximum:43200,description:'Optional time limit. With no accepted hand-in this many minutes after the task was given to its owner (and could start), it is taken from the owner and goes where releaseTo says.'},
+    maxIdleTurns:{type:'integer',minimum:1,maximum:10000,description:'Optional no-progress limit. After this many turns of its owner in a row with no hand-in, no new child task and no further checklist item done, it is taken from the owner and goes where releaseTo says.'},
+    releaseTo:{anyOf:[{type:'string',enum:['lead','supervisor']},{type:'array',minItems:1,maxItems:20,items:{type:'string'}}],description:"Where a task a limit stops goes: 'lead' (the default: the owner's team lead; a lead's own task goes to the supervisor), 'supervisor' (paused until the supervisor decides) or agent ids tried in order, then the supervisor."},
   }],
   ['factory_task_progress', 'Report the progress of a task you own: send its whole checklist each time, every item with its status (pending, in_progress, done or cancelled). Items given out with the task stay on the list; mark one cancelled rather than leaving it out. The supervisor, the observatory and the reviewer see "3 of 5 done", and items still open are listed when you hand in.', {
     taskId:{type:'string'}, items:{type:'array',minItems:1,maxItems:100,items:{type:'object',required:['content','status'],additionalProperties:false,properties:{content:{type:'string'},status:{type:'string',enum:['pending','in_progress','done','cancelled']}}}},
@@ -64,6 +67,11 @@ export function callWorkflowTool(workflow, actor, name, args = {}, { supervisor 
     const team=assigned.role==='coordinator'?args.assignee:assigned.parent_id;
     // A lead assigns to its own team, or to a lead directly below it (whose own reviewer then reviews).
     if(!supervisor && team!==actor && !(assigned.role==='coordinator' && assigned.parent_id===actor))throw new Error('Assign only your own team.');
+    // A task a limit stops may go on only to agents its lead could assign it to.
+    for(const member of !supervisor && Array.isArray(args.releaseTo)?args.releaseTo:[]){
+      const next=workflow.db.prepare('SELECT parent_id,role FROM cells WHERE id=?').get(member);
+      if(!next||(next.role==='coordinator'?member:next.parent_id)!==actor&&!(next.role==='coordinator'&&next.parent_id===actor))throw new Error(`releaseTo may name only your own team; ${member} is not in it.`);
+    }
     const reviewers=workflow.db.prepare("SELECT id FROM cells WHERE parent_id=? AND role='verifier' AND status='ready'").all(team);
     if(reviewers.length!==1)throw new Error('A team must have exactly one independent reviewer.');
     const input={...args,reviewerId:reviewers[0].id};authorize(input);return workflow.createTask(input);

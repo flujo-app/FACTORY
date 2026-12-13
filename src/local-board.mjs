@@ -134,6 +134,13 @@ function boardExtras(database) {
   });
 }
 
+/** Releases the tasks whose time limit passed, so the supervisor never watches a task past its limit. */
+function enforceLimits(database) {
+  withControl(database, control => {
+    if (control.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_limit_state'").get()) new FactoryWorkflow(database, { control }).enforceLimits();
+  });
+}
+
 /**
  * One connection to a local board, bound to `actor` (root by default): its tools, its instructions, and `call`, which
  * runs a tool with the same checks as factory-mcp. `cwd` is the agent's folder (relative paths and hand-ins are read
@@ -147,6 +154,7 @@ export function localBoard(database, { actor = 'root', allowedScopes = ['develop
   const team = workers ?? new LocalWorkers(board, { env });
   const workflowTool = (name, args) => callLocalWorkflowTool(board, name, args, { actor, allowedScopes, cwd });
   async function teamNow() {
+    enforceLimits(board);
     const { tasks } = await callLocalWorkflowTool(board, 'factory_workflow', { action: 'list' }, { actor: 'root', allowedScopes, cwd });
     const { unread, total } = boardExtras(board);
     return {
