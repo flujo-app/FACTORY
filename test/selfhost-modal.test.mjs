@@ -27,7 +27,7 @@ function fixture({ deployError, describeError, holdDescribe, workspace = 'fixtur
         const nemotron = request.profile === 'nemotron';
         return { code: 0, stdout: `noise\n${JSON.stringify({ settings: { appName, profile: request.profile, label: nemotron ? 'Nemotron on B300' : 'Qwen on H100',
           model: nemotron ? 'nemotron-3.5-super-vl' : 'qwen3.8-27b', gpu: nemotron ? 'B300' : 'H100', replicas: request.overrides.replicas ?? 1,
-          contextWindow: 262144, usdPerHourPerReplica: nemotron ? 8.43 : 4.84, scaledownMinutes: 10, startupTimeoutMinutes: 40 }, hints: { compact_tokens: 80000 } })}` };
+          contextWindow: 262144, usdPerHourPerReplica: nemotron ? 8.43 : 4.84, scaledownMinutes: 10, startupTimeoutMinutes: 40 }, hints: { compact_tokens: 80000, efforts: nemotron ? ['low', 'medium', 'high'] : ['low', 'medium', 'xhigh'] } })}` };
       }
       if (request.action === 'deploy') {
         if (deployError) return { code: 1, stdout: JSON.stringify({ error: deployError }) };
@@ -129,6 +129,9 @@ test('deploy, verify, describe, stop, redeploy and retire touch only the owned r
   const provider = f.model.endpoint();
   assert.deepEqual(provider.baseUrls, [`https://fixture--${f.appName()}-serve.modal.run/v1`, `https://fixture--${f.appName()}-serve-b.modal.run/v1`]);
   assert.equal(provider.envKey, 'FACTORY_SELFHOSTED_MODEL_KEY'); assert.equal(provider.autoCompactTokenLimit, 80000);
+  // The profile's accepted efforts travel with the description, so a fleet plan with another effort is refused.
+  assert.deepEqual(provider.efforts, ['low', 'medium', 'xhigh']);
+  assert.throws(() => validateCloudLitePlan({ runId: 'selfhost-run', app: 'selfhost-app', goal: 'x', modelProvider: provider, reasoningEffort: 'high' }), /accepts the reasoning efforts low, medium, xhigh/);
   assert.equal(validateCloudLitePlan({ runId: 'selfhost-run', app: 'selfhost-app', goal: 'x', modelProvider: provider }).modelProvider.model, 'qwen3.8-27b');
   assert.match(codexProviderConfig(provider, { index: 1 }), /serve-b\.modal\.run\/v1/);
   assert.match(claudeProviderEnvironment(provider, { key }).ANTHROPIC_BASE_URL, /-serve\.modal\.run$/);

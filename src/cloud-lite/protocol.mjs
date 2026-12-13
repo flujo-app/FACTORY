@@ -34,11 +34,17 @@ export function validateCloudLitePlan(input) {
   if(plan.shutdown){
     if(!plan.collection || typeof plan.shutdown.deadlineUtc!=='string' || !Number.isFinite(Date.parse(plan.shutdown.deadlineUtc)))throw new TypeError('Automatic deadline shutdown requires evidence collection and an explicit UTC deadline.');
   }
+  if (plan.reasoningEffort !== undefined && !REASONING_EFFORT.test(plan.reasoningEffort ?? '')) throw new TypeError('reasoningEffort must be one short lowercase word, such as low, medium, high or xhigh.');
   if (plan.modelProvider !== undefined) {
     validateModelProvider(plan.modelProvider);
     // Codex talks to custom providers through the Responses API, Claude Code through the Messages API.
     requireFleetApi(plan.modelProvider, plan.workerProgram ?? 'codex');
     if (['claude', 'flujo'].includes(plan.workerProgram) && !plan.modelProvider.model && !input.model) throw new TypeError('Select the served model name.');
+    // A served model may accept only some efforts (vLLM answers 400 to the others). FLUJO workers do not send one.
+    const efforts = plan.modelProvider.efforts;
+    if (efforts && plan.workerProgram !== 'flujo' && plan.reasoningEffort !== undefined && !efforts.includes(plan.reasoningEffort)) {
+      throw new TypeError(`The model accepts the reasoning efforts ${efforts.join(', ')}; choose one of them instead of ${plan.reasoningEffort}.`);
+    }
   }
   if (plan.flujo !== undefined && plan.workerProgram !== 'flujo') throw new TypeError('The flujo settings belong to FLUJO worker plans.');
   if (plan.workerProgram === 'flujo') {
@@ -63,6 +69,22 @@ export function validateCloudLitePlan(input) {
     if (prepare.timeoutMs !== undefined && (!Number.isSafeInteger(prepare.timeoutMs) || prepare.timeoutMs < 1000)) throw new TypeError('prepare.timeoutMs must be at least 1000.');
   }
   return plan;
+}
+const REASONING_EFFORT = /^[a-z]{1,20}$/;
+/** The plan settings a running fleet may change without a new run (see FactoryCloudLiteFleet.updatePlan). */
+export const PLAN_UPDATES = Object.freeze(['reasoningEffort', 'modelProvider']);
+const canonical = value => Array.isArray(value) ? value.map(canonical)
+  : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+/**
+ * What makes a fleet the same fleet across restarts. Two settings are not part of it: a model provider's endpoint
+ * (a fleet may move to another endpoint serving the same model: a shared pool, more replicas, a new address), so only
+ * the served model's name counts, and the reasoning effort, which each turn sends anew. Key order does not count.
+ */
+export function planIdentity(plan) {
+  if (!plan || typeof plan !== 'object') return plan;
+  const { reasoningEffort, ...identity } = plan;
+  if (identity.modelProvider) identity.modelProvider = { model: identity.modelProvider.model };
+  return canonical(identity);
 }
 export const CODEX_SANDBOXES = ['danger-full-access', 'workspace-write', 'read-only'];
 /** The bundled tool servers a FLUJO worker may use. The FLUJO control server stays off: it can install and edit flows. */

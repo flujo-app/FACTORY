@@ -1,5 +1,5 @@
 import { FactoryControl } from '../control.mjs';
-import { agentInventory, canMessage, hash, redact } from './protocol.mjs';
+import { agentInventory, canMessage, hash, planIdentity, redact } from './protocol.mjs';
 import { FactoryWorkflow } from '../workflows/engine.mjs';
 import { callWorkflowTool, workflowTools } from '../workflows/tools.mjs';
 
@@ -38,15 +38,7 @@ export function taskStatus(value) {
 const RESOURCE = /^(task|pr|issue|review):[\w./:-]+$/;
 const MESSAGE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 
-/**
- * What makes a fleet the same fleet across restarts. A model provider's endpoint is not part of it: a fleet may
- * move to another endpoint serving the same model (a shared pool, more replicas, a new address), so only the
- * served model's name counts.
- */
-export function planIdentity(plan) {
-  if (!plan?.modelProvider) return plan;
-  return { ...plan, modelProvider: { model: plan.modelProvider.model } };
-}
+export { planIdentity };
 
 export class CloudLiteBoard {
   constructor(database, { plan, credentials, operatorToken } = {}) {
@@ -68,7 +60,8 @@ export class CloudLiteBoard {
       const previous = this.db.prepare('SELECT plan, digest FROM cloud_lite_run WHERE id=1').get();
       if (previous && previous.digest !== hash(plan)) {
         if (hash(planIdentity(JSON.parse(previous.plan))) !== hash(planIdentity(plan))) throw new Error('Existing fleet plan differs; recovery must retain original identities.');
-        // Only the model's endpoint moved (another address, more replicas, a new key): same fleet, new endpoint.
+        // Only the model's endpoint (another address, more replicas, a new key) or the reasoning effort changed:
+        // same fleet, same tasks and credentials, new settings.
         this.db.prepare('UPDATE cloud_lite_run SET plan=?, digest=? WHERE id=1').run(JSON.stringify(plan), hash(plan));
       }
       this.db.prepare('INSERT OR IGNORE INTO cloud_lite_run VALUES(1,?,?)').run(JSON.stringify(plan), hash(plan));

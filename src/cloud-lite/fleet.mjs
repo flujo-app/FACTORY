@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync, existsSync, openSync, fsyncSync, closeSync, readSync, ftruncateSync, writeSync } from 'node:fs';
 import { join, resolve, isAbsolute } from 'node:path';
-import { secret, hash, agentInventory, validateCloudLitePlan, machineConfig, redact } from './protocol.mjs';
+import { secret, hash, agentInventory, validateCloudLitePlan, machineConfig, redact, planIdentity, PLAN_UPDATES } from './protocol.mjs';
 import { CodexRpc } from './rpc.mjs';
 import { cloudLiteBootstrap } from './bootstrap.mjs';
 import { loadFlujoCloudInfrastructure } from './upstream.mjs';
@@ -120,6 +120,24 @@ const FILE_CALLS = new Set(['open', 'read', 'write', 'fsync', 'close', 'rename',
 const BUSY = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const fileError = error => typeof error?.path === 'string' && FILE_CALLS.has(error.syscall) && BUSY.has(error.code);
 const BUSY_ROUNDS = 3;
+// Machine states in which a machine is running or on its way there; an update brings it back to running.
+const RUNNING = new Set(['started', 'starting', 'replacing', 'updating']);
+
+/** The keys a plan needs on its machines, checked before anything is created or staged. */
+function requireFleetKeys(plan, auth, { githubToken, deployKey, providerKey }) {
+  // A self-hosted model provider replaces the subscription broker; a read-only
+  // SSH deploy key can replace the GitHub token for repository access.
+  const providerMode = Boolean(plan?.modelProvider);
+  if (plan.repository && !githubToken && !deployKey || !providerMode && !auth) throw new TypeError('Select a subscription auth broker (or a model provider) and, for Git tasks, a GitHub credential or deploy key.');
+  if (providerMode && (typeof providerKey !== 'string' || providerKey.length < 8)) throw new TypeError('A model provider needs its API key.');
+  if (!providerMode && auth.program && auth.program !== (plan.workerProgram ?? 'codex')) throw new TypeError(`A ${auth.program} subscription broker cannot serve ${plan.workerProgram ?? 'codex'} workers.`);
+  if (deployKey !== undefined && (!plan.repository || typeof deployKey !== 'string' || !/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(deployKey))) throw new TypeError('A deploy key must be a private SSH key for the plan repository.');
+}
+
+/** What every machine reads at start from the staged FACTORY_CLOUD_BOOTSTRAP_B64 secret: the plan, credentials and keys. */
+function bootSettings({ plan, credentials, operatorToken, initialAuth, githubToken, evidenceTokens, deployKey, providerKey, mcpSecrets }) {
+  return Buffer.from(JSON.stringify({ plan, credentials, operatorToken, initialAuth, githubToken, evidenceTokens, deployKey, providerKey, ...(Object.keys(mcpSecrets).length ? { mcpSecrets } : {}) })).toString('base64');
+}
 
 /** Only this native host owns managed refresh; remote harnesses receive external access tokens. */
 export class CodexSubscriptionBroker {
@@ -210,17 +228,22 @@ export class FactoryCloudLiteFleet {
       this.save(); this.event('provider.unknown', { key, error: this.state.operations[key].error }); throw error;
     }
   }
-  async prepare(input) {
-    if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
-    const plan = validateCloudLitePlan(input);
-    // A plain-http model or MCP address is a server on the deploying computer. Machines can use it only where the
-    // provider says under which name they reach that computer; Fly machines cannot reach it at all.
+  /**
+   * A plain-http model or MCP address is a server on the deploying computer. Machines can use it only where the
+   * provider says under which name they reach that computer; Fly machines cannot reach it at all.
+   */
+  #requireReachable(plan) {
     for (const [what, localHosts] of [['a model server', plan.modelProvider ? plainHttpHosts(plan.modelProvider) : []], ['an MCP server', mcpPlainHttpHosts(plan.mcpServers)]]) {
       if (!localHosts.length) continue;
       const reachableAs = this.infrastructure?.localModelHost;
       if (!reachableAs) throw new TypeError(`${what[0].toUpperCase()}${what.slice(1)} on this computer (plain http) cannot be reached from Fly machines; give them an https address.`);
       if (localHosts.some(host => host !== reachableAs)) throw new TypeError(`Inside a container, localhost is the container itself; reach ${what} on this computer as http://${reachableAs}:<port>.`);
     }
+  }
+  async prepare(input) {
+    if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
+    const plan = validateCloudLitePlan(input);
+    this.#requireReachable(plan);
     if (this.state) {
       if (JSON.stringify(this.state.plan) !== JSON.stringify(plan)) throw new Error('Existing fleet binding differs.');
     } else {
@@ -242,13 +265,8 @@ export class FactoryCloudLiteFleet {
     return this.snapshot();
   }
   async deploy(input, { image, imageSource, channel, githubToken, bundlePath, evidenceTokens, deployKey, providerKey, mcpSecrets } = {}) {
-    // A self-hosted model provider replaces the subscription broker; a read-only
-    // SSH deploy key can replace the GitHub token for repository access.
     const providerMode = Boolean(input?.modelProvider);
-    if (input.repository && !githubToken && !deployKey || !providerMode && !this.auth) throw new TypeError('Select a subscription auth broker (or a model provider) and, for Git tasks, a GitHub credential or deploy key.');
-    if (providerMode && (typeof providerKey !== 'string' || providerKey.length < 8)) throw new TypeError('A model provider needs its API key.');
-    if (!providerMode && this.auth.program && this.auth.program !== (input.workerProgram ?? 'codex')) throw new TypeError(`A ${this.auth.program} subscription broker cannot serve ${input.workerProgram ?? 'codex'} workers.`);
-    if (deployKey !== undefined && (!input.repository || typeof deployKey !== 'string' || !/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(deployKey))) throw new TypeError('A deploy key must be a private SSH key for the plan repository.');
+    requireFleetKeys(input, this.auth, { githubToken, deployKey, providerKey });
     // Keys for the plan's MCP servers: exactly the ones it refers to, checked before anything is created.
     mcpSecrets = validateMcpSecrets(validateCloudLitePlan(input).mcpServers, mcpSecrets);
     if (imageSource) image = (await (await this.upstream()).resolveWorkerImage({ source: imageSource, image, channel })).image;
@@ -280,7 +298,7 @@ export class FactoryCloudLiteFleet {
     const { credentials, operatorToken } = JSON.parse(readFileSync(join(this.directory, 'credentials.json')));
     const initialAuth = providerMode ? {} : this.auth.read(); this.knownSecrets = [githubToken, initialAuth.accessToken, operatorToken, deployKey, providerKey, ...Object.values(mcpSecrets), ...Object.values(credentials),...Object.values(evidenceTokens??{})];
     await this.stage('app.credentials', async () => {
-      const config = Buffer.from(JSON.stringify({ plan, credentials, operatorToken, initialAuth, githubToken, evidenceTokens, deployKey, providerKey, ...(Object.keys(mcpSecrets).length ? { mcpSecrets } : {}) })).toString('base64');
+      const config = bootSettings({ plan, credentials, operatorToken, initialAuth, githubToken, evidenceTokens, deployKey, providerKey, mcpSecrets });
       this.knownSecrets.push(config);
       await this.fly(['secrets', 'import', '--app', plan.app, '--stage'], { input: `FACTORY_CLOUD_BOOTSTRAP_B64=${config}\n` });
       return { staged: true };
@@ -382,7 +400,8 @@ export class FactoryCloudLiteFleet {
       const original = inventory.find(value => value.id === machine.id);
       if (!original || original.name !== machine.name || original.config?.metadata?.['factory.run'] !== this.state.plan.runId) throw new Error('Start requires the original owned Machine identity.');
       if (original.state !== 'started') {
-        if (original.state !== 'stopped') throw new Error('Original Machine is transitioning; observe it before starting.');
+        // 'created': updated while stopped (updatePlan), and not started since.
+        if (!['stopped', 'created'].includes(original.state)) throw new Error('Original Machine is transitioning; observe it before starting.');
         await this.fly(['machine', 'start', machine.id, '--app', this.state.plan.app]);
       }
       const readback = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json'])).find(value => value.id === machine.id);
@@ -467,31 +486,116 @@ export class FactoryCloudLiteFleet {
     writeFileSync(bootstrapPath, cloudLiteBootstrap(digest, { workerProgram: this.state.plan.workerProgram }), { mode: 0o600 });
     for (const machine of selected) {
       await this.stage(`${machine.id}.runtime.${digest}`, async () => {
-        const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']));
-        const original = inventory.find(value => value.id === machine.id);
-        if (!original || original.name !== machine.name || original.config?.metadata?.['factory.run'] !== this.state.plan.runId) {
-          throw new Error('Runtime update requires the exact original Machine identity.');
-        }
-        const config = original.config;
-        config.init = { exec: ['/bin/bash', '/opt/factory-bootstrap.sh'] };
-        config.env.FACTORY_BOARD_MACHINE_ID = this.state.machines[0].id;
-        config.env.FACTORY_BOARD_PORT = '4200';
-        config.services = [];
-        config.metadata['factory.bundle'] = digest;
-        const configPath = join(this.directory, `${machine.id}.${digest}.machine.json`);
-        writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
-        await this.fly(['machine', 'update', machine.id, '--app', this.state.plan.app, '--machine-config', configPath,
-          '--file-local', `/tmp/factory-sdk.tgz=${bundlePath}`, '--file-local', `/opt/factory-bootstrap.sh=${bootstrapPath}`, '--yes', '--detach']);
-        const readback = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json'])).find(value => value.id === machine.id);
-        if (readback?.config?.metadata?.['factory.bundle'] !== digest || readback.config.env.FACTORY_BOARD_MACHINE_ID !== this.state.machines[0].id) {
-          throw new Error('Original Machine did not confirm the runtime update.');
-        }
+        const original = await this.#ownedMachine(machine, 'Runtime update');
+        const readback = await this.#replaceMachine(machine, original, { digest, bundlePath, bootstrapPath });
         return { machineId: machine.id, digest, state: readback.state };
       });
     }
     this.state.runtimeBundles = { ...this.state.runtimeBundles, ...Object.fromEntries(selected.map(machine => [machine.id, digest])) };
     if (selected.length === this.state.machines.length) this.state.bundleSha256 = digest;
     this.save(); return { updated: selected.length, digest };
+  }
+  /** The provider's record of one of this journal's own Machines, after checking that it is still that Machine. */
+  async #ownedMachine(machine, what) {
+    const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']));
+    const original = inventory.find(value => value.id === machine.id);
+    if (!original || original.name !== machine.name || original.config?.metadata?.['factory.run'] !== this.state.plan.runId) {
+      throw new Error(`${what} requires the exact original Machine identity.`);
+    }
+    return original;
+  }
+  /**
+   * Update one original Machine to the SDK bundle `digest`, with the staged secrets and any extra `metadata`. On Fly an
+   * update also loads the app's staged secrets. A machine that is not running stays stopped with `skipStart`.
+   */
+  async #replaceMachine(machine, original, { digest, bundlePath, bootstrapPath, metadata = {}, skipStart = false }) {
+    const config = original.config;
+    config.init = { exec: ['/bin/bash', '/opt/factory-bootstrap.sh'] };
+    config.env.FACTORY_BOARD_MACHINE_ID = this.state.machines[0].id;
+    config.env.FACTORY_BOARD_PORT = '4200';
+    config.services = [];
+    config.metadata['factory.bundle'] = digest;
+    Object.assign(config.metadata, metadata);
+    const plan = metadata['factory.plan'] ? `.${metadata['factory.plan'].slice(0, 16)}` : '';
+    const configPath = join(this.directory, `${machine.id}.${digest}${plan}.machine.json`);
+    writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+    await this.fly(['machine', 'update', machine.id, '--app', this.state.plan.app, '--machine-config', configPath,
+      '--file-local', `/tmp/factory-sdk.tgz=${bundlePath}`, '--file-local', `/opt/factory-bootstrap.sh=${bootstrapPath}`,
+      ...(skipStart ? ['--skip-start'] : []), '--yes', '--detach']);
+    const readback = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json'])).find(value => value.id === machine.id);
+    if (readback?.config?.metadata?.['factory.bundle'] !== digest || readback.config.env.FACTORY_BOARD_MACHINE_ID !== this.state.machines[0].id
+      || Object.entries(metadata).some(([key, value]) => readback.config.metadata[key] !== value)) {
+      throw new Error('Original Machine did not confirm the runtime update.');
+    }
+    return readback;
+  }
+  /**
+   * Change a running fleet's plan without a new run: its `reasoningEffort`, or its `modelProvider` (another endpoint of
+   * the same served model). The run, its machines and volumes, the board with its tasks, every credential and the
+   * agents' sessions stay; only these settings change, so a turn in progress on a machine ends when that machine
+   * restarts and its agent resumes its thread.
+   *
+   * Everything is checked before anything is staged: only these two settings may change, the served model stays, and
+   * an effort must be one the provider lists in `efforts` (when it lists them). Then the new boot settings are staged
+   * and each machine is updated, one at a time and the board's machine (m0) last, with the SDK bundle at `bundlePath`
+   * (the one the machines run, or a newer one: then this is also a runtime update, in the same restart). A machine that
+   * is stopped is updated and stays stopped. The keys go to the machines again, as for `deploy`, since the staged
+   * settings hold them. Calling again with the same settings finishes an update that stopped part way.
+   */
+  async updatePlan(changes, { bundlePath, githubToken, deployKey, providerKey, mcpSecrets, timeoutMs = 300000, pollMs = 5000 } = {}) {
+    if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
+    if (!changes || typeof changes !== 'object' || Array.isArray(changes) || !Object.keys(changes).length) throw new TypeError(`Name the settings to change: ${PLAN_UPDATES.join(' or ')}.`);
+    const others = Object.keys(changes).filter(name => !PLAN_UPDATES.includes(name));
+    if (others.length) throw new TypeError(`A running fleet can change only its ${PLAN_UPDATES.join(' and ')}; ${others.join(', ')} needs a new run.`);
+    if (!this.state?.plan || this.state.machines?.length !== this.state.plan.machines) throw new Error('Deploy the whole fleet before changing its plan.');
+    if (this.state.status === 'retired' || this.state.shutdownIntent) throw new Error('This fleet is shut down for good; its plan no longer changes.');
+    if (!isAbsolute(bundlePath ?? '')) throw new TypeError('Select the absolute SDK tarball path: the bundle the machines run, or a newer one.');
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || !Number.isSafeInteger(pollMs) || pollMs < 1) throw new TypeError('Select a timeout of at least 1000 ms and a positive poll interval.');
+    const current = this.state.plan;
+    const plan = validateCloudLitePlan({ ...current, ...changes });
+    if (hash(planIdentity(plan)) !== hash(planIdentity(current))) throw new Error('A running fleet keeps its served model: only its reasoning effort and model endpoint can change. Another model needs a new run.');
+    this.#requireReachable(plan);
+    requireFleetKeys(plan, this.auth, { githubToken, deployKey, providerKey });
+    mcpSecrets = validateMcpSecrets(plan.mcpServers, mcpSecrets);
+    const digest = hash(plan), bundleDigest = hash(readFileSync(bundlePath));
+    if (digest === hash(current) && bundleDigest === this.state.bundleSha256 && (!this.state.planUpdate || this.state.planUpdate.completedAt)) {
+      return { updated: 0, digest, bundleSha256: bundleDigest, reasoningEffort: plan.reasoningEffort, unchanged: true };
+    }
+    const { credentials, operatorToken } = JSON.parse(readFileSync(join(this.directory, 'credentials.json')));
+    const evidenceTokens = plan.collection ? JSON.parse(readFileSync(join(this.directory, 'evidence-credentials.json'))) : undefined;
+    const initialAuth = plan.modelProvider ? {} : this.auth.read();
+    const settings = bootSettings({ plan, credentials, operatorToken, initialAuth, githubToken, evidenceTokens, deployKey, providerKey, mcpSecrets });
+    this.knownSecrets = [...(this.knownSecrets ?? []), githubToken, initialAuth.accessToken, operatorToken, deployKey, providerKey, ...Object.values(mcpSecrets),
+      ...Object.values(credentials), ...Object.values(evidenceTokens ?? {}), settings];
+    const bootstrapPath = join(this.directory, `bootstrap-${bundleDigest}.sh`);
+    writeFileSync(bootstrapPath, cloudLiteBootstrap(bundleDigest, { workerProgram: plan.workerProgram }), { mode: 0o600 });
+    this.state.planUpdate = { digest, bundleSha256: bundleDigest, changes: Object.keys(changes), startedAt: new Date().toISOString() }; this.save();
+    this.event('plan.update_started', { digest, bundleSha256: bundleDigest, changes: Object.keys(changes) });
+    // Staging the same settings again changes nothing, so a repeated call stages them again rather than trusting an earlier outcome.
+    await this.fly(['secrets', 'import', '--app', plan.app, '--stage'], { input: `FACTORY_CLOUD_BOOTSTRAP_B64=${settings}\n` });
+    this.state.plan = plan; this.state.planUpdate.stagedAt = new Date().toISOString(); this.save();
+    this.event('plan.staged', { digest });
+    // Worker machines first and the board's machine last: the board keeps serving the others while they restart.
+    let updated = 0;
+    for (const machine of [...this.state.machines.slice(1), this.state.machines[0]]) {
+      const original = await this.#ownedMachine(machine, 'A plan update');
+      if (original.config?.metadata?.['factory.plan'] === digest && original.config.metadata['factory.bundle'] === bundleDigest) continue;
+      const running = RUNNING.has(original.state);
+      let observed = await this.#replaceMachine(machine, original, { digest: bundleDigest, bundlePath, bootstrapPath, metadata: { 'factory.plan': digest }, skipStart: !running });
+      updated++; this.event('plan.machine_updated', { machineId: machine.id, digest, running });
+      // One machine at a time: the next one waits until this one runs again.
+      const deadline = Date.now() + timeoutMs;
+      while (running && observed?.state !== 'started') {
+        if (Date.now() >= deadline) throw new Error(`Machine ${machine.name} has its new settings but did not run again within ${Math.round(timeoutMs / 1000)} seconds. Look at it, then call updatePlan again with the same settings to update the other machines.`);
+        await new Promise(resolve => setTimeout(resolve, pollMs));
+        observed = JSON.parse(await this.fly(['machine', 'list', '--app', plan.app, '--json'])).find(value => value.id === machine.id);
+      }
+    }
+    this.state.runtimeBundles = { ...this.state.runtimeBundles, ...Object.fromEntries(this.state.machines.map(machine => [machine.id, bundleDigest])) };
+    this.state.bundleSha256 = bundleDigest;
+    this.state.planUpdate.completedAt = new Date().toISOString(); this.save();
+    this.event('plan.updated', { digest, updated });
+    return { updated, digest, bundleSha256: bundleDigest, reasoningEffort: plan.reasoningEffort };
   }
   async quiesce({ timeoutMs = 120000, attempt = 'default' } = {}) {
     if (!/^[a-z0-9-]{3,48}$/.test(attempt)) throw new Error('Select a stable stop attempt identity.');
