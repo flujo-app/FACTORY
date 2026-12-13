@@ -70,17 +70,26 @@ export class CloudLiteBoard {
     if (plan) {
       const previous = this.db.prepare('SELECT plan, digest FROM cloud_lite_run WHERE id=1').get();
       if (previous && previous.digest !== hash(plan)) {
-        if (hash(planIdentity(JSON.parse(previous.plan))) !== hash(planIdentity(plan))) throw new Error('Existing fleet plan differs; recovery must retain original identities.');
-        // Only the model's endpoint (another address, more replicas, a new key) or the reasoning effort changed:
-        // same fleet, same tasks and credentials, new settings.
+        const before = JSON.parse(previous.plan);
+        if (hash(planIdentity(before)) !== hash(planIdentity(plan))) throw new Error('Existing fleet plan differs; recovery must retain original identities.');
+        // A fleet grows but never shrinks: fewer machines would orphan agents, their tasks and their sessions.
+        if (plan.machines < before.machines) throw new Error(`This fleet has ${before.machines} machines and does not shrink to ${plan.machines}; stop the machines it no longer needs instead.`);
+        // Only the model's endpoint (another address, more replicas, a new key), the reasoning effort or the number of
+        // machines (more of them) changed: same fleet, same tasks and credentials, new settings.
         this.db.prepare('UPDATE cloud_lite_run SET plan=?, digest=? WHERE id=1').run(JSON.stringify(plan), hash(plan));
       }
       this.db.prepare('INSERT OR IGNORE INTO cloud_lite_run VALUES(1,?,?)').run(JSON.stringify(plan), hash(plan));
+      const cell = agent => ({ cellId: agent.id, parentId: agent.parentId, role: agent.role === 'orchestrator' ? 'coordinator' : plan.workflow && agent.id.endsWith(`-a${plan.agentsPerMachine - 1}`) ? 'verifier' : 'developer', budgetCents: 0, purpose: plan.goal });
+      const maxCells = plan.machines * plan.agentsPerMachine + 1;
       if (!this.db.prepare('SELECT id FROM control WHERE id=1').get()) {
-        this.control.initialize({ mission: plan.goal, budgetCents: 0, maxCells: plan.machines * plan.agentsPerMachine + 1, maxDepth: 2 });
-        for (const agent of agentInventory(plan)) {
-          this.control.reserveCell({ cellId: agent.id, parentId: agent.parentId, role: agent.role === 'orchestrator' ? 'coordinator' : plan.workflow && agent.id.endsWith(`-a${plan.agentsPerMachine - 1}`) ? 'verifier' : 'developer', budgetCents: 0, purpose: plan.goal });
-          this.control.enrollCell(agent.id);
+        this.control.initialize({ mission: plan.goal, budgetCents: 0, maxCells, maxDepth: 2 });
+        for (const agent of agentInventory(plan)) { this.control.reserveCell(cell(agent)); this.control.enrollCell(agent.id); }
+      } else {
+        // A grown fleet: room for the new machines' agents, each enrolled once. Existing agents keep their cells.
+        const missing = agentInventory(plan).filter(agent => !this.db.prepare('SELECT id FROM cells WHERE id=?').get(agent.id));
+        if (missing.length) {
+          this.control.raiseCellCeiling(maxCells);
+          for (const agent of missing) { this.control.reserveCell(cell(agent)); this.control.enrollCell(agent.id); }
         }
       }
       for (const agent of agentInventory(plan)) {

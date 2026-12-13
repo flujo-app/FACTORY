@@ -342,6 +342,21 @@ export class FactoryControl {
       return {control:this.control(),transition,replayed:false};
     });
   }
+  /**
+   * Trusted local change for a fleet that grew: raise the cell ceiling of a numeric policy to `maxCells`. It never
+   * lowers it, and a budget-only policy has no ceiling to raise. Work, cells and the epoch stay as they are.
+   */
+  raiseCellCeiling(maxCells) {
+    integer(maxCells, 'maxCells', 1);
+    return this.transaction(() => {
+      const current = this.control();
+      if (current.policy.schemaVersion === 2 || current.policy.maxCells >= maxCells) return current;
+      const policy = { ...current.policy, maxCells };
+      this.db.prepare('UPDATE control SET policy=? WHERE id=1').run(canonical(policy));
+      this.event('cell_ceiling_raised', 'root', { before: current.policy.maxCells, after: maxCells });
+      return this.control();
+    });
+  }
   reserveCell(input) { return this.transaction(() => this.#reserveCell(input)); }
   #reserveCell({ cellId, parentId = 'root', role = 'developer', budgetCents, purpose }) {
     id(cellId); id(parentId); integer(budgetCents, 'budgetCents');

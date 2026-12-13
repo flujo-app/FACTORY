@@ -397,3 +397,141 @@ test('a machine that keeps booting with an older secret stops the update with a 
   assert.deepEqual(fly.state.updates.map(update => update.id), [m1, m1, m1, m1, m2, m0]);
   assert.deepEqual(fly.state.machines.map(machine => effortOf(machine.secret)), ['xhigh', 'xhigh', 'xhigh']);
 });
+
+async function grownOnFly({ machines = 2, replacing } = {}) {
+  const fly = fakeFly({ replacing }); const directory = fresh(); const providerKey = secret(); const deployKey = fixtureDeployKey();
+  const bundlePath = join(directory, 'sdk.tgz'); writeFileSync(bundlePath, 'sdk-bytes');
+  const fleet = new FactoryCloudLiteFleet({ directory: join(directory, 'fleet'), infrastructure: fly.infrastructure });
+  const input = plan({ machines, agentsPerMachine: 2 });
+  const deployed = await fleet.deploy(input, { image, bundlePath, providerKey, deployKey });
+  return { fly, fleet, deployed, input, keys: { bundlePath, providerKey, deployKey } };
+}
+
+test('a running fleet grows from 2 to 4 machines: m0 and m1 keep running with their credentials, m2 and m3 join the same board', async () => {
+  const { fly, fleet, deployed, input, keys } = await grownOnFly();
+  const credentialsFile = join(fleet.directory, 'credentials.json');
+  const before = JSON.parse(readFileSync(credentialsFile, 'utf8'));
+  const [m0, m1] = deployed.machines.map(machine => machine.id);
+  // The board on m0 as it runs before the grow, with a registered session.
+  const database = join(fresh(), 'board.sqlite');
+  const session = '0b8f8d0e-6c4b-4a52-9d1f-1f7b8e0c2a31';
+  const first = new CloudLiteBoard(database, { plan: deployed.plan, credentials: before.credentials });
+  first.registerSession('m1-a1', session); first.close();
+
+  // Everything is checked before anything reaches the provider or the journal.
+  const sent = fly.state.calls.length;
+  await assert.rejects(fleet.grow({ machines: 1 }, keys), /has 2 machines and does not shrink to 1; stop the machines/);
+  await assert.rejects(fleet.grow({ machines: 4, agentsPerMachine: 3 }, keys), /grows only in machines; agentsPerMachine stays/);
+  await assert.rejects(fleet.grow({ machines: 4, goal: 'Another goal' }, keys), /grows only in machines; goal stays/);
+  await assert.rejects(fleet.grow({ machines: 2.5 }, keys), /positive whole number/);
+  await assert.rejects(fleet.grow(4, keys), /grow\(\{ machines \}\)/);
+  await assert.rejects(fleet.grow({ machines: 4 }, { ...keys, bundlePath: undefined }), /absolute SDK tarball/);
+  await assert.rejects(fleet.grow({ machines: 4 }, { ...keys, providerKey: undefined }), /needs its API key/);
+  await assert.rejects(fleet.updatePlan({ machines: 4 }, keys), /machines needs a new run/);
+  await assert.rejects(fleet.deploy({ ...input, machines: 4 }, { image, ...keys }), /has 2 machines\. Add machines to the running fleet with grow\(\{ machines: 4 \}\)/);
+  await assert.rejects(fleet.deploy({ ...input, goal: 'Another goal' }, { image, ...keys }), /^Error: Existing fleet binding differs\.$/);
+  assert.equal(fly.state.calls.length, sent, 'nothing reached the provider');
+  assert.equal(readFileSync(credentialsFile, 'utf8'), JSON.stringify(before));
+  assert.equal(JSON.parse(readFileSync(join(fleet.directory, 'fleet.json'), 'utf8')).grow, undefined);
+
+  const events = []; fleet.onEvent = event => events.push(event.type);
+  const result = await fleet.grow({ machines: 4 }, { ...keys, pollMs: 1 });
+  assert.deepEqual(result, { machines: 4, agents: 8, added: 2, addedMachines: ['factory-provider-test-m2', 'factory-provider-test-m3'],
+    updated: 1, confirmed: 3, digest: hash(fleet.state.plan), bundleSha256: hash('sdk-bytes') });
+  // Same run and settings, more machines; agentsPerMachine stays.
+  assert.deepEqual(fleet.state.plan, { ...deployed.plan, machines: 4 });
+  // m0 and m1 are the same machines; m2 and m3 are new, each with its own volume, pointed at m0's board.
+  assert.deepEqual(fleet.state.machines.slice(0, 2), deployed.machines);
+  assert.deepEqual(fleet.state.machines.map(machine => machine.name), [0, 1, 2, 3].map(index => `factory-provider-test-m${index}`));
+  const [, , m2, m3] = fleet.state.machines.map(machine => machine.id);
+  assert.equal(new Set(fleet.state.machines.map(machine => machine.volumeId)).size, 4);
+  for (const index of [2, 3]) {
+    const created = fly.state.machines[index];
+    assert.equal(created.config.metadata['factory.run'], 'provider-test'); assert.equal(created.config.metadata['factory.machine'], `m${index}`);
+    assert.equal(created.config.env.FACTORY_MACHINE_INDEX, String(index)); assert.equal(created.config.env.FACTORY_BOARD_MACHINE_ID, m0);
+    for (const stage of ['volume', 'machine-create']) assert.equal(fleet.state.operations[`m${index}.${stage}`].state, 'succeeded');
+  }
+  // Credentials: the existing ones stay exactly; each new agent has its own.
+  const after = JSON.parse(readFileSync(credentialsFile, 'utf8'));
+  assert.equal(after.operatorToken, before.operatorToken);
+  for (const [id, token] of Object.entries(before.credentials)) assert.equal(after.credentials[id], token);
+  assert.deepEqual(Object.keys(after.credentials).sort(), agentInventory(fleet.state.plan).map(agent => agent.id).sort());
+  assert.equal(new Set(Object.values(after.credentials)).size, 8);
+  // The boot settings with every credential are staged again; the new machines start with them.
+  const staged = settingsOf(fly.state.staged.at(-1));
+  assert.equal(staged.plan.machines, 4); assert.deepEqual(staged.credentials, after.credentials); assert.equal(staged.operatorToken, before.operatorToken);
+  assert.equal(fly.state.machines[2].secret, fly.state.versions.at(-1)); assert.equal(fly.state.machines[3].secret, fly.state.versions.at(-1));
+  // Only m0 restarts, last, so its board enrolls the new agents; m1 is never touched.
+  assert.deepEqual(fly.state.updates.map(update => update.id), [m0]);
+  assert.equal(fly.state.machines[0].secret, fly.state.versions.at(-1)); assert.notEqual(fly.state.machines[1].secret, fly.state.versions.at(-1));
+  const sent2 = fly.state.calls.slice(sent).map(call => call.slice(0, 2).join(' ')).filter(call => /^(secrets|volumes|machine (update|exec))/.test(call));
+  assert.deepEqual(sent2, ['secrets import', 'secrets sync', 'volumes create', 'secrets sync', 'volumes create', 'machine exec', 'machine exec', 'secrets sync', 'machine update', 'machine exec']);
+  assert.deepEqual(events.filter(type => !type.startsWith('provider.')), ['fleet.grow_started', 'fleet.grow_staged',
+    'plan.machine_confirmed', 'plan.machine_confirmed', 'plan.machine_updated', 'plan.machine_confirmed', 'fleet.grown']);
+  assert.deepEqual(fleet.state.grow.done, { [m2]: 'running', [m3]: 'running', [m0]: 'running' });
+  assert.equal(JSON.stringify(JSON.parse(readFileSync(join(fleet.directory, 'fleet.json'), 'utf8'))).includes(keys.providerKey), false);
+
+  // The board takes the staged plan as the same fleet: old tasks, credentials and sessions stay, the new agents enroll.
+  const board = new CloudLiteBoard(database, { plan: staged.plan, credentials: after.credentials });
+  try {
+    assert.equal(board.snapshot().plan.machines, 4);
+    assert.equal(board.authenticate(after.credentials['m3-a1']).id, 'm3-a1');
+    assert.equal(board.authenticate(before.credentials['m0-a0']).id, 'm0-a0');
+    const inventory = board.inventory();
+    assert.equal(inventory.length, 8); assert.equal(inventory.find(agent => agent.id === 'm1-a1').session, session);
+    assert.equal(board.control.control().policy.maxCells, 9);
+    assert.deepEqual(['m2-a0', 'm2-a1', 'm3-a0', 'm3-a1'].map(id => board.db.prepare('SELECT status FROM cells WHERE id=?').get(id).status), ['ready', 'ready', 'ready', 'ready']);
+  } finally { board.close(); }
+  // Reopening is a no-op; a smaller fleet, or another setting, is still refused.
+  new CloudLiteBoard(database, { plan: staged.plan, credentials: after.credentials }).close();
+  assert.throws(() => new CloudLiteBoard(database, { plan: deployed.plan, credentials: before.credentials }), /has 4 machines and does not shrink to 2/);
+  assert.throws(() => new CloudLiteBoard(database, { plan: { ...staged.plan, goal: 'Another goal' }, credentials: after.credentials }), /Existing fleet plan differs/);
+
+  // The same call again changes nothing; a smaller fleet is refused; deploy() now takes the grown plan.
+  const calls = fly.state.calls.length;
+  assert.deepEqual(await fleet.grow({ machines: 4 }, keys), { unchanged: true, machines: 4, agents: 8, added: 0 });
+  assert.equal(fly.state.calls.length, calls);
+  await assert.rejects(fleet.grow({ machines: 3 }, keys), /does not shrink to 3/);
+  await assert.rejects(fleet.deploy(input, { image, ...keys }), /^Error: Existing fleet binding differs\.$/);
+  // An effort change after the grow updates all four machines.
+  assert.equal((await fleet.updatePlan({ reasoningEffort: 'high' }, { ...keys, pollMs: 1 })).updated, 4);
+});
+
+test('a grow that stops part way is finished by calling it again, without creating anything twice', async () => {
+  const { fly, fleet, deployed, keys } = await grownOnFly();
+  const [m0] = deployed.machines.map(machine => machine.id);
+  // The provider refuses the board machine's update once.
+  fly.state.failUpdate = machine => machine.id === m0 && !fly.state.failedOnce && (fly.state.failedOnce = true);
+  await assert.rejects(fleet.grow({ machines: 4 }, { ...keys, pollMs: 1 }), /refused this update/);
+  assert.equal(fleet.state.plan.machines, 4); assert.equal(fleet.state.grow.completedAt, undefined);
+  const credentials = readFileSync(join(fleet.directory, 'credentials.json'), 'utf8');
+  // While it is unfinished, another size, another bundle and other work on the plan are refused.
+  await assert.rejects(fleet.grow({ machines: 5 }, keys), /growing to 4 machines; call grow\(\{ machines: 4 \}\) again/);
+  const otherBundle = join(fleet.directory, '..', 'other.tgz'); writeFileSync(otherBundle, 'other-bytes');
+  await assert.rejects(fleet.grow({ machines: 4 }, { ...keys, bundlePath: otherBundle }), /growing with another SDK bundle/);
+  await assert.rejects(fleet.updatePlan({ reasoningEffort: 'low' }, keys), /growing to 4 machines/);
+  await assert.rejects(fleet.deploy({ ...fleet.state.plan }, { image, ...keys }), /growing to 4 machines/);
+  assert.equal((await fleet.grow({ machines: 4 }, { ...keys, pollMs: 1 })).added, 2);
+  assert.equal(fly.state.calls.filter(call => call[0] === 'volumes').length, 4, 'two volumes at deploy, two at the grow');
+  assert.equal(fly.state.machines.length, 4);
+  assert.deepEqual(fly.state.updates.map(update => update.id), [m0, m0]);
+  assert.equal(readFileSync(join(fleet.directory, 'credentials.json'), 'utf8'), credentials, 'credentials are minted once');
+  assert.ok(fleet.state.grow.completedAt);
+  assert.equal((await fleet.grow({ machines: 4 }, keys)).unchanged, true);
+  // A later grow continues from there.
+  const more = await fleet.grow({ machines: 5 }, { ...keys, pollMs: 1 });
+  assert.deepEqual([more.added, more.addedMachines, more.agents], [1, ['factory-provider-test-m4'], 10]);
+});
+
+test('a new machine that boots with an older secret is updated until it runs with the grown settings', async () => {
+  const { fly, fleet } = await grownOnFly();
+  // Another flyctl rewrites flyctl's memory right after the staging and once more: m2 is created with the old secret.
+  fly.state.lose = 2;
+  const keys = { bundlePath: join(fleet.directory, '..', 'sdk.tgz'), providerKey: settingsOf(fly.state.staged[0]).providerKey, deployKey: settingsOf(fly.state.staged[0]).deployKey };
+  const events = []; fleet.onEvent = event => events.push(event);
+  const result = await fleet.grow({ machines: 3 }, { ...keys, pollMs: 1 });
+  assert.equal(result.confirmed, 2);
+  const m2 = fleet.state.machines[2].id;
+  assert.deepEqual(events.filter(event => event.type === 'plan.machine_settings_old').map(event => event.body.machineId), [m2]);
+  assert.ok(fly.state.machines.filter((_, index) => index !== 1).every(machine => machine.secret === fly.state.versions.at(-1)));
+});
