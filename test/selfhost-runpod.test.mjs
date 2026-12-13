@@ -338,6 +338,28 @@ test('a cloud for each GPU: PRO 6000 community first, the same card on the secur
   assert.equal(none.pods.size, 0);
 });
 
+test('a stopped pod whose GPU was taken is replaced in the caller\'s current order (secure first while a customer waits)', async () => {
+  const HF = 'hf_fixture_token_0123456789';
+  const PRO = 'NVIDIA RTX PRO 6000 Blackwell Server Edition';
+  const communityFirst = [{ gpu: 'RTX-PRO-6000', cloud: 'COMMUNITY' }, { gpu: 'RTX-PRO-6000', cloud: 'SECURE' }, 'H100-PCIE'];
+  const f = fixture({ modelId: 'qwen4-35b-a3b-abliterated', refuseStart: true, modelOptions: { env: { ...process.env, HF_TOKEN: HF } } });
+  assert.equal((await f.runpod.deploy({ profile: 'qwen4abl', gpus: communityFirst, volumeGb: 160 })).placement, 'COMMUNITY');
+  f.pods.get('pod000001').status = 'EXITED';
+  await f.runpod.refresh();
+  const secureFirst = [{ gpu: 'RTX-PRO-6000', cloud: 'SECURE' }, { gpu: 'RTX-PRO-6000', cloud: 'COMMUNITY' }, { gpu: 'B300', cloud: 'SECURE' }];
+  const again = await f.runpod.deploy({ profile: 'qwen4abl', gpus: secureFirst, volumeGb: 160 });
+  assert.equal(again.phase, 'ready'); assert.equal(again.placement, 'SECURE', 'the new order wins; a place never prepared (B300) is ignored');
+  assert.deepEqual(f.creates.map(body => [body.gpu.id, body.cloud]), [[PRO, 'COMMUNITY'], [PRO, 'SECURE']]);
+  assert.equal(again.usdPerHourPerReplica, 2.69);
+
+  // Without an order the journal's own order stays, and an order of unknown places falls back to it too.
+  const g = fixture({ modelId: 'qwen4-35b-a3b-abliterated', refuseStart: true, modelOptions: { env: { ...process.env, HF_TOKEN: HF } } });
+  await g.runpod.deploy({ profile: 'qwen4abl', gpus: communityFirst, volumeGb: 160 });
+  g.pods.get('pod000001').status = 'EXITED';
+  await g.runpod.refresh();
+  assert.equal((await g.runpod.deploy({ profile: 'qwen4abl', gpus: [{ gpu: 'B300', cloud: 'SECURE' }], volumeGb: 160 })).placement, 'COMMUNITY');
+});
+
 test('GPU places are checked before anything is rented', async () => {
   assert.deepEqual(runpodPlaces(['B300', { gpu: 'B300', cloud: 'COMMUNITY' }, 'B300'], 'SECURE'), [{ gpu: 'B300', cloud: 'SECURE' }, { gpu: 'B300', cloud: 'COMMUNITY' }]);
   assert.equal(runpodPlaces([{ gpu: 'B300', cloud: 'SPOT' }]), null);
