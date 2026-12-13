@@ -32,31 +32,71 @@ const short = (value, length) => value.length > length ? `${value.slice(0, lengt
 /** How many list items a text has ("- ", "* ", "1. ", "- [ ] "): one part is one point, not a list of them. */
 export function listItems(value) { return value.split('\n').filter(line => /^\s*(?:[-*+]|\d+[.)])\s+\S/.test(line)).length; }
 
-/**
- * The plan as given, checked. Every problem found is named in one message, in plain words, so whoever splits the job
- * can fix all of them at once. `checkGates` is the board's own gate check.
- */
-export function partPlanInput(input, { checkGates = () => {}, partInstructions } = {}) {
-  if (!input || typeof input !== 'object') throw new TypeError('Give the plan: parentTask and its parts.');
-  const problems = [];
-  const options = { ...PLAN_DEFAULTS };
-  for (const [key, min, max] of [['maxAttempts', 1, 10], ['maxRejections', 1, 20], ['minPartMinutes', 1, 600], ['maxPartChars', 300, 6000], ['maxParallel', 1, LIMITS.parts],
-    ['partMinutes', 1, MAX_TASK_MINUTES], ['maxIdleTurns', 1, MAX_IDLE_TURNS]]) {
+const OPTIONS = [['maxAttempts', 1, 10], ['maxRejections', 1, 20], ['minPartMinutes', 1, 600], ['maxPartChars', 300, 6000], ['maxParallel', 1, LIMITS.parts],
+  ['partMinutes', 1, MAX_TASK_MINUTES], ['maxIdleTurns', 1, MAX_IDLE_TURNS]];
+export const PART_DEFAULT_KEYS = [...OPTIONS.map(([key]) => key), 'finalCheck', 'budget'];
+
+/** The plan options given (limits, budget), checked: only the ones given, with what is wrong added to `problems`. */
+function planOptions(input, problems) {
+  const options = {};
+  for (const [key, min, max] of OPTIONS) {
     if (!given(input[key])) continue;
     if (!whole(input[key], min, max)) problems.push(`${key} is a whole number from ${min} to ${max}.`);
     else options[key] = input[key];
   }
   if (given(input.finalCheck)) { if (typeof input.finalCheck !== 'boolean') problems.push('finalCheck is true or false.'); else options.finalCheck = input.finalCheck; }
-  const budget = {};
   if (given(input.budget)) {
+    const budget = {};
     if (typeof input.budget !== 'object' || Array.isArray(input.budget)) problems.push('budget is {minutes, attempts}.');
-    else for (const [key, max] of [['minutes', MAX_TASK_MINUTES * 10], ['attempts', 1000]]) {
-      if (!given(input.budget[key])) continue;
-      if (!whole(input.budget[key], 1, max)) problems.push(`budget.${key} is a whole number from 1 to ${max}.`);
-      else budget[key] = input.budget[key];
+    else {
+      for (const [key, max] of [['minutes', MAX_TASK_MINUTES * 10], ['attempts', 1000]]) {
+        if (!given(input.budget[key])) continue;
+        if (!whole(input.budget[key], 1, max)) problems.push(`budget.${key} is a whole number from 1 to ${max}.`);
+        else budget[key] = input.budget[key];
+      }
+      for (const key of Object.keys(input.budget)) if (!['minutes', 'attempts'].includes(key)) problems.push(`budget has minutes and attempts, not ${key}.`);
     }
-    for (const key of Object.keys(input.budget ?? {})) if (!['minutes', 'attempts'].includes(key)) problems.push(`budget has minutes and attempts, not ${key}.`);
+    options.budget = budget;
   }
+  return options;
+}
+
+/**
+ * The plan options the supervisor gives with a task (factory_assign partDefaults), checked: a plan of that task uses
+ * them, so the lead only lists the parts. Undefined when none are given, so the task keeps its identity.
+ */
+export function partDefaultsInput(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new TypeError(`partDefaults is an object of plan options: ${PART_DEFAULT_KEYS.join(', ')}.`);
+  const problems = [];
+  for (const key of Object.keys(value)) if (!PART_DEFAULT_KEYS.includes(key)) problems.push(`${key} is not a plan option (${PART_DEFAULT_KEYS.join(', ')}).`);
+  const options = planOptions(value, problems);
+  if (problems.length) throw new TypeError(`partDefaults needs changes: ${problems.join(' ')}`);
+  return Object.keys(options).length ? options : undefined;
+}
+
+/** Where the supervisor's defaults and the planner both give a limit, the stricter one holds. */
+function stricter(defaults = {}, own = {}) {
+  const merged = { ...defaults, ...own };
+  for (const [key] of OPTIONS) if (given(defaults[key]) && given(own[key])) merged[key] = key === 'minPartMinutes' ? Math.max(defaults[key], own[key]) : Math.min(defaults[key], own[key]);
+  if (given(defaults.finalCheck) && given(own.finalCheck)) merged.finalCheck = defaults.finalCheck || own.finalCheck;
+  if (defaults.budget && own.budget) {
+    merged.budget = { ...defaults.budget, ...own.budget };
+    for (const key of ['minutes', 'attempts']) if (given(defaults.budget[key]) && given(own.budget[key])) merged.budget[key] = Math.min(defaults.budget[key], own.budget[key]);
+  }
+  return merged;
+}
+
+/**
+ * The plan as given, checked. Every problem found is named in one message, in plain words, so whoever splits the job
+ * can fix all of them at once. `checkGates` is the board's own gate check; `partDefaults` and `partInstructions` come
+ * with the parent task from the supervisor.
+ */
+export function partPlanInput(input, { checkGates = () => {}, partInstructions, partDefaults } = {}) {
+  if (!input || typeof input !== 'object') throw new TypeError('Give the plan: parentTask and its parts.');
+  const problems = [];
+  const { budget = {}, ...chosen } = stricter(partDefaults, planOptions(input, problems));
+  const options = { ...PLAN_DEFAULTS, ...chosen };
   const instructions = given(input.instructions) ? text(input.instructions) : text(partInstructions ?? '');
   if (instructions.length > LIMITS.instructions) problems.push(`instructions are at most ${LIMITS.instructions} characters.`);
   let builders;

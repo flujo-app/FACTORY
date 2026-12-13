@@ -9,7 +9,7 @@ import { assignedChecklist, checklistSummary, updatedChecklist } from './checkli
 import { hasLimits, minutesInWords, taskLimits, MAX_TASK_MINUTES } from './limits.mjs';
 import { PartLedger, STATUS_WORDS } from '../work-parts/ledger.mjs';
 import { ledgerShare } from '../work-parts/budget.mjs';
-import { partPlanInput, partProblem, partChecklist, boardLedgerStore, planSummary, candidateDigest, attemptTaskId } from './parts.mjs';
+import { partPlanInput, partDefaultsInput, partProblem, partChecklist, boardLedgerStore, planSummary, candidateDigest, attemptTaskId } from './parts.mjs';
 
 const parse = row => row ? JSON.parse(row.body) : null;
 const required = (value, name) => { if (typeof value !== 'string' || !value.trim()) throw new TypeError(`${name} is required.`); return value; };
@@ -72,11 +72,12 @@ export class FactoryWorkflow {
     this.checkGates(gates);
     const partInstructions = input.partInstructions ?? undefined;
     if (partInstructions !== undefined && (typeof partInstructions !== 'string' || !partInstructions.trim() || partInstructions.length > 8000)) throw new TypeError('partInstructions is a text of at most 8000 characters.');
+    const partDefaults = partDefaultsInput(input.partDefaults);
     for (const member of Array.isArray(limits.releaseTo) ? limits.releaseTo : [])
       if (member === 'root' || !this.db.prepare("SELECT 1 FROM cells WHERE id=? AND status='ready' AND role IN ('developer','coordinator')").get(member)) throw new Error(`releaseTo names ${member}, who is not a ready builder or lead on this board.`);
     // A task without a checklist or limits keeps exactly the body (and so the identity) it always had.
     const body = JSON.parse(JSON.stringify({ taskId, projectId, branch, problem, acceptance, baseline, assignee, reviewerId, parentTask, dependencies, gates, template, context:taskContext, verificationPolicy, ...(checklist ? { checklist } : {}), ...limits,
-      ...(partInstructions ? { partInstructions: partInstructions.trim() } : {}) }));
+      ...(partInstructions ? { partInstructions: partInstructions.trim() } : {}), ...(partDefaults ? { partDefaults } : {}) }));
     return this.control.transaction(() => {
       for (const dependency of dependencies) this.getTask(dependency);
       if (parentTask) {
@@ -433,7 +434,7 @@ export class FactoryWorkflow {
       const parent = this.getTask(parentTask);
       if (!supervisor && actor !== parent.assignee) throw new Error(this.#notOwner(parent, actor, `Only ${parent.assignee}, who owns ${parentTask}, or the supervisor splits it into parts.`));
       if (parent.part) throw new Error(`${parentTask} is already one part of ${parent.part.parentTask}: build it as it is. If it is still too big, tell the owner of ${parent.part.parentTask}.`);
-      const checked = partPlanInput(input, { checkGates: gates => this.checkGates(gates), partInstructions: parent.partInstructions });
+      const checked = partPlanInput(input, { checkGates: gates => this.checkGates(gates), partInstructions: parent.partInstructions, partDefaults: parent.partDefaults });
       const builders = checked.builders ?? this.db.prepare("SELECT id FROM cells WHERE parent_id=? AND role='developer' AND status='ready' ORDER BY id").all(this.#teamOf(parent.assignee)).map(row => row.id);
       if (!builders.length) throw new Error(`The team of ${parent.assignee} has no builder for the parts; name them in builders.`);
       for (const builder of builders) {

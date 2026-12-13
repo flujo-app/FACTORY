@@ -25,6 +25,12 @@ export const workflowTools = [
     maxIdleTurns:{type:'integer',minimum:1,maximum:10000,description:'Optional no-progress limit. After this many turns of its owner in a row with no hand-in, no new child task and no further checklist item done, it is taken from the owner and goes where releaseTo says.'},
     releaseTo:{anyOf:[{type:'string',enum:['lead','supervisor']},{type:'array',minItems:1,maxItems:20,items:{type:'string'}}],description:"Where a task a limit stops goes: 'lead' (the default: the owner's team lead; a lead's own task goes to the supervisor), 'supervisor' (paused until the supervisor decides) or agent ids tried in order, then the supervisor."},
     partInstructions:{type:'string',maxLength:8000,description:'Optional rules every part of this task follows if its owner splits it with factory_plan_parts: how to work and how to hand in. Its owner then only lists the parts.'},
+    partDefaults:{type:'object',additionalProperties:false,description:'Optional plan options for factory_plan_parts on this task (limits of each attempt and one budget). Where the planner gives the same limit too, the stricter one holds.',properties:{
+      maxParallel:{type:'integer',minimum:1,maximum:50}, maxAttempts:{type:'integer',minimum:1,maximum:10}, maxRejections:{type:'integer',minimum:1,maximum:20},
+      partMinutes:{type:'integer',minimum:1,maximum:43200}, maxIdleTurns:{type:'integer',minimum:1,maximum:10000}, minPartMinutes:{type:'integer',minimum:1,maximum:600},
+      maxPartChars:{type:'integer',minimum:300,maximum:6000}, finalCheck:{type:'boolean'},
+      budget:{type:'object',additionalProperties:false,properties:{minutes:{type:'integer',minimum:1},attempts:{type:'integer',minimum:1}}},
+    }},
   }],
   ['factory_plan_parts', 'Split a large task you own into small parts, so each builder gets one concrete point it can finish. Give each part an id, a title, its problem (one point, a few sentences), its acceptance, the test that proves it, and the parts it builds on (dependsOn). The board gives a part to a builder once the parts it builds on are accepted, tries a failed part again alone with another builder, checks all parts together at the end, and shares one budget between them. You are woken to integrate once every part is finished. action "get" reads the plan; "redo" has one finished or failed part done again (part, reason); "budget" changes the budget (supervisor only).', {
     action:{type:'string',enum:['plan','get','redo','budget'],description:'plan (the default), get, redo or budget.'},
@@ -48,6 +54,7 @@ export const workflowTools = [
     finalCheck:{type:'boolean',description:'Add a last part that puts all parts together and runs every test (default true).'},
     budget:{type:'object',additionalProperties:false,properties:{minutes:{type:['integer','null'],minimum:1},attempts:{type:['integer','null'],minimum:1}},description:'One budget for all parts: minutes of work (each attempt gets its share of what is left as its time limit) and attempts in all.'},
     instructions:{type:'string',maxLength:8000,description:'Rules every part follows (how to work, how to hand in). Default: the partInstructions of the task.'},
+    // The limits below default to the partDefaults the task was assigned with; where both are given, the stricter holds.
     verificationPolicy:verificationPolicySchema,
     part:{type:'string',description:'For redo: the part to do again.'}, reason:{type:'string',description:'For redo: why.'},
   }],

@@ -154,7 +154,11 @@ by its builder's own team reviewer. `maxParallel` (default: one per builder) cap
 parts worked on at the same time, and a part goes to the builder with the fewest open
 tasks. The rules every part follows (how to work, how to hand in) come from
 `instructions`, or from the parent's `partInstructions`, which the supervisor can give
-with `factory_assign`, so the lead only lists the parts.
+with `factory_assign`. In the same way `partDefaults` on `factory_assign` sets the
+plan's limits and budget in advance (`partMinutes`, `maxIdleTurns`, `maxAttempts`,
+`maxRejections`, `maxParallel`, `minPartMinutes`, `maxPartChars`, `finalCheck`,
+`budget`); where the planner gives the same limit too, the stricter one holds. So a
+lead only lists the parts, and the supervisor's limits hold for all of them.
 
 While its parts are being worked on, the parent waits: its own time limit does not
 run out, and its owner's turns do not count as idle. Once every part is finished, or

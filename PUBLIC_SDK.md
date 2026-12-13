@@ -188,8 +188,8 @@ Each part is one point with its own acceptance and test. The board gives a part 
 once the parts it builds on are accepted, tries a failed part again alone with another builder,
 checks parts again when what they built on changes, checks all parts together at the end and
 shares one budget (`budget: {minutes, attempts}`) between them. The lead is woken once, to
-integrate. `factory_assign` takes `partInstructions`: the rules every part follows, so the lead
-only lists the parts. See "Plan large jobs in parts" in [WORKFLOWS.md](WORKFLOWS.md); the same
+integrate. `factory_assign` takes `partInstructions` (the rules every part follows) and
+`partDefaults` (the limits of each attempt and the budget), so the lead only lists the parts. See "Plan large jobs in parts" in [WORKFLOWS.md](WORKFLOWS.md); the same
 planner, ledger and budget work without a board from `flujo-factory/work-parts`.
 
 **Handing in text.** An agent without a folder of its own hands in with

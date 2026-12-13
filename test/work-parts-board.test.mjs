@@ -273,16 +273,25 @@ test('the parts of a paused task stop with it and go on when it is resumed', t =
   assert.deepEqual(f.parts().setup.slice(0, 1), ['running']);
 });
 
-test('cloud board: the lead plans with its own machine\'s builders, and a builder\'s idle turns hand its part to the other builder', t => {
+test('cloud board: the supervisor sets the rules and limits of the parts, the lead only lists them with its own machine\'s builders, and a builder\'s idle turns hand its part to the other builder', t => {
   const plan = validateCloudLitePlan({ runId: 'parts-test', app: 'parts-test', goal: 'Build a big milestone', machines: 2, agentsPerMachine: 4, workflow: 'verified-v1' });
   const credentials = Object.fromEntries(agentInventory(plan).map(agent => [agent.id, `private-token-${agent.id}`]));
   const board = new CloudLiteBoard(join(tempDir('factory-parts-cloud-'), 'board.sqlite'), { plan, credentials, operatorToken: 'private-operator-token' });
   t.after(() => board.close());
   const operator = board.authenticate('private-operator-token'), lead = board.authenticate(credentials['m0-a0']), builder = board.authenticate(credentials['m0-a1']);
-  board.call(operator, 'factory_assign', { taskId: 'velita-12', assignee: 'm0-a0', problem: 'The first minute: spark, touch, awakening, greeting.', acceptance: 'Every point of the issue is met.',
-    verificationPolicy: policy, partInstructions: RULES, maxTaskMinutes: 600 });
+  const milestoneTask = { taskId: 'velita-12', assignee: 'm0-a0', problem: 'The first minute: spark, touch, awakening, greeting.', acceptance: 'Every point of the issue is met.',
+    verificationPolicy: policy, partInstructions: RULES, maxTaskMinutes: 600 };
+  assert.throws(() => board.call(operator, 'factory_assign', { ...milestoneTask, partDefaults: { maxIdleTurns: 0, colour: 'red' } }),
+    /^TypeError: partDefaults needs changes: colour is not a plan option \(.*\)\. maxIdleTurns is a whole number from 1 to 10000\.$/);
+  board.call(operator, 'factory_assign', { ...milestoneTask, partDefaults: { maxIdleTurns: 2, partMinutes: 240, budget: { minutes: 600 } } });
   assert.throws(() => board.call(lead, 'factory_plan_parts', { parentTask: 'velita-12', parts: [part('spark'), part('touch')], builders: ['m0-a1', 'm1-a1'] }), /builders may name only your own team; m1-a1 is not in it/);
-  board.call(lead, 'factory_plan_parts', { parentTask: 'velita-12', parts: [part('spark'), part('touch'), part('greeting', ['spark'])], maxIdleTurns: 2, finalCheck: false });
+  // the lead only lists the parts; a looser limit of its own does not override the supervisor's
+  board.call(lead, 'factory_plan_parts', { parentTask: 'velita-12', parts: [part('spark'), part('touch'), part('greeting', ['spark'])], maxIdleTurns: 50, finalCheck: false });
+  const options = board.call(lead, 'factory_plan_parts', { action: 'get', parentTask: 'velita-12' }).options;
+  assert.deepEqual([options.maxIdleTurns, options.partMinutes], [2, 240]);
+  assert.equal(board.workflow.getTask('velita-12.spark').maxIdleTurns, 2);
+  assert.equal(board.workflow.getTask('velita-12.spark').maxTaskMinutes, 200, 'a fair share of the 600 minutes for three parts');
+  assert.match(board.workflow.getTask('velita-12.spark').problem, /How to work \(every part of this job\):\nWork on current main\./);
   const parts = () => Object.fromEntries(board.snapshot().workflows.find(item => item.taskId === 'velita-12').parts.parts.map(item => [item.id, [item.status, item.assignee ?? null]]));
   assert.deepEqual(parts(), { spark: ['running', 'm0-a1'], touch: ['running', 'm0-a2'], greeting: ['planned', null] });
   assert.equal(board.workflow.getTask('velita-12.spark').reviewerId, 'm0-a3');
