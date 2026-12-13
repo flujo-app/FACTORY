@@ -24,6 +24,32 @@ export const workflowTools = [
     maxTaskMinutes:{type:'integer',minimum:1,maximum:43200,description:'Optional time limit. With no accepted hand-in this many minutes after the task was given to its owner (and could start), it is taken from the owner and goes where releaseTo says.'},
     maxIdleTurns:{type:'integer',minimum:1,maximum:10000,description:'Optional no-progress limit. After this many turns of its owner in a row with no hand-in, no new child task and no further checklist item done, it is taken from the owner and goes where releaseTo says.'},
     releaseTo:{anyOf:[{type:'string',enum:['lead','supervisor']},{type:'array',minItems:1,maxItems:20,items:{type:'string'}}],description:"Where a task a limit stops goes: 'lead' (the default: the owner's team lead; a lead's own task goes to the supervisor), 'supervisor' (paused until the supervisor decides) or agent ids tried in order, then the supervisor."},
+    partInstructions:{type:'string',maxLength:8000,description:'Optional rules every part of this task follows if its owner splits it with factory_plan_parts: how to work and how to hand in. Its owner then only lists the parts.'},
+  }],
+  ['factory_plan_parts', 'Split a large task you own into small parts, so each builder gets one concrete point it can finish. Give each part an id, a title, its problem (one point, a few sentences), its acceptance, the test that proves it, and the parts it builds on (dependsOn). The board gives a part to a builder once the parts it builds on are accepted, tries a failed part again alone with another builder, checks all parts together at the end, and shares one budget between them. You are woken to integrate once every part is finished. action "get" reads the plan; "redo" has one finished or failed part done again (part, reason); "budget" changes the budget (supervisor only).', {
+    action:{type:'string',enum:['plan','get','redo','budget'],description:'plan (the default), get, redo or budget.'},
+    parentTask:{type:'string',description:'The task you split: the one you own.'},
+    parts:{type:'array',minItems:2,maxItems:50,items:{type:'object',additionalProperties:false,required:['id','title','problem','acceptance','test'],properties:{
+      id:{type:'string',description:'Short name: letters, digits, _ or -.'}, title:{type:'string'},
+      problem:{type:'string',description:'What to build for this one point, in a few sentences. One part is one point, not a list of them.'},
+      acceptance:{type:'string',description:'When this part is done.'},
+      test:{type:'string',description:'The test that proves it is done: file and what it checks, or the command.'},
+      dependsOn:{type:'array',items:{type:'string'},description:'Parts this one builds on. It starts once they are accepted.'},
+      checklist:{type:'array',maxItems:10,items:{type:'string'}}, gates:{type:'array',items:gateSchema},
+    }}},
+    builders:{type:'array',maxItems:50,items:{type:'string'},description:'Who builds the parts. Default: every builder of your team.'},
+    maxParallel:{type:'integer',minimum:1,maximum:50,description:'Parts worked on at the same time. Default: one per builder.'},
+    maxAttempts:{type:'integer',minimum:1,maximum:10,description:'Tries per part before the plan waits for a decision. Default 3.'},
+    maxRejections:{type:'integer',minimum:1,maximum:20,description:'Reviews that send an attempt back before another builder tries the part. Default 3.'},
+    partMinutes:{type:'integer',minimum:1,maximum:43200,description:'Time limit of one attempt, in minutes.'},
+    maxIdleTurns:{type:'integer',minimum:1,maximum:10000,description:'No-progress limit of one attempt: turns of its builder in a row with no hand-in and no further checklist item done.'},
+    minPartMinutes:{type:'integer',minimum:1,maximum:600,description:'With a budget in minutes: the shortest share worth starting a part with. Default 10.'},
+    maxPartChars:{type:'integer',minimum:300,maximum:6000,description:'Longest problem text of one part. Default 1500.'},
+    finalCheck:{type:'boolean',description:'Add a last part that puts all parts together and runs every test (default true).'},
+    budget:{type:'object',additionalProperties:false,properties:{minutes:{type:['integer','null'],minimum:1},attempts:{type:['integer','null'],minimum:1}},description:'One budget for all parts: minutes of work (each attempt gets its share of what is left as its time limit) and attempts in all.'},
+    instructions:{type:'string',maxLength:8000,description:'Rules every part follows (how to work, how to hand in). Default: the partInstructions of the task.'},
+    verificationPolicy:verificationPolicySchema,
+    part:{type:'string',description:'For redo: the part to do again.'}, reason:{type:'string',description:'For redo: why.'},
   }],
   ['factory_task_progress', 'Report the progress of a task you own: send its whole checklist each time, every item with its status (pending, in_progress, done or cancelled). Items given out with the task stay on the list; mark one cancelled rather than leaving it out. The supervisor, the observatory and the reviewer see "3 of 5 done", and items still open are listed when you hand in.', {
     taskId:{type:'string'}, items:{type:'array',minItems:1,maxItems:100,items:{type:'object',required:['content','status'],additionalProperties:false,properties:{content:{type:'string'},status:{type:'string',enum:['pending','in_progress','done','cancelled']}}}},
@@ -48,7 +74,7 @@ export const workflowTools = [
     action: { type: 'string', enum: ['list','get','build'] }, name: { type: 'string' }, input: { type: 'object' },
   }],
 ].map(([name,description,properties]) => ({ name, description, inputSchema: { type: 'object', properties, additionalProperties: false,
-  ...(name==='factory_assign'?{required:['taskId','assignee','problem','acceptance','verificationPolicy']}:name==='factory_review'?{required:['candidateId','accepted','rationale']}:name==='factory_task_progress'?{required:['taskId','items']}:{}),
+  ...(name==='factory_assign'?{required:['taskId','assignee','problem','acceptance','verificationPolicy']}:name==='factory_review'?{required:['candidateId','accepted','rationale']}:name==='factory_task_progress'?{required:['taskId','items']}:name==='factory_plan_parts'?{required:['parentTask']}:{}),
 } }));
 
 export function callWorkflowTool(workflow, actor, name, args = {}, { supervisor = false, authorize = () => {} } = {}) {
@@ -77,6 +103,15 @@ export function callWorkflowTool(workflow, actor, name, args = {}, { supervisor 
     const input={...args,reviewerId:reviewers[0].id};authorize(input);return workflow.createTask(input);
   }
   if(name==='factory_review')return workflow.review(args.candidateId,actor,args);
+  if(name==='factory_plan_parts'){
+    const {action='plan',...input}=args;
+    // A lead names only builders it may assign (its own team), and on a cloud board only its own machine: authorize.
+    if(action==='plan')return workflow.planParts(input,actor,{supervisor,authorize});
+    if(action==='get')return workflow.partPlan(input.parentTask);
+    if(action==='redo')return workflow.redoPart(input.parentTask,input.part,actor,{reason:input.reason,supervisor});
+    if(action==='budget'){if(!supervisor)throw new Error('Only the supervisor changes the budget of a plan.');return workflow.setPartBudget(input.parentTask,input.budget);}
+    throw new TypeError('action is plan, get, redo or budget.');
+  }
   if(name==='factory_task_progress')return workflow.reportProgress(args.taskId,actor,args.items,{supervisor});
   if (name === 'factory_workflow') {
     if (args.action === 'create') { coordinator(); authorize(args.input); return workflow.createTask(args.input); }

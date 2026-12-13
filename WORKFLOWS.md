@@ -100,11 +100,77 @@ as idle; `maxTaskMinutes` is what frees its task.
 
 ### Plan large jobs in parts
 
-A job far too large for one run is planned in parts with `flujo-factory/work-parts`,
-independent of what a part contains. It cuts a large dependency graph into parts of
-a limited size (circles stay together when they fit, widely used nodes go into
-foundation parts first, the rest is grouped by size-constrained label propagation,
-Meyerhenke, Sanders and Schulz 2014), orders them in waves, keeps a `PartLedger` with one atomically written file per part and
+A task too large for one agent is split into small parts that an agent can finish.
+Its owner (a lead) or the supervisor calls `factory_plan_parts` with the parent task
+and its parts. Each part is one concrete point: an `id`, a `title`, its `problem` in a
+few sentences, its `acceptance`, the `test` that proves it, and `dependsOn`, the parts
+it builds on. The board then does the rest:
+
+* **Order.** Parts are ordered in waves by what they build on. A part goes to a
+  builder only once every part it builds on is accepted, so each builder gets one
+  small task it can start at once, with the accepted work it builds on named in its
+  text. Parts that build on each other in a circle are refused ("make them one part,
+  or say which comes first").
+* **One point each.** A plan needs 2 to 50 parts. A part without a test, with a
+  problem over `maxPartChars` (default 1,500 characters) or listing more than six
+  points is refused, with every problem named in one message, so whoever splits the
+  job can fix them all at once.
+* **A ledger.** Each part has a record on the board (`src/work-parts/ledger.mjs`, in
+  the board's database): planned, running, done, needs-check or failed, its attempts
+  and what each spent. A finished part is never done again by accident.
+* **A failed part is tried again alone.** Each attempt is a child task
+  (`<parent>.<part>`, then `<parent>.<part>.a2`, ...) with the plan's limits:
+  `partMinutes` (a time limit), `maxIdleTurns` (a no-progress limit) and
+  `maxRejections` (default 3 reviews that send it back). An attempt that hits one is
+  taken from its builder (`task_released` with `to: 'next-attempt'`), and the part
+  goes to a builder who has not tried it yet; the parts that depend on it simply wait.
+  After `maxAttempts` (default 3) the part stops, the plan is `blocked`, and the
+  parent's owner gets a `parts_blocked` event and next action with the reason.
+  `{action: "redo", part, reason}` gives a part a fresh set of tries; the parent's
+  owner or the supervisor decides.
+* **Re-checks.** A finished part records the digest of every part it built on. When
+  a part is done again (`redo`) and comes out different, every finished part that
+  built on the old version is marked `needs-check` and gets a new-check attempt
+  ("start from your last accepted work, fix only what the change broke"). A result
+  with the same files changes nothing (early cutoff). The digest is the frozen
+  workspace snapshot (or the Git tree), so the same files give the same digest
+  whatever the hand-in is called.
+* **Checked together.** Unless `finalCheck: false`, a last part, `together`, puts
+  every accepted part in one place and runs every test the parts name. The parent's
+  owner is woken once, when every part is finished (one `dependency_ready` event with
+  `parts: 'done'`), integrates as before, and the review packet of the whole lists
+  every part's acceptance and test for the reviewer to check on the integrated result.
+* **One budget.** `budget: {minutes, attempts}` holds for all parts together. Each
+  attempt gets a fair share of the minutes left: what the running parts hold is set
+  aside first, and the rest is split between every part still to do. The share is the
+  attempt's time limit, so a part that finishes early leaves more for the rest. A
+  share below `minPartMinutes` (default 10) does not start; while other parts work the
+  plan waits for them, and once nothing runs it is `blocked` with what is left. The
+  supervisor changes the budget with `{action: "budget", budget: {minutes, attempts}}`.
+
+Builders default to every builder of the parent owner's team; `builders` names
+others (a lead only its own team, as with `factory_assign`), and each part is reviewed
+by its builder's own team reviewer. `maxParallel` (default: one per builder) caps the
+parts worked on at the same time, and a part goes to the builder with the fewest open
+tasks. The rules every part follows (how to work, how to hand in) come from
+`instructions`, or from the parent's `partInstructions`, which the supervisor can give
+with `factory_assign`, so the lead only lists the parts.
+
+While its parts are being worked on, the parent waits: its own time limit does not
+run out, and its owner's turns do not count as idle. Once every part is finished, or
+the plan is blocked, its clock starts again. Pausing the parent pauses the attempts
+being worked on, and resuming it resumes them. `factory_status`, `getTask` and
+`factory_plan_parts {action: "get"}` show the plan (`parts`): its status, every part
+with its current attempt and owner, and the budget. Events: `parts_planned`,
+`part_started`, `part_done`, `part_retry`, `part_failed`, `part_redo`, `parts_budget`
+(for the supervisor and observers; they wake nobody) and `parts_blocked` (wakes the
+parent's owner).
+
+The same pieces work without a board: `flujo-factory/work-parts` cuts a large
+dependency graph into parts of a limited size (circles stay together when they fit,
+widely used nodes go into foundation parts first, the rest is grouped by
+size-constrained label propagation, Meyerhenke, Sanders and Schulz 2014), orders
+them in waves, keeps a `PartLedger` with one atomically written file per part and
 resumable stages, marks parts for a new check when something they read changes, and
 shares one budget (`shareFor`, `ledgerShare`). Greenswarm plans jobs of up to
 500,000 objects with them.
