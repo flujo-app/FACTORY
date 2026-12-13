@@ -6,12 +6,19 @@ import { interpretVerification } from './verifier.mjs';
 import { randomUUID } from 'node:crypto';
 import { verifyWorkspaceArtifacts, workspacePath } from './workspace.mjs';
 import { assignedChecklist, checklistSummary, updatedChecklist } from './checklist.mjs';
-import { hasLimits, minutesInWords, taskLimits } from './limits.mjs';
+import { hasLimits, minutesInWords, taskLimits, MAX_TASK_MINUTES } from './limits.mjs';
+import { PartLedger, STATUS_WORDS } from '../work-parts/ledger.mjs';
+import { ledgerShare } from '../work-parts/budget.mjs';
+import { partPlanInput, partDefaultsInput, partProblem, partChecklist, boardLedgerStore, planSummary, candidateDigest, attemptTaskId } from './parts.mjs';
 
 const parse = row => row ? JSON.parse(row.body) : null;
 const required = (value, name) => { if (typeof value !== 'string' || !value.trim()) throw new TypeError(`${name} is required.`); return value; };
 const id = value => { if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(value ?? '')) throw new TypeError('Invalid workflow identifier.'); return value; };
 const list = value => { if (!Array.isArray(value)) throw new TypeError('Expected an array.'); return value; };
+/** Minutes from start to end, to the hundredth: what an attempt at a planned part spent of its plan's budget. */
+const minutesBetween = (start, end) => Math.max(0, Math.round(((end ?? start ?? 0) - (start ?? end ?? 0)) / 600) / 100);
+/** A child task the parent integrates: an earlier attempt at a planned part that a later attempt replaced does not count. */
+const integrates = (child, parentTask) => child.parentTask === parentTask && (!child.part || child.part.current);
 
 /** Durable workflow authority, backed by the same tasks, leases and delivery fences as FactoryControl. */
 export class FactoryWorkflow {
@@ -33,6 +40,9 @@ export class FactoryWorkflow {
       CREATE TABLE IF NOT EXISTS workflow_owners(task TEXT PRIMARY KEY REFERENCES tasks(id), body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_limit_state(task TEXT PRIMARY KEY REFERENCES tasks(id), body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_turns(agent TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workflow_part_plans(parent TEXT PRIMARY KEY REFERENCES tasks(id), body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workflow_parts(parent TEXT NOT NULL REFERENCES tasks(id), part TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(parent,part));
+      CREATE TABLE IF NOT EXISTS workflow_part_tasks(task TEXT PRIMARY KEY REFERENCES tasks(id), parent TEXT NOT NULL, part TEXT NOT NULL, attempt INTEGER NOT NULL);
     `);
     this.db.prepare('INSERT OR IGNORE INTO workflow_meta VALUES(1,?)').run(randomUUID());
   }
@@ -59,19 +69,15 @@ export class FactoryWorkflow {
     if(!['objective','review-only'].includes(verificationPolicy.mode) || verificationPolicy.mode==='review-only' && (!verificationPolicy.reason || gates.length)
       || verificationPolicy.mode==='objective' && !gates.length)throw new TypeError('Declare objective gates, or an explicit review-only policy with its reason.');
     list(dependencies).forEach(id); if (new Set(dependencies).size !== dependencies.length || dependencies.includes(taskId)) throw new TypeError('Dependencies must be unique and acyclic.');
-    list(gates).forEach(gate => {
-      id(gate.id); required(gate.command, 'gate command'); list(gate.args).forEach(arg => { if (typeof arg !== 'string') throw new TypeError('Command arguments must be strings.'); });
-      if (!['exit-code','node-tap','json-summary'].includes(gate.adapter)) throw new TypeError('Gate adapter must be exit-code, node-tap or json-summary. Use exit-code for assertion scripts; $node selects the runner Node binary.');
-      if (!['development','publication','release','live'].includes(gate.scope)) throw new TypeError('Gate scope must be development, publication, release or live; choose the scope authorized by the task.');
-      if (gate.timeoutMs !== undefined && (!Number.isSafeInteger(gate.timeoutMs) || gate.timeoutMs < 1)) throw new TypeError('Invalid optional verifier timeout.');
-      if (gate.minimumTests !== undefined && (!Number.isSafeInteger(gate.minimumTests) || gate.minimumTests < 1)) throw new TypeError('minimumTests must be positive.');
-      if(gate.writablePaths!==undefined)list(gate.writablePaths).forEach(path=>workspacePath(this.artifacts.directory,path));
-    });
-    if (new Set(gates.map(g => g.id)).size !== gates.length) throw new TypeError('Gate identifiers must be unique.');
+    this.checkGates(gates);
+    const partInstructions = input.partInstructions ?? undefined;
+    if (partInstructions !== undefined && (typeof partInstructions !== 'string' || !partInstructions.trim() || partInstructions.length > 8000)) throw new TypeError('partInstructions is a text of at most 8000 characters.');
+    const partDefaults = partDefaultsInput(input.partDefaults);
     for (const member of Array.isArray(limits.releaseTo) ? limits.releaseTo : [])
       if (member === 'root' || !this.db.prepare("SELECT 1 FROM cells WHERE id=? AND status='ready' AND role IN ('developer','coordinator')").get(member)) throw new Error(`releaseTo names ${member}, who is not a ready builder or lead on this board.`);
     // A task without a checklist or limits keeps exactly the body (and so the identity) it always had.
-    const body = JSON.parse(JSON.stringify({ taskId, projectId, branch, problem, acceptance, baseline, assignee, reviewerId, parentTask, dependencies, gates, template, context:taskContext, verificationPolicy, ...(checklist ? { checklist } : {}), ...limits }));
+    const body = JSON.parse(JSON.stringify({ taskId, projectId, branch, problem, acceptance, baseline, assignee, reviewerId, parentTask, dependencies, gates, template, context:taskContext, verificationPolicy, ...(checklist ? { checklist } : {}), ...limits,
+      ...(partInstructions ? { partInstructions: partInstructions.trim() } : {}), ...(partDefaults ? { partDefaults } : {}) }));
     return this.control.transaction(() => {
       for (const dependency of dependencies) this.getTask(dependency);
       if (parentTask) {
@@ -91,6 +97,18 @@ export class FactoryWorkflow {
       }
       return this.getTask(taskId);
     });
+  }
+  /** The board's own check of executable gates, also used for the gates of planned parts. */
+  checkGates(gates) {
+    list(gates).forEach(gate => {
+      id(gate.id); required(gate.command, 'gate command'); list(gate.args).forEach(arg => { if (typeof arg !== 'string') throw new TypeError('Command arguments must be strings.'); });
+      if (!['exit-code','node-tap','json-summary'].includes(gate.adapter)) throw new TypeError('Gate adapter must be exit-code, node-tap or json-summary. Use exit-code for assertion scripts; $node selects the runner Node binary.');
+      if (!['development','publication','release','live'].includes(gate.scope)) throw new TypeError('Gate scope must be development, publication, release or live; choose the scope authorized by the task.');
+      if (gate.timeoutMs !== undefined && (!Number.isSafeInteger(gate.timeoutMs) || gate.timeoutMs < 1)) throw new TypeError('Invalid optional verifier timeout.');
+      if (gate.minimumTests !== undefined && (!Number.isSafeInteger(gate.minimumTests) || gate.minimumTests < 1)) throw new TypeError('minimumTests must be positive.');
+      if(gate.writablePaths!==undefined)list(gate.writablePaths).forEach(path=>workspacePath(this.artifacts.directory,path));
+    });
+    if (new Set(gates.map(g => g.id)).size !== gates.length) throw new TypeError('Gate identifiers must be unique.');
   }
   candidate(candidateId) {
     const value = parse(this.db.prepare('SELECT body FROM workflow_candidates WHERE id=?').get(candidateId));
@@ -113,7 +131,11 @@ export class FactoryWorkflow {
     // A task a limit took from its owner: who has it now, and each time it moved. Nothing changes for any other task.
     const owner = parse(this.db.prepare('SELECT body FROM workflow_owners WHERE task=?').get(taskId));
     const limit = hasLimits(spec) ? this.#limitState(taskId, false) : null;
+    // A task that is one attempt at a planned part, and a task split into planned parts (factory_plan_parts).
+    const part = this.#partTask(taskId), plan = this.#hasPlan(taskId) ? this.#summary(taskId) : null;
     return { ...spec, ...(owner ? { assignee: owner.assignee, reviewerId: owner.reviewerId, releases: owner.releases } : {}), ...(progress ? { checklist: progress } : {}),
+      ...(part ? { part: { parentTask: part.parent, id: part.part, attempt: part.attempt, current: part.attempt === this.#latestAttempt(part.parent, part.part) } } : {}),
+      ...(plan ? { parts: plan } : {}),
       ...(limit ? { limitState: { since: this.#since(limit), idleTurns: limit.idleTurns, ...(spec.maxTaskMinutes ? { dueAt: this.#since(limit) + spec.maxTaskMinutes * 60000 } : {}) } } : {}),
       status, coreStatus: core.status, candidate, review, verifications, waitingFor, paused: Boolean(row.paused),
       lease: core.status === 'running' ? { owner: core.owner, epoch: core.epoch, expires: core.expires, controlEpoch: core.control_epoch } : null };
@@ -148,6 +170,9 @@ export class FactoryWorkflow {
   listTasks() { return this.db.prepare('SELECT id FROM workflow_tasks ORDER BY id').all().map(row => this.getTask(row.id)); }
   active(taskId) {
     this.control.active(); const task = this.getTask(taskId);
+    // An attempt at a planned part that went to another builder says so, rather than only "paused".
+    const moved = task.paused && task.releases?.at(-1)?.to === 'next-attempt' ? task.releases.at(-1) : null;
+    if (moved) throw new Error(`${taskId} was taken from ${moved.from}: ${moved.reason}. Another builder tries this part now.`);
     if (task.paused || task.waitingFor.length) throw new Error('Task is paused or waiting for a dependency.');
     return task;
   }
@@ -171,14 +196,15 @@ export class FactoryWorkflow {
     } else if (!source || typeof source.repository !== 'string' || !/^[a-f0-9]{40}$/.test(source.commit ?? '') || !/^[a-f0-9]{40}$/.test(source.tree ?? '') || !/^[a-f0-9]{40}$/.test(source.baseline ?? '')) throw new TypeError('Select an immutable workspace snapshot or Git source identity.');
     if (!list(artifacts).length) throw new TypeError('A candidate needs portable artifact bytes.');
     for (const artifact of artifacts) { required(artifact.name, 'artifact name'); required(artifact.kind, 'artifact kind'); this.artifacts.get(artifact.ref); }
-    const contributions=this.listTasks().filter(child=>child.parentTask===taskId).map(child=>({taskId:child.taskId,candidateRef:child.candidate?.manifestRef??null}));
+    const contributions=this.listTasks().filter(child=>integrates(child,taskId)).map(child=>({taskId:child.taskId,candidateRef:child.candidate?.manifestRef??null}));
     const manifest = { schemaVersion: 1, taskId, submissionId, source, artifacts, summary, resolvedFindings: list(resolvedFindings).map(id), ...(contributions.length?{contributions}:{}) };
     const manifestRef = this.artifacts.putJSON(manifest).ref;
     return this.control.transaction(() => {
       const task = this.active(taskId); if (actor !== task.assignee) throw new Error(this.#notOwner(task, actor, 'Only the assigned implementer may submit.'));
       const old = parse(this.db.prepare('SELECT body FROM workflow_candidates WHERE id=?').get(submissionId));
       if (old) { if (old.manifestRef !== manifestRef || old.taskId !== taskId) throw new Error('Submission identity conflicts.'); return old; }
-      const children=this.listTasks().filter(child=>child.parentTask===taskId);
+      const children=this.listTasks().filter(child=>integrates(child,taskId));
+      if(task.parts&&task.parts.status!=='done')throw new Error(`Integrate once every part is finished. Still open: ${task.parts.parts.filter(p=>p.status!=='done').map(p=>`${p.id} (${p.words})`).join(', ')}.`);
       if(children.some(child=>!['accepted','delivered'].includes(child.status)))throw new Error('Integrate child work only after its independent acceptance; unfinished requirements remain open.');
       if(contentDigest(children.map(child=>({taskId:child.taskId,candidateRef:child.candidate?.manifestRef??null})))!==contentDigest(contributions))throw new Error('Child work changed during integration capture.');
       if (source.baseline !== task.baseline) throw new Error('Candidate baseline differs from the frozen task.');
@@ -277,7 +303,9 @@ export class FactoryWorkflow {
       this.event('dependency_ready', dependent.taskId, dependent.assignee, { dependency: taskId });
       this.#restartClock(dependent.taskId);
     }
-    if(accepted && task.parentTask){const parent=this.getTask(task.parentTask);this.event('dependency_ready',parent.taskId,parent.assignee,{child:taskId,candidateRef:task.candidate.manifestRef});}
+    // A planned part wakes the parent's owner only once every part is finished (#planState), not part by part.
+    if(accepted && task.parentTask && !task.part){const parent=this.getTask(task.parentTask);this.event('dependency_ready',parent.taskId,parent.assignee,{child:taskId,candidateRef:task.candidate.manifestRef});}
+    if (task.part?.current) this.#partSettled(task, accepted);
   }
   revise(taskId, actor) {
     return this.control.transaction(() => {
@@ -298,6 +326,8 @@ export class FactoryWorkflow {
         this.event(paused ? 'interrupted' : 'resumed', taskId, task.assignee, {});
         // A resumed task gets its limits afresh: a new stretch of work starts the count again.
         if (!paused) this.#restartClock(taskId);
+        // The parts of a planned task stop and go on with it.
+        if (task.parts) this.#holdParts(taskId, paused);
       }
       return this.getTask(taskId);
     });
@@ -305,9 +335,16 @@ export class FactoryWorkflow {
   reviewPacket(candidateId) {
     const candidate = this.candidate(candidateId), task = this.getTask(candidate.taskId);
     const open = candidate.checklist?.open ?? [];
+    // A task built in parts: the reviewer of the whole checks every part's point and test on the integrated result.
+    const ledger = task.parts ? this.#ledger(task.taskId) : null;
+    const parts = ledger ? ledger.ids().map(part => ledger.planned(part)).filter(planned => !planned.together).map(planned => {
+      const current = task.parts.parts.find(item => item.id === planned.id);
+      return { id: planned.id, title: planned.title, acceptance: planned.acceptance, test: planned.test, taskId: current?.taskId ?? null, candidateId: current?.candidateId ?? null };
+    }) : null;
     return { problem: task.problem, acceptance: task.acceptance, baseline: task.baseline, gates: task.gates, candidate,
-      contributions:candidate.contributions??[], ...(task.checklist ? { checklist: task.checklist } : {}),
+      contributions:candidate.contributions??[], ...(task.checklist ? { checklist: task.checklist } : {}), ...(parts ? { parts } : {}),
       instructions: 'Inspect frozen bytes against the original requirements. Return findings; do not silently repair the candidate.'
+        + (parts ? ` This job was built in ${parts.length} parts: check each part's acceptance and run each part's test on this integrated result.` : '')
         + (candidate.checklist ? ` Checklist at hand-in: ${candidate.checklist.summary}.${open.length ? ` Still open: ${open.join('; ')}.` : ''}` : '') };
   }
   /**
@@ -357,6 +394,8 @@ export class FactoryWorkflow {
       for (const { task: taskId } of due) {
         const task = this.getTask(taskId), limit = this.#limitState(taskId);
         if (!['ready', 'running', 'revision_required'].includes(task.status) || this.#since(limit) + task.maxTaskMinutes * 60000 > now) continue;
+        // While its parts are being worked on, a planned task waits for them: each part has its own limits and the plan its budget.
+        if (task.parts?.status === 'working') continue;
         released.push(this.#release(task, 'time-limit', `no accepted hand-in ${minutesInWords(task.maxTaskMinutes)} after it was given to ${task.assignee}`, now));
       }
       return { released };
@@ -367,8 +406,9 @@ export class FactoryWorkflow {
     const from = task.assignee, previous = parse(this.db.prepare('SELECT body FROM workflow_owners WHERE task=?').get(task.taskId));
     const releases = previous?.releases ?? [], original = parse(this.db.prepare('SELECT body FROM workflow_tasks WHERE id=?').get(task.taskId)).assignee;
     const tried = new Set([original, from, ...releases.flatMap(release => [release.from, release.to])]);
-    const target = this.#releaseTarget(task, tried);
-    const release = { at, rule, reason, from, to: target?.assignee ?? 'supervisor' };
+    // An attempt at a planned part is not handed on: its part gets a new attempt with another builder, or, with no tries left, waits for the supervisor.
+    const target = task.part ? null : this.#releaseTarget(task, tried);
+    const release = { at, rule, reason, from, to: target?.assignee ?? (task.part?.current && this.#triesLeft(task.part.parentTask, task.part.id) ? 'next-attempt' : 'supervisor') };
     // The old owner's claim ends at once: it can no longer renew it or hand in, and a new owner can claim.
     if (task.coreStatus === 'running') this.db.prepare('UPDATE tasks SET expires=0 WHERE id=?').run(task.taskId);
     const owner = target ?? { assignee: from, reviewerId: task.reviewerId };
@@ -379,7 +419,240 @@ export class FactoryWorkflow {
     this.#saveLimitState(task.taskId, { ...limit, since: at, idleTurns: 0 });
     this.event('task_released', task.taskId, from, release);
     if (target) this.event('assignment_available', task.taskId, target.assignee, { releasedFrom: from, rule, reason });
+    if (!target && task.parts) this.#holdParts(task.taskId, true);
+    if (task.part?.current) this.#partFailed(task, release);
     return { taskId: task.taskId, ...release };
+  }
+  /**
+   * Splits `parentTask` into small parts (factory_plan_parts; src/workflows/parts.mjs, WORKFLOWS.md "Plan large jobs in
+   * parts"). Its owner or the supervisor calls it. The parts that can start get builders at once; the others follow as
+   * the parts they build on are accepted. Giving the same plan again returns it as it stands.
+   */
+  planParts(input, actor, { supervisor = false, authorize = () => {} } = {}) {
+    const parentTask = id(input?.parentTask);
+    return this.control.transaction(() => {
+      const parent = this.getTask(parentTask);
+      if (!supervisor && actor !== parent.assignee) throw new Error(this.#notOwner(parent, actor, `Only ${parent.assignee}, who owns ${parentTask}, or the supervisor splits it into parts.`));
+      if (parent.part) throw new Error(`${parentTask} is already one part of ${parent.part.parentTask}: build it as it is. If it is still too big, tell the owner of ${parent.part.parentTask}.`);
+      const checked = partPlanInput(input, { checkGates: gates => this.checkGates(gates), partInstructions: parent.partInstructions, partDefaults: parent.partDefaults });
+      const builders = checked.builders ?? this.db.prepare("SELECT id FROM cells WHERE parent_id=? AND role='developer' AND status='ready' ORDER BY id").all(this.#teamOf(parent.assignee)).map(row => row.id);
+      if (!builders.length) throw new Error(`The team of ${parent.assignee} has no builder for the parts; name them in builders.`);
+      for (const builder of builders) {
+        const cell = this.db.prepare("SELECT role,parent_id FROM cells WHERE id=? AND status='ready'").get(builder);
+        if (!cell || builder === 'root' || !['developer','coordinator'].includes(cell.role)) throw new Error(`${builder} is not a ready builder or lead on this board.`);
+        // A lead gives parts to its own team, or to a lead directly below it, as with factory_assign.
+        if (!supervisor && (cell.role === 'coordinator' ? builder : cell.parent_id) !== actor && !(cell.role === 'coordinator' && cell.parent_id === actor)) throw new Error(`builders may name only your own team; ${builder} is not in it.`);
+        authorize({ assignee: builder, reviewerId: this.#reviewerFor(builder, parent.reviewerId) });
+      }
+      const store = boardLedgerStore(this.db, parentTask), existed = Boolean(store.readPlan());
+      if (!existed && !['ready','running','revision_required'].includes(parent.status)) throw new Error(`${parentTask} is ${parent.status}; plan its parts while its owner works on it.`);
+      const body = { parentTask, builders, ...checked.options, budget: checked.budget, instructions: checked.instructions, verificationPolicy: checked.verificationPolicy, parts: checked.parts, state: { status: 'working' } };
+      try { PartLedger.create(store, body, { clock: this.clock }); }
+      catch (error) {
+        if (!/another plan/.test(error.message)) throw error;
+        throw new Error(`${parentTask} already has another plan. Read it with factory_plan_parts {action:"get", parentTask:"${parentTask}"}; to do one part again use {action:"redo", part, reason}.`);
+      }
+      if (!existed) {
+        this.event('parts_planned', parentTask, null, { parts: checked.parts.map(part => part.id), builders });
+        this.#progressed(parentTask);
+        this.#advanceParts(parentTask);
+      }
+      return this.partPlan(parentTask);
+    });
+  }
+  /** The plan of a task split into parts: each part with where it stands, its current attempt, and the budget. */
+  partPlan(parentTask) {
+    id(parentTask);
+    if (!this.#hasPlan(parentTask)) throw new Error(`${parentTask} has no plan of parts.`);
+    const plan = this.#ledger(parentTask).plan;
+    return { ...this.#summary(parentTask), builders: plan.builders, options: { maxParallel: plan.maxParallel ?? plan.builders.length, maxAttempts: plan.maxAttempts, maxRejections: plan.maxRejections,
+      ...(plan.partMinutes ? { partMinutes: plan.partMinutes } : {}), ...(plan.maxIdleTurns ? { maxIdleTurns: plan.maxIdleTurns } : {}), minPartMinutes: plan.minPartMinutes, finalCheck: plan.finalCheck } };
+  }
+  /**
+   * One finished or failed part is done again, for a reason (for example the review of the whole found it wrong). The
+   * parent's owner or the supervisor decides. The part gets a fresh set of tries; parts that built on it are checked
+   * again if it comes out different.
+   */
+  redoPart(parentTask, part, actor, { reason, supervisor = false } = {}) {
+    id(parentTask); required(reason, 'reason');
+    return this.control.transaction(() => {
+      const parent = this.getTask(parentTask);
+      if (!parent.parts) throw new Error(`${parentTask} has no plan of parts.`);
+      if (!supervisor && actor !== parent.assignee) throw new Error(this.#notOwner(parent, actor, `Only ${parent.assignee}, who owns ${parentTask}, or the supervisor has a part done again.`));
+      if (!['ready','running','revision_required','paused'].includes(parent.status)) throw new Error(`${parentTask} is ${parent.status}; have a part done again before or after the review of the whole, not during it.`);
+      const ledger = this.#ledger(parentTask), state = ledger.part(part), at = this.clock();
+      if (!['done','needs-check','failed'].includes(state.status)) throw new Error(`Part ${part} is ${STATUS_WORDS[state.status]}; only a finished or failed part is done again.`);
+      ledger.retry(part, { reason: `${supervisor ? 'the supervisor' : actor} asked for it: ${reason.trim()}`, at });
+      ledger.updatePlan({ extraAttempts: { ...(ledger.plan.extraAttempts ?? {}), [part]: state.attempt } });
+      this.event('part_redo', parentTask, null, { part, reason: reason.trim(), by: supervisor ? 'supervisor' : actor });
+      this.#advanceParts(parentTask);
+      return this.partPlan(parentTask);
+    });
+  }
+  /** The supervisor changes the budget of a plan: { minutes, attempts }, each a whole number or null for no limit. */
+  setPartBudget(parentTask, budget) {
+    id(parentTask);
+    if (!budget || typeof budget !== 'object' || Array.isArray(budget) || !Object.keys(budget).length || Object.keys(budget).some(key => !['minutes','attempts'].includes(key))
+      || Object.values(budget).some(value => value !== null && (!Number.isSafeInteger(value) || value < 1))) throw new TypeError('budget is {minutes, attempts}: whole numbers, or null for no limit.');
+    return this.control.transaction(() => {
+      if (!this.#hasPlan(parentTask)) throw new Error(`${parentTask} has no plan of parts.`);
+      const ledger = this.#ledger(parentTask), next = { ...ledger.plan.budget };
+      for (const [key, value] of Object.entries(budget)) { if (value === null) delete next[key]; else next[key] = value; }
+      ledger.updatePlan({ budget: next });
+      this.event('parts_budget', parentTask, null, { budget: next });
+      this.#advanceParts(parentTask);
+      return this.partPlan(parentTask);
+    });
+  }
+  #hasPlan(taskId) { return Boolean(this.db.prepare('SELECT 1 FROM workflow_part_plans WHERE parent=?').get(taskId)); }
+  #ledger(parentTask) { return new PartLedger(boardLedgerStore(this.db, parentTask)); }
+  #partTask(taskId) { return this.db.prepare('SELECT parent,part,attempt FROM workflow_part_tasks WHERE task=?').get(taskId) ?? null; }
+  #latestAttempt(parentTask, part) { return this.db.prepare('SELECT max(attempt) AS n FROM workflow_part_tasks WHERE parent=? AND part=?').get(parentTask, part).n; }
+  #summary(parentTask) { return planSummary(this.#ledger(parentTask), this.#attempts(parentTask)); }
+  /** The latest attempt of each part: its task, who has it, and its hand-in. */
+  #attempts(parentTask) {
+    const latest = new Map();
+    for (const row of this.db.prepare('SELECT p.task,p.part,p.attempt,w.body,w.current,o.body AS owner FROM workflow_part_tasks p JOIN workflow_tasks w ON w.id=p.task LEFT JOIN workflow_owners o ON o.task=p.task WHERE p.parent=? ORDER BY p.attempt').all(parentTask))
+      latest.set(row.part, { taskId: row.task, attempt: row.attempt, assignee: JSON.parse(row.owner ?? row.body).assignee, candidateId: row.current ?? null });
+    return latest;
+  }
+  #teamOf(agent) { const cell = this.db.prepare('SELECT role,parent_id FROM cells WHERE id=?').get(agent); return cell?.role === 'coordinator' ? agent : cell?.parent_id ?? null; }
+  /** The reviewer of a builder's part: its own team's one ready reviewer, as factory_assign picks it, or the parent's. */
+  #reviewerFor(builder, fallback) {
+    const reviewers = this.db.prepare("SELECT id FROM cells WHERE parent_id=? AND role='verifier' AND status='ready'").all(this.#teamOf(builder));
+    return reviewers.length === 1 && reviewers[0].id !== builder ? reviewers[0].id : fallback;
+  }
+  #triesLeft(parentTask, part) {
+    const ledger = this.#ledger(parentTask), plan = ledger.plan;
+    return ledger.part(part).attempt < plan.maxAttempts + (plan.extraAttempts?.[part] ?? 0);
+  }
+  /** A ready builder who has not tried this part yet if there is one, and of those the one with the fewest open tasks. */
+  #pickBuilder(parentTask, part, builders) {
+    const ready = builders.filter(agent => this.db.prepare("SELECT 1 FROM cells WHERE id=? AND status='ready' AND role IN ('developer','coordinator')").get(agent));
+    if (!ready.length) return null;
+    const owner = row => JSON.parse(row.owner ?? row.body).assignee;
+    const tried = new Set(this.db.prepare('SELECT w.body,o.body AS owner FROM workflow_part_tasks p JOIN workflow_tasks w ON w.id=p.task LEFT JOIN workflow_owners o ON o.task=p.task WHERE p.parent=? AND p.part=?').all(parentTask, part).map(owner));
+    const open = new Map();
+    for (const row of this.db.prepare("SELECT w.body,o.body AS owner FROM workflow_tasks w JOIN tasks t ON t.id=w.id LEFT JOIN workflow_owners o ON o.task=w.id WHERE w.paused=0 AND t.status NOT IN ('verified','delivered','cancelled')").all())
+      open.set(owner(row), (open.get(owner(row)) ?? 0) + 1);
+    const fresh = ready.filter(agent => !tried.has(agent)), pool = fresh.length ? fresh : ready;
+    return pool.reduce((best, agent) => (open.get(agent) ?? 0) < (open.get(best) ?? 0) ? agent : best);
+  }
+  /** Gives the parts that can start now to builders, within the plan's places and budget, then updates the plan's status. */
+  #advanceParts(parentTask) {
+    const ledger = this.#ledger(parentTask), plan = ledger.plan, parent = this.getTask(parentTask);
+    let short = null;
+    if (!parent.paused && ['ready','running','revision_required'].includes(parent.status)) for (;;) {
+      const states = ledger.parts(), next = ledger.ready()[0];
+      const slots = (plan.maxParallel ?? plan.builders.length) - states.filter(state => state.status === 'running').length;
+      if (slots <= 0 || !next) break;
+      const used = states.reduce((sum, state) => sum + state.attempt, 0);
+      if (plan.budget.attempts && used >= plan.budget.attempts) { short = `all ${plan.budget.attempts} attempts of its budget are used`; break; }
+      let minutes = plan.partMinutes ?? null;
+      if (plan.budget.minutes) {
+        const counts = ledger.counts();
+        // A fair share: what is left after what the running parts hold, split between every part still to do.
+        const waiting = counts.planned + counts['needs-check'];
+        const share = ledgerShare(ledger, { minutes: plan.budget.minutes }, { slots: waiting, floor: { minutes: plan.minPartMinutes }, waiting });
+        if (share.refused) { short = `its budget has ${share.left} of ${share.cap} minutes left, and a part needs at least ${plan.minPartMinutes}`; break; }
+        minutes = Math.min(minutes ?? Infinity, Math.floor(share.share.minutes), MAX_TASK_MINUTES);
+      }
+      const builder = this.#pickBuilder(parentTask, next, plan.builders);
+      if (!builder) { short = 'none of its builders is ready on the board'; break; }
+      this.#startPart(parent, ledger, next, builder, minutes);
+    }
+    this.#planState(parent, ledger, short);
+  }
+  /** Can never undo the review or release that ended another part: a part that cannot be given out shows on the plan. */
+  #advanceSafely(parentTask) {
+    try { this.control.transaction(() => this.#advanceParts(parentTask)); }
+    catch (error) {
+      try { this.control.transaction(() => this.#planState(this.getTask(parentTask), this.#ledger(parentTask), `a part could not be given out (${error.message})`)); }
+      catch { /* The plan keeps its last status; the next event tries again. */ }
+    }
+  }
+  /** One attempt at one part: a small child task of the parent, for one builder, with the part's limits. */
+  #startPart(parent, ledger, part, builder, minutes) {
+    const planned = ledger.planned(part), state = ledger.part(part), plan = ledger.plan, attempt = state.attempt + 1;
+    const attempts = this.#attempts(parent.taskId);
+    const builtOn = planned.dependsOn.map(dep => ({ id: dep, title: ledger.planned(dep).title, acceptance: ledger.planned(dep).acceptance, test: ledger.planned(dep).test, ...attempts.get(dep) }));
+    const check = state.status === 'needs-check';
+    const taskId = attemptTaskId(parent.taskId, part, attempt, contentDigest(parent.taskId));
+    const problem = partProblem({ parent: parent.taskId, part: planned, plan, attempt, why: state.why, builtOn, together: builtOn,
+      previous: check ? attempts.get(part) : null, staleBecause: check ? state.staleBecause : null });
+    this.createTask({ taskId, projectId: parent.projectId, baseline: parent.baseline, assignee: builder, reviewerId: this.#reviewerFor(builder, parent.reviewerId),
+      problem, acceptance: planned.acceptance, parentTask: parent.taskId, gates: planned.gates ?? [], verificationPolicy: planned.gates ? { mode: 'objective' } : plan.verificationPolicy,
+      checklist: partChecklist(planned), context: { plan: parent.taskId, part, attempt },
+      ...(minutes ? { maxTaskMinutes: minutes } : {}), ...(plan.maxIdleTurns ? { maxIdleTurns: plan.maxIdleTurns } : {}) });
+    this.db.prepare('INSERT INTO workflow_part_tasks VALUES(?,?,?,?)').run(taskId, parent.taskId, part, attempt);
+    ledger.start(part, { inputs: ledger.inputsOf(part), reserve: minutes && plan.budget.minutes ? { minutes } : {}, at: this.clock(), note: check ? undefined : state.why ?? undefined });
+    this.event('part_started', parent.taskId, null, { part, attempt, taskId, assignee: builder, ...(minutes ? { maxTaskMinutes: minutes } : {}) });
+  }
+  /** The current attempt at a part was reviewed: accepted, the part is finished; sent back too often, it is tried again. */
+  #partSettled(task, accepted) {
+    const { parentTask, id: part } = task.part, ledger = this.#ledger(parentTask), state = ledger.part(part), at = this.clock();
+    if (state.status !== 'running') return;
+    if (accepted) {
+      const { stale } = ledger.finish(part, { output: candidateDigest(task.candidate), spent: { minutes: minutesBetween(state.startedAt, at) }, at });
+      this.event('part_done', parentTask, null, { part, attempt: state.attempt, taskId: task.taskId, ...(stale.length ? { needsCheck: stale } : {}) });
+      this.#advanceSafely(parentTask);
+      return;
+    }
+    const rejections = this.db.prepare("SELECT count(*) AS n FROM workflow_events WHERE task=? AND type='revision_required'").get(task.taskId).n;
+    if (rejections >= ledger.plan.maxRejections) this.#release(this.getTask(task.taskId), 'rejected', `its reviewer sent it back ${rejections} time${rejections === 1 ? '' : 's'}`);
+  }
+  /** The current attempt at a part was taken from its builder: the part is tried again alone, or waits with no tries left. */
+  #partFailed(task, release) {
+    const { parentTask, id: part } = task.part, ledger = this.#ledger(parentTask), state = ledger.part(part);
+    if (state.status !== 'running') return;
+    ledger.fail(part, { reason: release.reason, spent: { minutes: minutesBetween(state.startedAt, release.at) }, at: release.at });
+    if (release.to === 'next-attempt') {
+      ledger.retry(part, { reason: release.reason, at: release.at });
+      this.event('part_retry', parentTask, null, { part, attempt: state.attempt, taskId: task.taskId, reason: release.reason });
+    } else this.event('part_failed', parentTask, null, { part, attempts: state.attempt, taskId: task.taskId, reason: release.reason });
+    this.#advanceSafely(parentTask);
+  }
+  /** Where the plan stands: working, done (its owner is woken to integrate) or blocked (its owner is told why). */
+  #planState(parent, ledger, short) {
+    const old = ledger.plan.state ?? { status: 'working' }, states = ledger.parts();
+    const failed = states.find(state => state.status === 'failed'), running = states.some(state => state.status === 'running');
+    const next = ledger.complete() ? { status: 'done' }
+      : failed ? { status: 'blocked', reason: `part ${failed.id} did not finish after ${failed.attempt} ${failed.attempt === 1 ? 'try' : 'tries'}: ${failed.why}` }
+        : !running && short ? { status: 'blocked', reason: `no part can start: ${short}` } : { status: 'working' };
+    if (old.status === next.status && old.reason === next.reason) return;
+    ledger.updatePlan({ state: { ...next, at: this.clock() } });
+    if (next.status === 'done') {
+      this.event('dependency_ready', parent.taskId, parent.assignee, { parts: 'done', candidates: Object.fromEntries([...this.#attempts(parent.taskId)].map(([part, attempt]) => [part, attempt.candidateId])) });
+      // Its owner's own work, putting the parts together, starts now: so does its clock.
+      this.#restartClock(parent.taskId);
+    } else if (next.status === 'blocked') {
+      this.event('parts_blocked', parent.taskId, parent.assignee, { reason: next.reason });
+      if (old.status !== 'blocked') this.#restartClock(parent.taskId);
+    }
+  }
+  /** The attempts being worked on stop with their parent, and go on with it. */
+  #holdParts(parentTask, paused) {
+    const ledger = this.#ledger(parentTask), attempts = this.#attempts(parentTask);
+    if (!paused) {
+      for (const taskId of ledger.plan.held ?? []) {
+        this.db.prepare('UPDATE workflow_tasks SET paused=0 WHERE id=?').run(taskId);
+        this.event('resumed', taskId, this.getTask(taskId).assignee, { parentTask });
+        this.#restartClock(taskId);
+      }
+      ledger.updatePlan({ held: [] });
+      this.#advanceSafely(parentTask);
+      return;
+    }
+    const held = [];
+    for (const state of ledger.parts()) {
+      const taskId = attempts.get(state.id)?.taskId;
+      if (state.status !== 'running' || !taskId || this.db.prepare('SELECT paused FROM workflow_tasks WHERE id=?').get(taskId).paused) continue;
+      if (this.control.task(taskId).status === 'running') this.db.prepare('UPDATE tasks SET expires=0 WHERE id=?').run(taskId);
+      this.db.prepare('UPDATE workflow_tasks SET paused=1 WHERE id=?').run(taskId);
+      this.event('interrupted', taskId, attempts.get(state.id).assignee, { parentTask });
+      held.push(taskId);
+    }
+    ledger.updatePlan({ held: [...new Set([...(ledger.plan.held ?? []), ...held])] });
   }
   #releaseTarget(task, tried) {
     const rule = task.releaseTo ?? 'lead';
@@ -398,6 +671,7 @@ export class FactoryWorkflow {
   }
   #notOwner(task, actor, text) {
     const release = (task.releases ?? []).findLast(item => item.from === actor);
+    if (release?.to === 'next-attempt') return `${task.taskId} was taken from you: ${release.reason}. Another builder tries this part now.`;
     return release ? `${task.taskId} was taken from you: ${release.reason}. It belongs to ${release.to === 'supervisor' ? 'the supervisor' : release.to} now.` : text;
   }
   /** When a task's clock started: given to its owner, able to start, resumed, or the whole factory resumed, whichever came last. */
@@ -437,7 +711,10 @@ export class FactoryWorkflow {
       if (task.assignee === actor && ['ready','running','revision_required'].includes(task.status)) {
         // A task split into child tasks waits for its team: nothing to do until every child is accepted, then integrate.
         // The same holds for a parent sent back: when the lead hands out more child work, it is woken once that is done.
-        const children = tasks.filter(child => child.parentTask === task.taskId);
+        // A planned task waits for its parts; when they are stuck, its owner is told (and its own limits count again).
+        if (task.parts && task.parts.status !== 'done')
+          return task.parts.status === 'blocked' ? [{ taskId: task.taskId, action: 'parts_blocked', reason: task.parts.reason, candidateId: task.candidate?.id ?? null }] : [];
+        const children = tasks.filter(child => integrates(child, task.taskId));
         const done = children.every(child => ['accepted','delivered'].includes(child.status));
         if (children.length && !done) return [];
         const action = task.status === 'revision_required' ? 'revise' : children.length ? 'integrate' : task.status === 'running' ? 'continue' : 'claim';

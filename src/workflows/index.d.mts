@@ -6,11 +6,20 @@ export interface WorkspaceSourceIdentity { kind: 'workspace'; baseline: string; 
 export type SourceIdentity = GitSourceIdentity | WorkspaceSourceIdentity;
 export type VerificationScope = 'development' | 'publication' | 'release' | 'live';
 export interface VerificationGate { id: string; command: string; args: string[]; adapter: 'exit-code' | 'node-tap' | 'json-summary'; scope: VerificationScope; minimumTests?: number; timeoutMs?: number; writablePaths?: string[] }
-export interface WorkflowTaskInput { taskId: string; projectId?: string; branch?: string; problem: string; acceptance: string; baseline?: string; assignee: string; reviewerId: string; parentTask?: string | null; dependencies?: string[]; gates?: VerificationGate[]; verificationPolicy?: {mode:'objective'}|{mode:'review-only';reason:string}; template?: {name: string; revision: number}; context?: Record<string,unknown>; checklist?: string[]; maxTaskMinutes?: number; maxIdleTurns?: number; releaseTo?: ReleaseTarget }
+export interface WorkflowTaskInput { taskId: string; projectId?: string; branch?: string; problem: string; acceptance: string; baseline?: string; assignee: string; reviewerId: string; parentTask?: string | null; dependencies?: string[]; gates?: VerificationGate[]; verificationPolicy?: {mode:'objective'}|{mode:'review-only';reason:string}; template?: {name: string; revision: number}; context?: Record<string,unknown>; checklist?: string[]; maxTaskMinutes?: number; maxIdleTurns?: number; releaseTo?: ReleaseTarget; partInstructions?: string; partDefaults?: PartDefaults }
+/** Plan options the supervisor gives with a task; a plan of it uses them, and where its planner gives the same limit too, the stricter one holds. */
+export interface PartDefaults { maxParallel?: number; maxAttempts?: number; maxRejections?: number; partMinutes?: number; maxIdleTurns?: number; minPartMinutes?: number; maxPartChars?: number; finalCheck?: boolean; budget?: {minutes?: number; attempts?: number} }
 /** Where a task a limit stops goes: its owner's team lead (default), the supervisor (paused), or agents tried in order, then the supervisor. */
 export type ReleaseTarget = 'lead' | 'supervisor' | string[];
 /** One time a limit took a task from its owner. */
-export interface TaskRelease { at: number; rule: 'time-limit' | 'no-progress'; reason: string; from: string; to: string }
+export interface TaskRelease { at: number; rule: 'time-limit' | 'no-progress' | 'rejected'; reason: string; from: string; to: string }
+/** One part of a task split with factory_plan_parts: one point, with its acceptance and the test that proves it. */
+export interface PartInput { id: string; title: string; problem: string; acceptance: string; test: string; dependsOn?: string[]; checklist?: string[]; gates?: VerificationGate[] }
+export interface PartPlanInput { parentTask: string; parts: PartInput[]; builders?: string[]; maxParallel?: number; maxAttempts?: number; maxRejections?: number; partMinutes?: number; maxIdleTurns?: number; minPartMinutes?: number; maxPartChars?: number; finalCheck?: boolean; budget?: {minutes?: number; attempts?: number}; instructions?: string; verificationPolicy?: {mode:'review-only';reason:string} }
+export interface PartPlanView { parentTask: string; status: 'working' | 'done' | 'blocked'; reason?: string; counts: Record<'planned' | 'running' | 'done' | 'needs-check' | 'failed', number>;
+  budget: {minutes?: {limit: number; spent: number; reserved: number; left: number}; attempts?: {limit: number; used: number; left: number}}; spent: {minutes: number; attempts: number};
+  parts: {id: string; title: string; wave: number; dependsOn: string[]; status: 'planned' | 'running' | 'done' | 'needs-check' | 'failed'; words: string; attempt: number; taskId?: string; assignee?: string; candidateId?: string; why?: string; staleBecause?: string[]}[];
+  builders?: string[]; options?: Record<string, unknown> }
 export type ChecklistStatus = 'pending' | 'in_progress' | 'done' | 'cancelled';
 export interface ChecklistItem { content: string; status: ChecklistStatus }
 export interface ChecklistProgress { items: ChecklistItem[]; done: number; total: number; open: string[]; summary: string; updatedAt?: number }
@@ -20,8 +29,8 @@ export interface Finding { id: string; requirement: string; description: string 
 export interface Review { accepted: boolean; findings?: Finding[]; rationale: string }
 export interface ReviewRecord extends Review { candidateId: string; reviewerId: string; specDigest: string; manifestRef: ArtifactRef }
 export interface VerificationResult { runId: string; candidateRef: ArtifactRef; gateDigest: string; environment: Record<string,unknown>; outcome: 'passed' | 'failed' | 'unknown' | 'cancelled' | 'timed_out'; diagnosticsRef: ArtifactRef; source?: unknown; sourceRef?: ArtifactRef; startedAt?: number; completedAt?: number; provenance?: string; reason?: string | null; tests?: number | null }
-export interface WorkflowTask extends Omit<WorkflowTaskInput, 'checklist'> { checklist?: ChecklistProgress; releases?: TaskRelease[]; limitState?: {since: number; idleTurns: number; dueAt?: number}; status: 'ready' | 'running' | 'review' | 'verification' | 'revision_required' | 'accepted' | 'delivered' | 'paused' | 'waiting_dependency'; coreStatus: string; candidate: Candidate | null; review: ReviewRecord | null; verifications: VerificationResult[]; waitingFor: string[]; paused: boolean; lease: {owner: string; epoch: number; expires: number; controlEpoch: number} | null }
-export type WorkflowEventType = 'assignment_available' | 'task_claimed' | 'candidate_submitted' | 'review_recorded' | 'verification_started' | 'verification_recorded' | 'verification_reconciled' | 'candidate_accepted' | 'revision_required' | 'dependency_ready' | 'interrupted' | 'resumed' | 'knowledge_curated' | 'checklist_updated' | 'task_released';
+export interface WorkflowTask extends Omit<WorkflowTaskInput, 'checklist'> { checklist?: ChecklistProgress; releases?: TaskRelease[]; part?: {parentTask: string; id: string; attempt: number; current: boolean}; parts?: PartPlanView; limitState?: {since: number; idleTurns: number; dueAt?: number}; status: 'ready' | 'running' | 'review' | 'verification' | 'revision_required' | 'accepted' | 'delivered' | 'paused' | 'waiting_dependency'; coreStatus: string; candidate: Candidate | null; review: ReviewRecord | null; verifications: VerificationResult[]; waitingFor: string[]; paused: boolean; lease: {owner: string; epoch: number; expires: number; controlEpoch: number} | null }
+export type WorkflowEventType = 'assignment_available' | 'task_claimed' | 'candidate_submitted' | 'review_recorded' | 'verification_started' | 'verification_recorded' | 'verification_reconciled' | 'candidate_accepted' | 'revision_required' | 'dependency_ready' | 'interrupted' | 'resumed' | 'knowledge_curated' | 'checklist_updated' | 'task_released' | 'parts_planned' | 'part_started' | 'part_done' | 'part_retry' | 'part_failed' | 'part_redo' | 'parts_budget' | 'parts_blocked';
 export interface WorkflowEvent { seq: number; type: WorkflowEventType; task: string | null; actor: string | null; body: Record<string,unknown>; observed: number }
 export interface EventFilter { after?: 0 | string; limit?: number; taskId?: string; actor?: string; types?: WorkflowEventType[] }
 export interface EventPage { events: WorkflowEvent[]; cursor: string; sequence: number; through: number; hasMore: boolean }
@@ -56,10 +65,16 @@ export class FactoryWorkflow {
   pauseTask(taskId: string, paused: boolean, actor?: string): WorkflowTask;
   checklist(taskId: string): ChecklistProgress | null;
   reportProgress(taskId: string, actor: string, items: ChecklistItem[], options?: {supervisor?: boolean}): {taskId: string; checklist: ChecklistProgress; kept?: string[]; note?: string};
-  reviewPacket(candidateId: string): {problem: string; acceptance: string; baseline: string; gates: VerificationGate[]; candidate: Candidate; instructions: string; contributions: {taskId:string;candidateRef:ArtifactRef}[]; checklist?: ChecklistProgress};
+  reviewPacket(candidateId: string): {problem: string; acceptance: string; baseline: string; gates: VerificationGate[]; candidate: Candidate; instructions: string; contributions: {taskId:string;candidateRef:ArtifactRef}[]; checklist?: ChecklistProgress; parts?: {id: string; title: string; acceptance: string; test: string; taskId: string | null; candidateId: string | null}[]};
+  checkGates(gates: VerificationGate[]): void;
+  /** Splits a task into small parts (factory_plan_parts); its owner or the supervisor calls it. */
+  planParts(input: PartPlanInput, actor: string, options?: {supervisor?: boolean; authorize?: (task: {assignee: string; reviewerId: string}) => void}): PartPlanView;
+  partPlan(parentTask: string): PartPlanView;
+  redoPart(parentTask: string, part: string, actor: string, options: {reason: string; supervisor?: boolean}): PartPlanView;
+  setPartBudget(parentTask: string, budget: {minutes?: number | null; attempts?: number | null}): PartPlanView;
   recordTurn(agentId: string, options?: {turnId?: string}): {agentId: string; counted: {taskId: string; idleTurns: number}[]; released: (TaskRelease & {taskId: string})[]; duplicate?: boolean; progressed?: boolean};
   enforceLimits(options?: {now?: number}): {released: (TaskRelease & {taskId: string})[]};
-  nextActions(actor: string, tasks?: WorkflowTask[] | null): {taskId: string; action: 'claim' | 'continue' | 'integrate' | 'review' | 'revise'; candidateId: string | null}[];
+  nextActions(actor: string, tasks?: WorkflowTask[] | null): {taskId: string; action: 'claim' | 'continue' | 'integrate' | 'review' | 'revise' | 'parts_blocked'; candidateId: string | null; reason?: string}[];
   events(options?: EventFilter): EventPage;
   subscribe(options?: SubscriptionOptions): AsyncGenerator<EventPage>;
   curateKnowledge(input: KnowledgeInput, actor: string): KnowledgeRecord;
