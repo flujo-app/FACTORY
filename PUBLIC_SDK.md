@@ -689,7 +689,7 @@ await fleet.deploy({ runId: 'my-flujo-run', app: 'my-flujo-app', goal: ownerGoal
   the installed package, which needs no `npm` or `tar` on the host. `network` in the plan
   puts the fleet's app on its own private network. On Fly, use `packFactorySdk(file, { worker: true })`: it packs only what a worker machine runs, because the
   Machines API refuses a machine request over 1 MB and the full bundle no longer fits.
-- **Install:** the bootstrap installs one pinned `flujo-ai` release on the volume, checked
+- **Install:** the bootstrap installs one pinned `flujo-ai` release (3.49.9) on the volume, checked
   against its SHA-256, so a restarted Machine does not install it again. Allow about four
   minutes on first start. A custom image can provide `flujo` on the path instead. Use a Node image of
   at least 24.22.1 or 22.23.4, running as root; FLUJO's official image runs as a normal user.
@@ -718,8 +718,8 @@ await fleet.deploy({ runId: 'my-flujo-run', app: 'my-flujo-app', goal: ownerGoal
   cache filled the rest, some files were read from disk again, and the two CPUs were the
   limit. So 2 GB holds one or two agents on small projects. A project whose own build or
   tests need a gigabyte or more (a large Next.js or TypeScript app) needs 4 GB per agent or
-  more. With a FLUJO newer than 3.49.8, a tool server that has not been used for ten minutes
-  closes and starts again on its next use, so an idle worker holds about 250 MB.
+  more. In the pinned FLUJO, a tool server that has not been used for ten minutes closes and
+  starts again on its next use, so an idle worker holds about 250 MB.
 - **CPU:** a 2 GB machine on Fly has shared CPUs, which get a sixteenth of a core each once
   their burst is spent. The tasks above used 20 to 130 CPU-seconds each. Limited to an
   eighth of a core (two shared CPUs after their burst), FLUJO took about a minute to start
