@@ -394,7 +394,7 @@ export async function runCloudLiteMachine(config) {
       replacing.delete(agentId);
       if (!operatorSupervised) await firstTurn(setup.agent, fresh, { recovering: false, note: refusedThreadNote(threadId, cause) });
     } catch (error) {
-      rootTrace.record('agent.session_replacement_pending', { agent: agentId, threadId, cause, message: error.message });
+      trace.record('agent.session_replacement_pending', { threadId, cause, message: error.message });
       replacing.delete(agentId);
       // No fresh thread yet: the agent keeps its old one for now and is tried again later.
       if (!result) { retiredThreads.delete(threadId); threadAgents.set(threadId, agentId); scheduleReplacement(agentId, threadId, cause); }

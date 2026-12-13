@@ -8,6 +8,7 @@ import { refusedThreadNote, refusedThreadWait, replaceRefusedThread, resumeRetai
 import { claudeImageArguments, claudeSessionArguments, claudeSandboxPolicy, IMAGE_READ_RULES } from '../src/cloud-lite/claude-driver.mjs';
 import { CloudLiteBoard } from '../src/cloud-lite/board.mjs';
 import { validateCloudLitePlan, agentInventory, hash } from '../src/cloud-lite/protocol.mjs';
+import { fleetActivity } from '../src/herdr-follow.mjs';
 import { tempDir } from './support/temp-dir.mjs';
 
 const endpoint = (extra = {}) => ({ id: 'selfhosted', name: 'Self-hosted model', envKey: 'SELFHOSTED_MODEL_KEY', model: 'qwen4',
@@ -102,6 +103,13 @@ test('the fresh thread starts with a plain note, and a thread refused again at o
   assert.equal(refusedThreadWait(undefined, 1000), 0, 'the first fresh thread comes at once');
   assert.equal(refusedThreadWait(1000, 1000 + 60000), REFUSED_THREAD_RETRY_MS - 60000);
   assert.equal(refusedThreadWait(1000, 1000 + REFUSED_THREAD_RETRY_MS + 1), 0, 'the wait ends by itself');
+});
+
+test('the fleet feed says in plain words why an agent got a fresh session', () => {
+  assert.equal(fleetActivity({ kind: 'agent.session_unavailable', body: { cause: 'image_input' } }), 'the model refused its session for holding an image; it starts a fresh one');
+  assert.equal(fleetActivity({ kind: 'agent.session_unavailable', body: { cause: 'context_too_long' } }), 'the model refused its session for being too long; it starts a fresh one');
+  assert.equal(fleetActivity({ kind: 'agent.session_unavailable', body: { cause: 'no_rollout' } }), 'its session is not available');
+  assert.match(fleetActivity({ kind: 'agent.session_replacement_waiting', body: {} }), /fresh one follows in a few minutes/);
 });
 
 test('the runtime gives a refused thread a fresh one and never resumes it', () => {
