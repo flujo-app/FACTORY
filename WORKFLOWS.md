@@ -80,7 +80,8 @@ A release is recorded as a `task_released` event for the old owner (`rule`
 and its `limitState` (`since`, `idleTurns`, `dueAt`). The old owner's claim ends at
 once; a late hand-in, claim or progress report from it is refused with the reason.
 The stored task keeps its original assignment, so retrying the original
-`factory_assign` still finds it.
+`factory_assign` still finds it. Child tasks keep their owners and their own limits
+when their parent moves; pause them too if the whole job should stop.
 
 Turns and time are counted where the agents run. The cloud board counts every
 finished native turn (done, failed or stopped) and its coordinator checks time limits
