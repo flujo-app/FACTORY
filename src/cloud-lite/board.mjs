@@ -2,6 +2,7 @@ import { FactoryControl } from '../control.mjs';
 import { agentInventory, canMessage, hash, planIdentity, redact } from './protocol.mjs';
 import { FactoryWorkflow } from '../workflows/engine.mjs';
 import { callWorkflowTool, workflowTools } from '../workflows/tools.mjs';
+import { INPUT_REFUSALS, inputRefusal } from './input-refusal.mjs';
 
 class NativeStopReceiptRejected extends Error {}
 
@@ -13,8 +14,14 @@ function decodeNativeFailure(value) {
   if (!failure || typeof failure !== 'object' || Array.isArray(failure)
     || !['turn_failed','turn_interrupted'].includes(failure.category)) return null;
   return { category: failure.category,
-    ...(Number.isSafeInteger(failure.errorCode) && Math.abs(failure.errorCode) <= 1000000 ? { errorCode: failure.errorCode } : {}) };
+    ...(Number.isSafeInteger(failure.errorCode) && Math.abs(failure.errorCode) <= 1000000 ? { errorCode: failure.errorCode } : {}),
+    ...(failure.category === 'turn_failed' && INPUT_REFUSALS.includes(failure.refused) ? { refused: failure.refused } : {}) };
 }
+/** Why the board shows an agent as broken, in plain words: its model refused its thread (input-refusal.mjs). */
+const BROKEN_REASONS = Object.freeze({
+  image_input: 'the model refused its thread because it holds an image and the model reads text only',
+  context_too_long: 'the model refused its thread because it has grown longer than the model can read',
+});
 
 // The statuses work can have. Agents, open models above all, also use everyday words for them; those are read as the
 // matching status instead of being refused, and anything else is refused with the list of valid ones.
@@ -101,12 +108,15 @@ export class CloudLiteBoard {
       .map(agent => {
         const { native_thread_id, native_event_seq, thread_lifecycle, thread_status, native_turn_id, turn_status, native_failure, native_updated, ...rest } = agent;
         const operatorStopReceipt = this.latestNativeStop(agent.id);
+        const failure = native_failure ? decodeNativeFailure(native_failure) : null;
         return { ...rest, nativeRuntime: native_thread_id ? {
           threadId: native_thread_id, eventSequence: native_event_seq, threadLifecycle: thread_lifecycle,
           ...(thread_status ? { threadStatus: thread_status } : {}),
           ...(native_turn_id ? { turnId: native_turn_id } : {}),
           ...(turn_status ? { turnStatus: turn_status } : {}),
           ...(native_failure ? { failure: JSON.parse(native_failure) } : {}), updated: native_updated,
+          // Broken, not idle: every later turn of this thread would be refused the same way, until the agent gets a fresh one.
+          ...(failure?.refused ? { broken: { cause: failure.refused, reason: BROKEN_REASONS[failure.refused], since: native_updated } } : {}),
           ...(operatorStopReceipt ? { operatorStopReceipt } : {}),
         } : null };
       });
@@ -146,9 +156,12 @@ export class CloudLiteBoard {
     const turnStatus = rawTurnStatus === undefined ? undefined
       : ['inProgress','completed','failed','interrupted','unknown'].includes(rawTurnStatus) ? rawTurnStatus : 'unknown';
     const errorCode = turn.error?.code;
+    // A turn the model refused for good: the runtime's own finding, or Codex's raw error read the same way.
+    const refused = turn.status !== 'failed' ? null : INPUT_REFUSALS.includes(turn.error?.refused) ? turn.error.refused : inputRefusal(turn.error);
     const failure = turn.status === 'failed' || turn.status === 'interrupted'
       ? { category: turn.status === 'failed' ? 'turn_failed' : 'turn_interrupted',
-        ...(Number.isSafeInteger(errorCode) && Math.abs(errorCode) <= 1000000 ? { errorCode } : {}) }
+        ...(Number.isSafeInteger(errorCode) && Math.abs(errorCode) <= 1000000 ? { errorCode } : {}),
+        ...(refused ? { refused } : {}) }
       : null;
     if (!Number.isSafeInteger(eventSequence) || eventSequence < 1) {
       throw new TypeError('Provide the registered native thread and positive trace sequence.');
@@ -158,6 +171,7 @@ export class CloudLiteBoard {
       if (typeof failure !== 'object' || Array.isArray(failure) || !['turn_failed','turn_interrupted'].includes(failure.category)) throw new TypeError('Failure metadata must use a safe category.');
       safeFailure = { category: failure.category };
       if (Number.isSafeInteger(failure.errorCode) && Math.abs(failure.errorCode) <= 1000000) safeFailure.errorCode = failure.errorCode;
+      if (failure.refused) safeFailure.refused = failure.refused;
     }
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(threadId ?? '')) return { recorded: false, identityMismatch: true };
     const session = this.db.prepare('SELECT session FROM cloud_lite_agents WHERE id=?').get(actor.id);
@@ -183,10 +197,14 @@ export class CloudLiteBoard {
       turn_status=excluded.turn_status,failure=excluded.failure,updated=excluded.updated`)
       .run(actor.id, threadId, eventSequence, nextLifecycle, nextThreadStatus, nextTurnId, nextTurnStatus,
         nextFailure ? JSON.stringify(nextFailure) : null, Date.now());
-    // A finished turn (done, failed or stopped) counts for the no-progress limit of the agent's tasks.
+    // A finished turn (done, failed or stopped) counts for the no-progress limit of the agent's tasks. A turn the model
+    // refused for good makes the agent broken, not idle: its tasks with stop rules are released at once.
     if (event === 'turn.completed' && this.workflow) {
       // A turn that cannot be counted must never keep the trace from being stored: the runtime would resend it forever.
-      try { this.workflow.recordTurn(actor.id, { turnId: turnId ?? `${threadId}:${eventSequence}` }); } catch { /* not counted */ }
+      try {
+        if (safeFailure?.refused) this.workflow.releaseBroken(actor.id, { reason: `${actor.id} is broken: ${BROKEN_REASONS[safeFailure.refused]}` });
+        else this.workflow.recordTurn(actor.id, { turnId: turnId ?? `${threadId}:${eventSequence}` });
+      } catch { /* not counted */ }
     }
     return { recorded: true };
   }

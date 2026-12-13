@@ -379,6 +379,29 @@ export class FactoryWorkflow {
     });
   }
   /**
+   * `agentId` is broken, not idle: its model refused its thread for good (the cloud board sees a turn refused for an image
+   * or for too much context), so no later turn of that thread can make progress. Each of its tasks with a stop rule
+   * (`maxTaskMinutes` or `maxIdleTurns`) is released at once, rule `broken`, to where its releaseTo says, instead of
+   * waiting out the limit. A hand-in waiting for review stays, as with the other rules. `reason` says why, in plain words.
+   */
+  releaseBroken(agentId, { reason } = {}) {
+    id(agentId);
+    if (typeof reason !== 'string' || !reason.trim() || reason.length > 500) throw new TypeError('reason says in short words why the agent is broken.');
+    const none = { agentId, released: [] };
+    // A paused factory waits as a whole: nothing is released while it is paused.
+    if (!this.#limitsInUse() || this.control.control().status !== 'active') return none;
+    return this.control.transaction(() => {
+      const released = [];
+      for (const task of this.listTasks()) {
+        if (task.assignee !== agentId || !hasLimits(task) || !['ready', 'running', 'revision_required'].includes(task.status)) continue;
+        // While its parts are being worked on, a planned task waits for them: each part has its own owner and limits.
+        if (task.parts?.status === 'working') continue;
+        released.push(this.#release(task, 'broken', reason));
+      }
+      return { agentId, released };
+    });
+  }
+  /**
    * Releases every task whose `maxTaskMinutes` passed without an accepted hand-in. Hosts call it now and then (the
    * cloud board every 30 seconds); it is cheap when nothing is due. A hand-in waiting for review is never released:
    * if it comes back rejected after the limit, the task is released then. `now` is for callers with their own clock.

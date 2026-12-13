@@ -4,7 +4,8 @@ import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { applyProviderEnvironment, claudeLoginEnvironment, claudeProviderEnvironment, codexProviderOverrides, flujoProviderModel, validateModelProvider } from './model-provider.mjs';
+import { applyProviderEnvironment, claudeLoginEnvironment, claudeProviderEnvironment, codexProviderOverrides, flujoProviderModel, providerTextOnly, validateModelProvider } from './model-provider.mjs';
+import { claudeImageArguments } from './cloud-lite/claude-driver.mjs';
 import { FlujoProgram, FlujoSessionDriver, FLUJO_WORKER_PORT } from './cloud-lite/flujo-driver.mjs';
 import { FactoryControl } from './control.mjs';
 import { herdrReporter, herdrServerEnvironment } from './herdr.mjs';
@@ -77,6 +78,7 @@ export function liteWorkerCommand({ provider, database, prompt, agentId, cwd = p
       command: 'claude', cwd, ...(environment ? { env: environment } : {}),
       args: [...(headless ? ['-p'] : []), ...(prompt === undefined ? [] : [prompt]), '--dangerously-skip-permissions', '--strict-mcp-config',
         ...(headless ? ['--output-format', 'stream-json', '--verbose'] : []), ...(model ? ['--model', model] : []),
+        ...claudeImageArguments({ imageInput: !providerTextOnly(modelProvider) }),
         '--mcp-config', JSON.stringify({ mcpServers: { factory: herdr ? { ...server, env: herdr } : server } })],
     };
   }

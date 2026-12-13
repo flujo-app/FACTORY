@@ -192,7 +192,10 @@ export function fleetActivity(event) {
     'native.thread.started': 'started its session', 'native.thread.resumed': 'resumed its session',
     'agent.enrolled': `joined the fleet on ${body.machine ?? 'its machine'}`, 'machine.ready': 'its machine is ready',
     'workflow.wake.pending': 'woken up: the board has something new for it', 'supervisor.command': 'got a message from the supervisor',
-    'agent.session_unavailable': 'its session is not available', 'continuation.failed': 'could not continue',
+    'agent.session_unavailable': body.cause === 'image_input' ? 'the model refused its session for holding an image; it starts a fresh one'
+      : body.cause === 'context_too_long' ? 'the model refused its session for being too long; it starts a fresh one' : 'its session is not available',
+    'agent.session_replacement_waiting': 'its session was refused again; a fresh one follows in a few minutes',
+    'agent.session_replacement_pending': 'could not get a fresh session yet; it tries again later', 'continuation.failed': 'could not continue',
   }[kind];
   if (known) return known;
   if (QUIET.has(kind) || /delta$/i.test(kind)) return null;

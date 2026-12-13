@@ -6,15 +6,16 @@ import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { freemem, totalmem, loadavg } from 'node:os';
 import { CodexRpc, isRequestTimeout } from './rpc.mjs';
-import { ClaudeSessionDriver, claudeCommandWrapper, claudeEnvironment } from './claude-driver.mjs';
+import { ClaudeSessionDriver, claudeCommandWrapper, claudeEnvironment, claudeImageArguments } from './claude-driver.mjs';
 import { FlujoProgram, FlujoSessionDriver, FLUJO_WORKER_PORT, FLUJO_WORKER_SERVERS, flujoEnvironment } from './flujo-driver.mjs';
 import { startCloudLiteCoordinator } from './server.mjs';
 import { CloudLiteTrace } from './trace.mjs';
 import { NativeOperatorStop } from './operator-stop.mjs';
 import { NativeWorkflowWake } from './workflow-wake.mjs';
 import { hash } from './protocol.mjs';
-import { codexProviderConfig, flujoProviderModel } from '../model-provider.mjs';
+import { codexProviderConfig, flujoProviderModel, providerTextOnly } from '../model-provider.mjs';
 import { resolveMcpServers } from './mcp-servers.mjs';
+import { INPUT_REFUSAL_REASONS, REFUSED_THREAD_RETRY_MS, inputRefusal } from './input-refusal.mjs';
 
 const threadStatuses = new Set(['active','idle','archived','notLoaded','systemError','notFound']);
 const turnStatuses = new Set(['inProgress','completed','interrupted','failed']);
@@ -65,11 +66,45 @@ export async function resumeRetainedThread({ rpc, sessionFile, params, record, t
       reason = `The worker program did not finish resuming the prepared thread within ${timeoutMs / 1000} seconds, so this agent starts a fresh thread. Original board claims and repository state remain; reconcile before continuing.`;
     } else throw error;
   }
-  const preserved = `${sessionFile}.${hash(readFileSync(sessionFile))}.unavailable`;
-  try { copyFileSync(sessionFile, preserved, constants.COPYFILE_EXCL); } catch (copyError) { if (copyError.code !== 'EEXIST') throw copyError; }
+  const preserved = setSessionAside(sessionFile);
   record('agent.session_unavailable', { previousThreadId: threadId, preserved, cause, reason });
   return { unavailable: { threadId, cause } };
 }
+/** Keeps an agent's session file aside, byte for byte, under a name that carries its hash; returns that name. */
+export function setSessionAside(sessionFile) {
+  const preserved = `${sessionFile}.${hash(readFileSync(sessionFile))}.unavailable`;
+  try { copyFileSync(sessionFile, preserved, constants.COPYFILE_EXCL); } catch (copyError) { if (copyError.code !== 'EEXIST') throw copyError; }
+  return preserved;
+}
+/** Starts an agent's native thread and records it as the agent's session, durably, before anything uses it. */
+export async function startAgentThread({ rpc, sessionFile, agentId, params }) {
+  const result = await rpc.request('thread/start', params);
+  const fd = await open(sessionFile, 'w', 0o600);
+  try { await fd.writeFile(JSON.stringify({ threadId: result.thread.id, agentId })); await fd.sync(); } finally { await fd.close(); }
+  return result;
+}
+/**
+ * Gives one agent a fresh thread after the model refused its current one for what it carries (an image a text-only
+ * model cannot read, or more context than it takes; see input-refusal.mjs). As when a resume fails: the old session file
+ * is kept aside, `agent.session_unavailable` is recorded with the cause and a plain reason, and a fresh thread becomes
+ * the agent's session. The board keeps the agent's claims, inbox and tasks; only the conversation is new.
+ */
+export async function replaceRefusedThread({ rpc, sessionFile, agentId, threadId, cause, record, params }) {
+  const reason = INPUT_REFUSAL_REASONS[cause];
+  if (!reason) throw new TypeError(`Unknown refusal ${cause}.`);
+  const preserved = setSessionAside(sessionFile);
+  record('agent.session_unavailable', { previousThreadId: threadId, preserved, cause, reason });
+  return startAgentThread({ rpc, sessionFile, agentId, params });
+}
+/** What an agent reads first on the fresh thread that replaced a refused one. */
+export function refusedThreadNote(previousThreadId, cause) {
+  const why = cause === 'image_input'
+    ? 'held an image, and the model reads text only. Do not open images, screenshots or PDFs as pictures: work from file names, sizes and text you can extract with command line tools, and ask a teammate whose model reads images when you need a picture judged'
+    : 'grew longer than the model can read. Keep command output short: read files in parts and filter long logs';
+  return `The model refused your previous thread ${previousThreadId}: it ${why}. You continue on a fresh thread. Reconcile your existing FACTORY claims, inbox, checkout and GitHub state before continuing; do not replay previous delivery operations.\n`;
+}
+/** How long to wait before an agent's next fresh thread, so a thread refused again at once cannot spin (0: now). */
+export const refusedThreadWait = (lastReplaced, now = Date.now(), interval = REFUSED_THREAD_RETRY_MS) => lastReplaced === undefined ? 0 : Math.max(0, lastReplaced + interval - now);
 export async function finalizeNativeStopCommand({ prove, publish, flush, acknowledge, isRevoked, markStopped }) {
   await prove();
   if (isRevoked()) return false;
@@ -103,7 +138,7 @@ const WORKER_PROGRAMS = {
     home: '/data/claude', sessions: '/data/claude/projects', exitTrace: 'codex.exit', resumeNeedsSettings: true,
     prepare: ({ providerMode }) => writeFileSync(CLAUDE_COMMAND_WRAPPER, claudeCommandWrapper({ provider: providerMode }), { mode: 0o700 }),
     // Server settings carry the board credential and MCP keys: they stay out of /data/factory, which evidence collects.
-    driver: ({ plan, index, home, githubToken, deployKey, providerKey, onStderr, getLiveAuth }) => new ClaudeSessionDriver({ configDirectory: home, stateDirectory: '/data/factory', privateDirectory: '/data/factory-private', fixedModel: plan.modelProvider?.model, partialMessages: plan.traceDeltas === true, onStderr,
+    driver: ({ plan, index, home, githubToken, deployKey, providerKey, onStderr, getLiveAuth }) => new ClaudeSessionDriver({ args: claudeImageArguments({ imageInput: !providerTextOnly(plan.modelProvider) }), configDirectory: home, stateDirectory: '/data/factory', privateDirectory: '/data/factory-private', fixedModel: plan.modelProvider?.model, partialMessages: plan.traceDeltas === true, onStderr,
       // Read for every turn, so a refreshed subscription token reaches the next process.
       environment: () => claudeEnvironment({ plan, index, home, commandWrapper: CLAUDE_COMMAND_WRAPPER, githubToken, deployKey, providerKey, oauthToken: getLiveAuth()?.accessToken }) }),
     version: ({ run }) => run('claude', ['--version']),
@@ -247,7 +282,7 @@ export async function runCloudLiteMachine(config) {
     traces.set(agent.id, new CloudLiteTrace({ file: `/data/factory/${agent.id}.jsonl`, url: boardUrl, token: agent.token, remoteSequence: position.sequence,
       secrets: [githubToken, initialAuth.accessToken, operatorToken, ...extraSecrets, ...Object.values(credentials),...Object.values(evidenceTokens??{})] }));
   }
-  const rootTrace = traces.get(rootId); const threadAgents = new Map(); const states = new Map(); const turns = new Map(); const terminalTurns = new Map(); const inboxVersions = new Map(); const workflowVersions = new Map(); const consumedVersions = new Map(); const stoppedThreads = new Set(); const stoppingThreads = new Set(); const revokedStopCommands = new Set(); const pendingStopCommands = new Map(); const stopControllers = new Map(); const stopTasks = new Map(); let stopping = false; let stopPromise; let timer; let monitoring; let liveAuth = bootstrap.auth;
+  const rootTrace = traces.get(rootId); const threadAgents = new Map(); const states = new Map(); const turns = new Map(); const terminalTurns = new Map(); const inboxVersions = new Map(); const workflowVersions = new Map(); const consumedVersions = new Map(); const stoppedThreads = new Set(); const stoppingThreads = new Set(); const revokedStopCommands = new Set(); const pendingStopCommands = new Map(); const stopControllers = new Map(); const stopTasks = new Map(); const retiredThreads = new Map(); let onRefusedThread = () => {}; let stopping = false; let stopPromise; let timer; let monitoring; let liveAuth = bootstrap.auth;
   const refreshAuth = async () => {
     const auth = await request('/auth', { refresh: true, previousTokenHash: hash(liveAuth.accessToken) });
     if (auth.chatgptAccountId !== initialAuth.chatgptAccountId) throw new Error('Subscription identity changed.');
@@ -260,7 +295,8 @@ export async function runCloudLiteMachine(config) {
   if (!providerMode) rpc.on('authFailed', () => { void refreshAuth().catch(error => rootTrace.record('auth.refresh_pending', { message: error.message })); });
   rpc.on('notification', value => {
     const threadId = value.params?.threadId ?? value.params?.thread?.id;
-    const agent = threadAgents.get(threadId) ?? rootId;
+    // A thread set aside after a refusal still reports to its agent's trace.
+    const agent = threadAgents.get(threadId) ?? retiredThreads.get(threadId) ?? rootId;
     // Streaming deltas are most notifications and carry no state; item/completed has the content.
     if (plan.traceDeltas === true || !isStreamingDelta(value.method)) traces.get(agent).record(value.method, value.params ?? {});
     if (value.method === 'thread/started' || value.method === 'thread/resumed'
@@ -281,13 +317,16 @@ export async function runCloudLiteMachine(config) {
       terminalTurns.set(threadId, { id: turnId, status });
       states.set(threadId, { status: stoppedThreads.has(threadId) ? 'stopped' : status, completed: Date.now(), inboxVersion: inboxVersions.get(threadId) ?? 0,
         ...(plan.workflow ? consumedVersions.get(threadId) ?? { inboxVersion: 0, workflowVersion: 0 } : {}) });
+      // A thread the model refused for what it carries (an image, too much context) would be refused on every later turn.
+      const refused = status === 'failed' ? inputRefusal(turn.error) : null;
       if (threadId) {
         const errorCode = turn.error?.code;
         traces.get(agent).record('native.turn.completed', { threadId, turn: { ...(turnId ? { id: turnId } : {}), status,
           ...((status === 'failed' || status === 'interrupted')
-            ? { error: { ...(Number.isSafeInteger(errorCode) && Math.abs(errorCode) <= 1000000 ? { code: errorCode } : {}) } } : {}) } });
+            ? { error: { ...(Number.isSafeInteger(errorCode) && Math.abs(errorCode) <= 1000000 ? { code: errorCode } : {}), ...(refused ? { refused } : {}) } } : {}) } });
       }
       stopControllers.get(threadId)?.observeTerminal({ threadId, turnId, status });
+      if (refused && threadAgents.has(threadId)) onRefusedThread(threadAgents.get(threadId), threadId, refused);
     }
   });
   rpc.on('exit', result => { rootTrace.record(program.exitTrace, result); void stop(); });
@@ -301,6 +340,66 @@ export async function runCloudLiteMachine(config) {
   if (!providerMode && program.login) await rpc.request('account/login/start', { type: 'chatgptAuthTokens', ...bootstrap.auth });
   rootTrace.record('machine.ready', { machine, node: process.version, [programName]: await program.version({ run, rpc }), configuration: { cpuKind: plan.cpuKind, cpus: plan.cpus, memoryMb: plan.memoryMb, diskGb: plan.diskGb }, agents: bootstrap.agents.map(x => ({ id: x.id, role: x.role })) });
   const proxy = fileURLToPath(new URL('../../bin/factory-cloud-mcp.mjs', import.meta.url));
+  // Each agent's thread settings, kept so a refused thread can be replaced with the same ones.
+  const setups = new Map(); const replacing = new Set(); const lastReplaced = new Map();
+  const startParams = setup => ({ model: setup.agent.role === 'orchestrator' ? plan.model : plan.subagentModel, cwd: setup.directory, approvalPolicy: 'never', sandbox: setup.sandbox, config: setup.configOverride,
+    developerInstructions: setup.instructions, serviceName: `factory.${plan.runId}.${setup.agent.id}`, historyMode: 'legacy', ...program.sessionFields?.(setup.agent) });
+  const enrol = async (agent, threadId) => {
+    threadAgents.set(threadId, agent.id);
+    if(plan.workflow)workflowWakes.set(threadId,new NativeWorkflowWake({rpc,threadId,file:`/data/factory/${agent.id}.${threadId}.wake.json`,effort:plan.reasoningEffort,onEvent:body=>traces.get(agent.id).record('workflow.wake.pending',body)}));
+    stopControllers.set(threadId, new NativeOperatorStop({ rpc, threadId,
+      getTurn: () => nativeStopTurn(turns, terminalTurns, threadId),
+      trace: (kind, body) => traces.get(agent.id).record(kind, body), flush: () => traces.get(agent.id).flush() }));
+    await request('/operator/session', { agent: agent.id, session: threadId }, operatorToken);
+    traces.get(agent.id).record('agent.enrolled', { threadId, agentId: agent.id, machine, parentId: agent.id === rootId ? null : rootId });
+  };
+  const firstTurn = async (agent, threadId, { recovering, note = '' }) => {
+    const workflowNote = plan.workflow ? `\nYour team has exactly one independent reviewer: ${machine}-a${plan.agentsPerMachine-1}. Other workers produce deliverables. Orchestrators use factory_assign to retain the original goal/acceptance as a parent task and delegate child tasks; the SDK selects your reviewer. Choose task-appropriate executable gates or explicitly explain a review-only policy when objective checks do not apply. The orchestrator integrates accepted child outputs and submits the parent deliverable. Use factory_submit_workspace with selected relative paths, a stable submissionId and a summary; the SDK freezes files, transfers chunks and renews the claim. No Git metadata is required. Reviewers inspect the frozen packet and artifacts, then use factory_review; never edit the candidate or approve their own work. Semantic review, executable checks and delivery permission are separate. Revise rejected candidates. Continue useful unblocked work while checks are unavailable. Read your inbox/next actions and finish idle turns; the SDK wakes you on relevant events.\n` : '';
+    const input = note + workflowNote + (agent.role === 'orchestrator' ? plan.goal : `Work under ${rootId} toward this goal. Check inbox and shared ownership first:\n${plan.goal}`);
+    if(plan.workflow){
+      states.set(threadId,{status:'completed',completed:Date.now(),inboxVersion:0,workflowVersion:0});
+      const wake=await workflowWakes.get(threadId).wake({trigger:'initial',input,initial:!recovering});
+      if(wake.status!=='delivered')traces.get(agent.id).record('workflow.wake.pending',{threadId,status:wake.status});
+    }else await rpc.request('turn/start', { threadId, input: [{ type: 'text', text: input }], effort: plan.reasoningEffort });
+  };
+  /**
+   * The model refused an agent's thread for what it carries (an image, or too much context): every later turn would be
+   * refused the same way. The agent gets a fresh thread with the same settings and its board work intact. A thread
+   * refused again soon after waits REFUSED_THREAD_RETRY_MS first; a replacement that fails is tried again after that.
+   */
+  const scheduleReplacement = (agentId, threadId, cause) => {
+    if (replacing.has(agentId) || stopping || evidenceSealing) return;
+    replacing.add(agentId);
+    const wait = refusedThreadWait(lastReplaced.get(agentId));
+    if (wait) traces.get(agentId).record('agent.session_replacement_waiting', { threadId, cause, waitMs: wait });
+    setTimeout(() => { void replaceThread(agentId, threadId, cause); }, wait);
+  };
+  onRefusedThread = scheduleReplacement;
+  const replaceThread = async (agentId, threadId, cause) => {
+    const setup = setups.get(agentId), trace = traces.get(agentId);
+    if (stopping || evidenceSealing || threadAgents.get(threadId) !== agentId) { replacing.delete(agentId); return; }
+    // From here the old thread takes no more operator messages; they wait on the board for the fresh one.
+    threadAgents.delete(threadId); retiredThreads.set(threadId, agentId); lastReplaced.set(agentId, Date.now());
+    let result;
+    try {
+      // The board must see the refused turn on the old thread before the agent's session changes.
+      try { await trace.flush(); } catch (error) { rootTrace.record('trace.delivery_pending', { agent: agentId, message: error.message }); }
+      result = await replaceRefusedThread({ rpc, sessionFile: setup.sessionFile, agentId, threadId, cause, record: (kind, body) => trace.record(kind, body), params: startParams(setup) });
+      for (const map of [states, turns, terminalTurns, stopControllers, workflowWakes, inboxVersions, workflowVersions, consumedVersions, pendingStopCommands]) map.delete(threadId);
+      stoppedThreads.delete(threadId); stoppingThreads.delete(threadId);
+      const fresh = result.thread.id;
+      await enrol(setup.agent, fresh);
+      const status = result.thread?.status?.type;
+      trace.record('native.thread.started', { threadId: fresh, ...(status ? { threadStatus: nativeThreadStatus(status) } : {}) });
+      replacing.delete(agentId);
+      if (!operatorSupervised) await firstTurn(setup.agent, fresh, { recovering: false, note: refusedThreadNote(threadId, cause) });
+    } catch (error) {
+      trace.record('agent.session_replacement_pending', { threadId, cause, message: error.message });
+      replacing.delete(agentId);
+      // No fresh thread yet: the agent keeps its old one for now and is tried again later.
+      if (!result) { retiredThreads.delete(threadId); threadAgents.set(threadId, agentId); scheduleReplacement(agentId, threadId, cause); }
+    }
+  };
   for (const agent of bootstrap.agents) {
     // With a prepare hook, each agent works in the folder the hook prepared for its slot.
     const slot = prepared?.agents?.[Number(agent.id.split('-a')[1])];
@@ -315,6 +414,7 @@ export async function runCloudLiteMachine(config) {
     // The job-board part is always kept; agentInstructions, or a seat's own text from a prepare hook, replace only the role part.
     const jobBoard = `You are ${agent.id}, ${agent.role}, on machine ${machine}. Your orchestrator is ${rootId}. Team: ${bootstrap.agents.map(x => x.id).join(', ')}.\nUse FACTORY identity/status/claim/message/inbox/checkpoint tools. Claim a stable task:<name> before work (issue:/pr: are available for repository work). One team owns each item. Orchestrators coordinate across teams; workers communicate within their team.`;
     const instructions = `${jobBoard}\n` + (slot?.instructions ?? plan.agentInstructions ?? `${agent.role === 'orchestrator' ? 'Actively decompose and complete the original goal. Delegate useful work, resolve dependencies, and integrate the outputs into one coherent final deliverable. Keep unmet acceptance requirements open.' : 'Produce or independently review your assigned deliverable and report evidence and remaining requirements.'}\nRetain native tools. Respect task-specific instructions and validation/publication policy. Work can be research, analysis, documents, data, operations or software; do not invent a repository or software checks for unrelated tasks. Save deliverables under your workspace or /data/results. Record progress and evidence. Credentials must never enter deliverables, messages or traces.\nThe original user goal follows unchanged.`);
+    const setup = { agent, directory, sessionFile, sandbox, configOverride, instructions }; setups.set(agent.id, setup);
     let result; let recovering = existsSync(sessionFile); let unavailable;
     if (recovering) {
       const retained = JSON.parse(readFileSync(sessionFile));
@@ -325,19 +425,9 @@ export async function runCloudLiteMachine(config) {
           ...(program.resumeNeedsSettings ? { model: agent.role === 'orchestrator' ? plan.model : plan.subagentModel, developerInstructions: instructions } : {}), ...program.sessionFields?.(agent) } }));
       if (unavailable) recovering = false;
     }
-    if (!result) {
-      result = await rpc.request('thread/start', { model: agent.role === 'orchestrator' ? plan.model : plan.subagentModel, cwd: directory, approvalPolicy: 'never', sandbox, config: configOverride,
-        developerInstructions: instructions, serviceName: `factory.${plan.runId}.${agent.id}`, historyMode: 'legacy', ...program.sessionFields?.(agent) });
-      const fd = await open(sessionFile, 'w', 0o600);
-      try { await fd.writeFile(JSON.stringify({ threadId: result.thread.id, agentId: agent.id })); await fd.sync(); } finally { await fd.close(); }
-    }
-    const threadId = result.thread.id; threadAgents.set(threadId, agent.id);
-    if(plan.workflow)workflowWakes.set(threadId,new NativeWorkflowWake({rpc,threadId,file:`/data/factory/${agent.id}.${threadId}.wake.json`,effort:plan.reasoningEffort,onEvent:body=>traces.get(agent.id).record('workflow.wake.pending',body)}));
-    stopControllers.set(threadId, new NativeOperatorStop({ rpc, threadId,
-      getTurn: () => nativeStopTurn(turns, terminalTurns, threadId),
-      trace: (kind, body) => traces.get(agent.id).record(kind, body), flush: () => traces.get(agent.id).flush() }));
-    await request('/operator/session', { agent: agent.id, session: threadId }, operatorToken);
-    traces.get(agent.id).record('agent.enrolled', { threadId, agentId: agent.id, machine, parentId: agent.id === rootId ? null : rootId });
+    if (!result) result = await startAgentThread({ rpc, sessionFile, agentId: agent.id, params: startParams(setup) });
+    const threadId = result.thread.id;
+    await enrol(agent, threadId);
     // Recovery observes existing live work; it never replays a retained running turn.
     const current = recovering ? await rpc.request('thread/read', { threadId, includeTurns: false }) : null;
     const observedThreadStatus = current?.thread?.status?.type ?? result.thread?.status?.type;
@@ -362,13 +452,7 @@ export async function runCloudLiteMachine(config) {
     // Operator-supervised agents start idle; every turn comes from a durable operator message.
     if (!operatorSupervised && current?.thread.status?.type !== 'active') {
       const recoveryNote = unavailable ? `The prior prepared session ${unavailable.threadId} ${unavailable.cause === 'resume_timeout' ? 'could not be resumed in time, so you continue on a fresh thread' : 'has no persisted rollout'}. Reconcile your existing FACTORY claims, inbox, checkout and GitHub state before continuing; do not replay previous delivery operations.\n` : '';
-      const workflowNote = plan.workflow ? `\nYour team has exactly one independent reviewer: ${machine}-a${plan.agentsPerMachine-1}. Other workers produce deliverables. Orchestrators use factory_assign to retain the original goal/acceptance as a parent task and delegate child tasks; the SDK selects your reviewer. Choose task-appropriate executable gates or explicitly explain a review-only policy when objective checks do not apply. The orchestrator integrates accepted child outputs and submits the parent deliverable. Use factory_submit_workspace with selected relative paths, a stable submissionId and a summary; the SDK freezes files, transfers chunks and renews the claim. No Git metadata is required. Reviewers inspect the frozen packet and artifacts, then use factory_review; never edit the candidate or approve their own work. Semantic review, executable checks and delivery permission are separate. Revise rejected candidates. Continue useful unblocked work while checks are unavailable. Read your inbox/next actions and finish idle turns; the SDK wakes you on relevant events.\n` : '';
-      const input = recoveryNote + workflowNote + (agent.role === 'orchestrator' ? plan.goal : `Work under ${rootId} toward this goal. Check inbox and shared ownership first:\n${plan.goal}`);
-      if(plan.workflow){
-        states.set(threadId,{status:'completed',completed:Date.now(),inboxVersion:0,workflowVersion:0});
-        const wake=await workflowWakes.get(threadId).wake({trigger:'initial',input,initial:!recovering});
-        if(wake.status!=='delivered')traces.get(agent.id).record('workflow.wake.pending',{threadId,status:wake.status});
-      }else await rpc.request('turn/start', { threadId, input: [{ type: 'text', text: input }], effort: plan.reasoningEffort });
+      await firstTurn(agent, threadId, { recovering, note: recoveryNote });
     }
   }
   let monitoringBusy = false;

@@ -74,8 +74,14 @@ without them keeps exactly the record and behavior it always had.
   supervisor. The new owner's team reviewer reviews it; a lead may name only its own
   team.
 
+An owner that is broken, not idle, does not wait out its limits: on the cloud board, an agent
+whose model refused its thread for good (a picture sent to a model that reads text only, or a
+conversation longer than the model can read) has each of its tasks with a stop rule released at
+once, rule `broken`. Tasks without stop rules stay with it; the agent gets a fresh thread by
+itself. Hosts with their own runtime call `FactoryWorkflow.releaseBroken(agentId, {reason})`.
+
 A release is recorded as a `task_released` event for the old owner (`rule`
-`time-limit` or `no-progress`, a plain `reason`, `from` and `to`) and an
+`time-limit`, `no-progress` or `broken`, a plain `reason`, `from` and `to`) and an
 `assignment_available` event that wakes the new owner. The task lists its `releases`
 and its `limitState` (`since`, `idleTurns`, `dueAt`). The old owner's claim ends at
 once; a late hand-in, claim or progress report from it is refused with the reason.
@@ -84,7 +90,8 @@ The stored task keeps its original assignment, so retrying the original
 when their parent moves; pause them too if the whole job should stop.
 
 Turns and time are counted where the agents run. The cloud board counts every
-finished native turn (done, failed or stopped) and its coordinator checks time limits
+finished native turn (done, failed or stopped; a turn the model refused for good makes the
+owner broken instead) and its coordinator checks time limits
 every 30 seconds. A local worker counts each program run, and workers and the
 supervisor's `factory_wait` check time limits whenever they look at the board.
 `FactoryTeam` members report turns with `member.recordTurn()`, and `waitForWork` checks
