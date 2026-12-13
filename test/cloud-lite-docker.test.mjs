@@ -7,6 +7,7 @@ import { FactoryDockerLiteFleet, createDockerInfrastructure, DOCKER_FLEET_COMMAN
 import { startCloudLiteCoordinator } from '../src/cloud-lite/server.mjs';
 import { cloudLiteBootstrap, cloudLiteImageSetup } from '../src/cloud-lite/bootstrap.mjs';
 import { hash, secret } from '../src/cloud-lite/protocol.mjs';
+import { RUNTIME_SETTINGS_COMMAND } from '../src/cloud-lite/fleet.mjs';
 import { tempDir } from './support/temp-dir.mjs';
 
 const fresh = () => tempDir('factory-docker-lite-');
@@ -455,8 +456,17 @@ test('a plan update replaces each container in place, workers first, and leaves 
   const { credentials } = JSON.parse(readFileSync(join(directory, 'credentials.json'), 'utf8'));
   const before = docker.state.containers.map(value => value.Id);
   await fleet.infrastructure.run(['machine', 'stop', result.machines[1].id, '--app', 'factory-docker-test']);
+  // The runtime in a running container started with the secret that container got; the fleet asks it which one.
+  const asked = [];
+  docker.state.exec = (container, command) => {
+    assert.deepEqual(command, ['/bin/sh', '-c', RUNTIME_SETTINGS_COMMAND]); asked.push(container.Name);
+    const value = container.files.get('run/factory/secrets/FACTORY_CLOUD_BOOTSTRAP_B64').bytes.toString('utf8');
+    const reasoningEffort = JSON.parse(Buffer.from(value, 'base64').toString('utf8')).plan.reasoningEffort;
+    return `FACTORY_RUNTIME_SETTINGS ${JSON.stringify({ runtime: 'running', settingsSha256: hash(value), reasoningEffort })}\n`;
+  };
   const updated = await fleet.updatePlan({ reasoningEffort: 'high' }, { bundlePath: join(directory, 'bundle.tgz'), pollMs: 1 });
-  assert.equal(updated.updated, 2); assert.equal(updated.reasoningEffort, 'high');
+  assert.deepEqual([updated.updated, updated.confirmed, updated.stopped], [2, 1, 1]); assert.equal(updated.reasoningEffort, 'high');
+  assert.deepEqual(asked, ['/factory-docker-test-m0']);
   // The worker's container is made first, the board's last.
   assert.deepEqual(docker.state.calls.filter(call => call.args[0] === 'create').slice(-2).map(call => call.args[call.args.indexOf('--name') + 1]),
     ['factory-docker-test-m1', 'factory-docker-test-m0']);
