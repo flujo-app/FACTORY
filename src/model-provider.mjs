@@ -56,6 +56,11 @@ export function validateModelProvider(provider) {
   if (provider.efforts != null && (!Array.isArray(provider.efforts) || !provider.efforts.length || provider.efforts.length > 16
     || !provider.efforts.every(effort => typeof effort === 'string' && /^[a-z]{1,20}$/.test(effort))))
     throw new TypeError('modelProvider.efforts must list the reasoning efforts the model accepts, for example ["low", "high", "xhigh"].');
+  // What the served model reads: text, and images when it has a vision encoder (unknown when left out). A worker
+  // program must not send an image to a model that takes text only: the server refuses the whole request.
+  if (provider.inputModalities !== undefined && (!Array.isArray(provider.inputModalities) || !provider.inputModalities.includes('text')
+    || !provider.inputModalities.every(value => ['text', 'image'].includes(value)) || new Set(provider.inputModalities).size !== provider.inputModalities.length))
+    throw new TypeError('modelProvider.inputModalities must be ["text"] or ["text", "image"].');
   return provider;
 }
 

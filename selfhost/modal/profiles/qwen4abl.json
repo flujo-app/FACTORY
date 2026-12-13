@@ -1,5 +1,5 @@
 {
-  "comment": "orcarouter/Qwen4-35B-A3B-abliterated (Apache-2.0, base Qwen/Qwen4-35B-A3B; gated 'auto': the account behind the HF token must accept its terms once). The BF16 safetensors build, quantized to FP8 by vLLM while loading, so one H100 serves it at the throughput of an FP8 checkpoint (measured on the same image: selfhost/bench/SMALL_GPU.md). For a single machine without vLLM, the same model's GGUF runs on llama.cpp server (selfhost/byoc/README.md). This profile is the recipe for customer-hosted (bring-your-own-cloud) deployments; FACTORY's own hosted tiers use Qwen's official weights (qwen4).",
+  "comment": "orcarouter/Qwen4-35B-A3B-abliterated (Apache-2.0, base Qwen/Qwen4-35B-A3B; gated 'auto': the account behind the HF token must accept its terms once). The BF16 safetensors build, quantized to FP8 by vLLM while loading, so one H100 serves it at the throughput of an FP8 checkpoint (measured on the same image: selfhost/bench/SMALL_GPU.md). For a single machine without vLLM, the same model's GGUF runs on llama.cpp server (selfhost/byoc/README.md). It takes images: its vision encoder (446.6M BF16 parameters, 0.83 GiB) is loaded, each image is scaled to at most 4,096 tokens (4,194,304 pixels; screenshots up to 2560 x 1600 keep their size) and a request may carry up to 64 images, as many as fit the context at that size, so a long agent thread that read many screenshots is never refused. No video. This profile is the recipe for customer-hosted (bring-your-own-cloud) deployments; FACTORY's own hosted tiers use Qwen's official weights (qwen4).",
   "label": "Qwen4-35B-A3B abliterated, FP8 on load, on H100",
   "model": "orcarouter/Qwen4-35B-A3B-abliterated",
   "revision": "e21b34a6b62ace7287f2473efb86c395f5bc1823",
@@ -22,7 +22,8 @@
   "image": "vllm/vllm-openai@sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae",
   "vllm_version": "qwen4-x86_64-cu132",
   "env": {"OMP_NUM_THREADS": "1"},
-  "input_modalities": ["text"],
+  "input_modalities": ["text", "image"],
+  "vision_gib": 2.0,
   "compact_tokens": 240000,
   "efforts": ["low", "high", "xhigh"],
   "hf_secret": "hf-token",
@@ -30,7 +31,8 @@
     "--quantization", "fp8",
     "--attention-config.indexer_kv_dtype", "fp8",
     "--max-num-batched-tokens", "16384",
-    "--language-model-only",
+    "--limit-mm-per-prompt", "{\"image\": 64, \"video\": 0}",
+    "--mm-processor-kwargs", "{\"images_kwargs\": {\"size\": {\"longest_edge\": 4194304, \"shortest_edge\": 65536}}}",
     "--enable-prompt-tokens-details"
   ],
   "variants": {

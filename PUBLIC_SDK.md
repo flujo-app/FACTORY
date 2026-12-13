@@ -893,6 +893,10 @@ await fleet.command('m0-a1', { id: 'job-1', action: 'message', message: 'First j
 - **`efforts`** (optional) lists the reasoning efforts the served model accepts, when it accepts only
   some; `ModalSelfHostedModel` and `RunPodSelfHostedModel` fill it in from the profile. A plan whose
   `reasoningEffort` is not in the list is refused (FLUJO workers send no effort, so theirs is not checked).
+- **`inputModalities`** (optional) is `["text"]` or `["text", "image"]`: what the served model reads.
+  The self-hosted models fill it in from the profile (`qwen4abl` and `qwen` read images). A server that
+  takes text only refuses a whole request that carries an image, so a worker program must not send one
+  to it. Left out, it is not known.
 - **`supervision: 'operator'`**: agents start idle. There is no automatic first
   turn, follow-up or wake; every turn comes from a durable
   `fleet.command(agent, { id, action: 'message' | 'stop' })`. The default,

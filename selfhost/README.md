@@ -15,9 +15,15 @@ see [runpod/README.md](runpod/README.md).
 
 | Profile | Model (served name) | GPU | Price while running | Context | Notes |
 |---|---|---|---|---|---|
-| `qwen` (default) | Qwen3.8-27B FP8 (`qwen3.8-27b`) | 1 × H100 80 GB | ~$5.18/h | 262,144 | vLLM 0.30.0; parsers `qwen3_xml` / `qwen3`; thinking on |
+| `qwen` (default) | Qwen3.8-27B FP8 (`qwen3.8-27b`) | 1 × H100 80 GB | ~$5.18/h | 262,144 | vLLM 0.30.0; parsers `qwen3_xml` / `qwen3`; thinking on; reads images |
 | `nemotron` | Nemotron 3.5 Super VL 120B-A12B NVFP4 (`nemotron-3.5-super-vl`) | 1 × B300 288 GB | ~$10.33/h | 262,144 | vLLM 0.32.0 release image (pinned by digest); parsers `qwen3_coder` / `nemotron_v3`; text only |
 | `qwen4` | Qwen4-35B-A3B FP8 (`qwen4-35b-a3b`) | 1 × B300 288 GB | ~$10.33/h | 524,288 (up to 1,048,576) | vLLM's official Qwen4 image (pinned by digest); parsers `qwen4`; text only; agents compact at 240k |
+| `qwen4abl` | Qwen4-35B-A3B abliterated, FP8 on load (`qwen4-35b-a3b-abliterated`) | 1 × H100 80 GB (H200 next; on RunPod also RTX PRO 6000 96 GB) | ~$5.18/h | 262,144 | vLLM's official Qwen4 image (pinned by digest); parsers `qwen4`; gated weights (Hugging Face token); reads images: up to 64 a request, each at most 4,096 tokens; agents compact at 240k |
+
+A model that reads images loads its vision encoder; the memory check counts it (`vision_gib`, 2 GiB for
+`qwen4abl`: 0.83 GiB of encoder weights plus room to encode an image). A text-only profile passes
+`--language-model-only`, which skips the encoder; such a server refuses every image ("At most 0 image(s)"),
+so its description says `inputModalities: ["text"]`.
 
 Prices are Modal list prices (GPU plus the reserved CPU and memory, `prices.json`, checked
 2026-12-08), per running replica. They are estimates, not invoices; storage, egress and image

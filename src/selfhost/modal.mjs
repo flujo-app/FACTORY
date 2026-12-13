@@ -34,6 +34,7 @@ export function selfHostedProfiles() {
     const usdPerSecond = prices.gpuPerSecond[profile.gpu] * gpuCount + cpu * prices.cpuCorePerSecond + memoryMib / 1024 * prices.memoryGibPerSecond;
     return { id: name.slice(0, -5), label: profile.label, model: profile.served_name, source: profile.model, gpu: profile.gpu, gpuFallbacks: profile.gpu_fallbacks ?? [], gpuCount, cpu, memoryMib,
       contextWindow: profile.max_model_len, autoCompactTokenLimit: profile.compact_tokens ?? null, efforts: profile.efforts ?? null,
+      inputModalities: profile.input_modalities ?? ['text'],
       variant: profile.variant ?? null, variants: Object.keys(profile.variants ?? {}), scaledownMinutes: profile.scaledown_minutes ?? 10,
       usdPerSecond, usdPerHour: Math.round(usdPerSecond * 3600 * 100) / 100, pricesCheckedAt: prices.checkedAt, estimate: 'list price, not an invoice' };
   });
@@ -328,6 +329,7 @@ export class ModalSelfHostedModel {
       baseUrls: r.endpoints.map(origin => `${origin}/v1`), apis: ['responses', 'chat', 'anthropic'], contextWindow: s.contextWindow,
       ...(r.hints?.compact_tokens ? { autoCompactTokenLimit: r.hints.compact_tokens } : {}),
       ...(r.hints?.efforts ? { efforts: r.hints.efforts } : {}),
+      ...(s.inputModalities ? { inputModalities: s.inputModalities } : {}),
       profile: r.profile, gpu: s.gpu, replicas: s.replicas, usdPerHourPerReplica: s.usdPerHourPerReplica, scaledownMinutes: s.scaledownMinutes });
   }
 

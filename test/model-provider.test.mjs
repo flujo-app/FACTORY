@@ -15,6 +15,14 @@ const endpoint = (extra = {}) => ({ id: 'selfhosted', name: 'Self-hosted model',
   baseUrls: ['https://model-a.example.test/v1', 'https://model-b.example.test/v1'], apis: ['responses', 'chat', 'anthropic'],
   contextWindow: 262144, autoCompactTokenLimit: 100000, ...extra });
 
+test('a provider says whether its model reads images', () => {
+  assert.deepEqual(validateModelProvider(endpoint({ inputModalities: ['text'] })).inputModalities, ['text']);
+  assert.deepEqual(validateModelProvider(endpoint({ inputModalities: ['text', 'image'] })).inputModalities, ['text', 'image']);
+  assert.equal(validateModelProvider(endpoint()).inputModalities, undefined, 'unknown when left out');
+  for (const inputModalities of [[], ['image'], ['text', 'video'], ['text', 'text'], 'text'])
+    assert.throws(() => validateModelProvider(endpoint({ inputModalities })), /inputModalities must be \["text"\] or \["text", "image"\]/);
+});
+
 test('one provider description states which worker programs can use it', () => {
   assert.deepEqual(providerPrograms(endpoint()), ['codex', 'claude', 'flujo']);
   assert.deepEqual(providerPrograms(endpoint({ apis: undefined })), ['codex', 'flujo'], '0.4.0 descriptions keep working for Codex');
