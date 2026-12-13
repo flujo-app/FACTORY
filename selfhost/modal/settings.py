@@ -73,6 +73,9 @@ class Settings:
     # Extra environment variables for the vLLM process.
     env: dict = field(default_factory=dict)
     input_modalities: tuple = ('text',)
+    # GPU memory the vision encoder needs when the model takes images: its weights plus room to encode one image.
+    # A text-only server passes `--language-model-only` and skips the encoder, so it then costs nothing.
+    vision_gib: float = 0.0
     replicas: int = 1
     # Idle minutes before a GPU container stops (Modal allows 1..20).
     scaledown_minutes: int = 10
@@ -126,6 +129,14 @@ class Settings:
             raise ValueError('image must be pinned by digest')
         if not set(self.input_modalities) <= {'text', 'image'} or 'text' not in self.input_modalities:
             raise ValueError('input_modalities must include text and may add image')
+        if not 0 <= self.vision_gib <= 64:
+            raise ValueError('vision_gib must be within 0..64')
+        if 'image' in self.input_modalities:
+            # Without the encoder vLLM refuses every image ("At most 0 image(s) may be provided in one prompt").
+            if '--language-model-only' in list(self.extra_args) + self.variant_args():
+                raise ValueError('a model that takes images cannot be served with --language-model-only')
+            if not self.vision_gib:
+                raise ValueError('a model that takes images needs vision_gib: the memory its vision encoder uses')
         if not all(isinstance(arg, str) for arg in self.extra_args):
             raise ValueError('extra_args must be strings')
 
@@ -155,8 +166,9 @@ class Settings:
         per_token = self.kv_bytes_per_token / KV_DIVISOR[self.kv_cache_dtype]
         kv = self.max_model_len * per_token / 2**30
         usable = GPU_MEMORY_GIB[self.gpu] * self.gpu_count * self.gpu_memory_utilization
-        total = self.weights_gib + kv + self.state_gib_per_sequence
-        return {'weights': self.weights_gib, 'kv_cache': round(kv, 1), 'state': self.state_gib_per_sequence,
+        vision = self.vision_gib if 'image' in self.input_modalities else 0.0
+        total = self.weights_gib + vision + kv + self.state_gib_per_sequence
+        return {'weights': self.weights_gib, 'vision': vision, 'kv_cache': round(kv, 1), 'state': self.state_gib_per_sequence,
                 'total': round(total, 1), 'usable': round(usable, 1), 'fits': total <= usable}
 
     def chat_template_kwargs(self):

@@ -35,6 +35,10 @@ factory-selfhost deploy --cloud runpod --dir ./private/qwen4-r1 --profile qwen4a
 - `H100-PCIE` ($2.89 an hour, list) is tried first, then the SXM `H100` ($4.39). Both are sized as an
   80 GB H100, so the server settings are exactly the Modal pool's (262,144-token context, FP8 on load).
 - The weights download is about 106 GiB, so the disk needs `--volume-gb 160`.
+- It reads images (screenshots an agent opens): up to 64 a request, each scaled to at most 4,096 tokens.
+  The vision encoder takes about 2 GiB of the GPU's memory, so the shared conversation cache holds about
+  186,000 tokens less. A pod keeps the server command it was created with: a pod made before this (text only)
+  serves text only until it is retired and deployed again; restarting a stopped one keeps its old command.
 - A gated model's pod gets `HF_TOKEN` from your environment when it is created. The token is never
   written to FACTORY's notes; without it the deploy is refused before anything is rented.
 - An account limit (for example 8 GPUs at once on RunPod's free usage tier) is a clear refusal

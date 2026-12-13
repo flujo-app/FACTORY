@@ -17,6 +17,7 @@
   "reasoning_parser": "qwen3",
   "vllm_version": "0.30.0",
   "input_modalities": ["text", "image"],
+  "vision_gib": 2.0,
   "compact_tokens": 80000,
   "efforts": ["low", "medium", "xhigh"],
   "scaledown_minutes": 10

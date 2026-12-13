@@ -55,7 +55,9 @@ For the GGUF repo use `orcarouter/Qwen4-35B-A3B-abliterated-GGUF/resolve/5096b5c
      --host 0.0.0.0 --port 8080 --api-key "$KEY"
    ```
 
-   `--kv-unified` lets any one of the 8 slots use the whole 262,144-token context.
+   `--kv-unified` lets any one of the 8 slots use the whole 262,144-token context. Without the model's
+   vision file (`--mmproj`) llama.cpp serves text only: describe it with `inputModalities: ["text"]`.
+   The vLLM recipes above read images, as the `qwen4abl` profile does.
 
 All three speak the OpenAI API (`/v1/chat/completions`; vLLM also `/v1/responses` and `/v1/messages`).
 

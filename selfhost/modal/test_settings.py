@@ -42,6 +42,45 @@ class Profiles(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve(QWEN4ABL, 'qwen4abl', {'hf_secret': 'bad name!'})
 
+    def test_abliterated_qwen4_reads_images_and_its_vision_encoder_is_counted(self):
+        s = resolve(QWEN4ABL, 'qwen4abl')
+        command = s.vllm_command()
+        self.assertEqual(s.input_modalities, ('text', 'image'))
+        # Without the encoder vLLM refuses every image: "At most 0 image(s) may be provided in one prompt" (FACTORY#147).
+        self.assertNotIn('--language-model-only', command)
+        # A long agent thread keeps every image it read: up to 64 per request, each at most 4,096 tokens (32 x 32 pixels
+        # a token), so 64 of them fill the whole 262,144-token context. No video.
+        limits = json.loads(command[command.index('--limit-mm-per-prompt') + 1])
+        self.assertEqual(limits, {'image': 64, 'video': 0})
+        size = json.loads(command[command.index('--mm-processor-kwargs') + 1])['images_kwargs']['size']
+        self.assertEqual(size, {'longest_edge': 4096 * 32 * 32, 'shortest_edge': 64 * 32 * 32})
+        self.assertEqual(limits['image'] * size['longest_edge'] // (32 * 32), s.max_model_len)
+        self.assertGreaterEqual(size['longest_edge'], 2560 * 1600, 'a 2560 x 1600 screenshot keeps its size')
+        # The encoder (446.6M BF16 parameters, 0.83 GiB) plus room to encode an image, on every GPU the profile is placed on.
+        self.assertEqual(s.vision_gib, 2.0)
+        for gpu in ('H100', 'H200', 'RTX-PRO-6000'):
+            estimate = resolve(QWEN4ABL, 'qwen4abl', {'gpu': gpu}).estimate_gib()
+            self.assertEqual(estimate['vision'], 2.0)
+            self.assertAlmostEqual(estimate['total'], round(36.5 + 2.0 + estimate['kv_cache'] + 0.07, 1))
+            self.assertTrue(estimate['fits'], (gpu, estimate))
+        self.assertEqual(s.max_model_len, 262_144)
+        # A text-only server skips the encoder, so its memory is not counted.
+        text = resolve(QWEN4, 'qwen4').estimate_gib()
+        self.assertEqual(text['vision'], 0.0)
+        self.assertEqual(json.loads(json.dumps(s.describe()))['inputModalities'], ['text', 'image'])
+
+    def test_image_input_needs_the_encoder_and_its_memory(self):
+        with self.assertRaisesRegex(ValueError, 'cannot be served with --language-model-only'):
+            resolve(QWEN4ABL, 'qwen4abl', {'extra_args': ['--language-model-only']})
+        with self.assertRaisesRegex(ValueError, 'needs vision_gib'):
+            resolve(QWEN4ABL, 'qwen4abl', {'vision_gib': 0})
+        with self.assertRaisesRegex(ValueError, 'vision_gib must be within'):
+            resolve(QWEN4ABL, 'qwen4abl', {'vision_gib': -1})
+        # Text only again: the encoder is skipped and costs nothing.
+        text = resolve(QWEN4ABL, 'qwen4abl', {'input_modalities': ['text'], 'extra_args': ['--language-model-only']})
+        self.assertEqual(text.estimate_gib()['vision'], 0.0)
+        self.assertEqual(resolve(QWEN, 'qwen').estimate_gib()['vision'], 2.0)
+
     def test_qwen_command_uses_its_parsers_without_remote_code(self):
         s = resolve(QWEN, 'qwen')
         command = s.vllm_command()

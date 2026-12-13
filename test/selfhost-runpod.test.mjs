@@ -122,6 +122,7 @@ test('a Nemotron pod: official image and weights, the Modal profile\'s own vLLM 
   assert.equal(provider.model, 'nemotron-3.5-super-vl'); assert.equal(provider.envKey, 'FACTORY_SELFHOSTED_MODEL_KEY');
   assert.equal(provider.contextWindow, 262144); assert.equal(provider.autoCompactTokenLimit, 80000);
   assert.deepEqual(provider.apis, ['responses', 'chat', 'anthropic']);
+  assert.deepEqual(provider.inputModalities, ['text'], 'a text-only model says so');
   assert.equal(validateCloudLitePlan({ runId: 'runpod-run', app: 'runpod-app', goal: 'x', modelProvider: provider }).modelProvider.model, 'nemotron-3.5-super-vl');
   assert.match(codexProviderConfig(provider), /pod000001-8000\.proxy\.runpod\.net\/v1/);
   assert.match(claudeProviderEnvironment(provider, { key }).ANTHROPIC_BASE_URL, /proxy\.runpod\.net$/);
@@ -299,6 +300,14 @@ test('Mario\'s Qwen4 on an H100 PCIe: sized as an H100, the gated weights get th
   assert.deepEqual(plan.argv, pythonSettings('qwen4abl', { gpu: 'H100' }).vllmCommand, 'the same server settings as the Modal pool');
   assert.equal(plan.argv[plan.argv.indexOf('--revision') + 1], 'e21b34a6b62ace7287f2473efb86c395f5bc1823');
   assert.equal(plan.argv[plan.argv.indexOf('--max-model-len') + 1], '262144');
+  // It reads images: the pod loads the vision encoder, and the description says so.
+  assert.deepEqual(plan.inputModalities, ['text', 'image']); assert.equal(plan.argv.includes('--language-model-only'), false);
+  assert.deepEqual(JSON.parse(plan.argv[plan.argv.indexOf('--limit-mm-per-prompt') + 1]), { image: 64, video: 0 });
+  assert.deepEqual(f.runpod.endpoint().inputModalities, ['text', 'image']);
+  // A pod deployed before the description carried them: its launch plan still says what it serves.
+  const journal = join(f.runpod.directory, 'model.json'), saved = JSON.parse(readFileSync(journal, 'utf8'));
+  delete saved.settings.inputModalities; saved.launch.inputModalities = ['text']; f.runpod.record = saved;
+  assert.deepEqual(f.runpod.endpoint().inputModalities, ['text']);
   assert.equal(readFileSync(join(f.runpod.directory, 'model.json'), 'utf8').includes(HF), false, 'the token is never journaled');
   assert.ok(f.calls.every(call => call.env.HF_TOKEN === undefined), 'the settings script never sees the token');
 

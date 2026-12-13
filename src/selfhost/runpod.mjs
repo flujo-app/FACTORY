@@ -340,7 +340,7 @@ export class RunPodSelfHostedModel {
           networkVolumeId: networkVolumeId ?? null, dataCenterIds: dataCenterIds ?? null, waitForGpuMinutes },
         settings: { label: s.label, model: s.model, gpu: choices[0].gpu, placement: choices[0].cloud, gpuCount: s.gpuCount, replicas: s.replicas, contextWindow: s.contextWindow,
           usdPerHourPerReplica: Math.round(choices[0].usdPerHour * s.gpuCount * 100) / 100, scaledownMinutes: s.scaledownMinutes,
-          startupTimeoutMinutes: s.startupTimeoutMinutes, variant: s.variant ?? null } });
+          startupTimeoutMinutes: s.startupTimeoutMinutes, variant: s.variant ?? null, inputModalities: s.inputModalities } });
       if (signal?.aborted) throw notApplied('Deployment was cancelled before remote work started.');
     } catch (error) {
       // Nothing remote exists yet: retire the local preparation.
@@ -499,6 +499,7 @@ export class RunPodSelfHostedModel {
       baseUrls: r.endpoints.map(origin => `${origin}/v1`), apis: ['responses', 'chat', 'anthropic'], contextWindow: s.contextWindow,
       ...(r.hints?.compact_tokens ? { autoCompactTokenLimit: r.hints.compact_tokens } : {}),
       ...(r.hints?.efforts ? { efforts: r.hints.efforts } : {}),
+      ...(s.inputModalities ?? r.launch?.inputModalities ? { inputModalities: s.inputModalities ?? r.launch.inputModalities } : {}),
       profile: r.profile, gpu: s.gpu, replicas: s.replicas, usdPerHourPerReplica: s.usdPerHourPerReplica, scaledownMinutes: s.scaledownMinutes });
   }
 
