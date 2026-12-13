@@ -567,14 +567,26 @@ await fleet.updatePlan({ reasoningEffort: 'xhigh' }, {
   starts. A Machine that is stopped is updated and stays stopped (`--skip-start`), so `start()` later
   brings it up with the new settings. A turn in progress on a Machine ends when it restarts; its agent
   resumes its thread and the next turn uses the new effort.
+- **Proven on the Machine.** A running Machine counts as done only when its runtime shows the new
+  settings: `machine exec` reads a fingerprint of the settings the runtime started with (never the
+  settings) and the effort in them. Fly can boot a Machine with an older version of the app secret:
+  flyctl remembers in the user's own config file which version to ask for, and another flyctl on the
+  same account (a second fleet, a conductor) can overwrite that memory. So every Machine update runs
+  `flyctl secrets sync` first, and a Machine that still shows the old settings is updated again, up to
+  three times, before the update stops and says so. The events `plan.machine_confirmed` and
+  `plan.machine_settings_old` show each check. The result counts the Machines `updated`, `confirmed`
+  on their runtime, and `stopped` (updated, not checked).
 - **Keys.** Give the same keys as to `deploy` (`providerKey`, `deployKey` or `githubToken`,
   `mcpSecrets`): the boot settings hold them, and the provider never gives them back.
 - **Bundle.** `bundlePath` is the SDK bundle the Machines run, or a newer one: then the same restart
   is also a runtime update. The board must run a release with this change, so the first effort change
   of an older fleet passes the newer bundle. An older board still takes its unchanged plan.
 - **Again.** An update that stopped part way (a Machine that did not come back within `timeoutMs`,
-  default 5 minutes, or a refused update) is finished by the same call with the same settings: Machines
-  that already have them are skipped. The same call on a finished update changes nothing.
+  default 5 minutes, a refused update, or a Machine that kept the old settings) is finished by the same
+  call with the same settings: Machines already proven are skipped, and a running Machine that has the
+  new metadata is only checked, and restarted only if its runtime still shows the old settings. This
+  also repairs an update that FACTORY counted as done without this proof (#144). Once every
+  Machine is proven, the same call changes nothing.
 
 The coordinator lives on the first machine and retains the one authoritative
 FactoryControl database on its volume. Orchestrators can message other

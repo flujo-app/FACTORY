@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { validateCloudLitePlan, secret, hash, agentInventory } from '../src/cloud-lite/protocol.mjs';
 import { CloudLiteBoard } from '../src/cloud-lite/board.mjs';
 import { cloudLiteBootstrap } from '../src/cloud-lite/bootstrap.mjs';
-import { FactoryCloudLiteFleet } from '../src/cloud-lite/fleet.mjs';
+import { FactoryCloudLiteFleet, RUNTIME_SETTINGS_COMMAND } from '../src/cloud-lite/fleet.mjs';
 import { codexEnvironment, isStreamingDelta, nativeAgentConfig, providerConfigToml, runPrepareHook } from '../src/cloud-lite/runtime.mjs';
 import { tempDir } from './support/temp-dir.mjs';
 
@@ -191,13 +191,26 @@ test('a plan keeps to the reasoning efforts its model lists', () => {
  * A Fly that keeps its machines (states and settings) and the staged secrets. A started machine that is updated
  * replaces itself and reads as started again a moment later (after `replacing` lists), as on Fly.
  */
+/**
+ * Fly as the fleet meets it. Every `secrets import` makes a new version of the app's secrets; flyctl remembers on this
+ * computer the version it last set (`remembered`), and a machine update or create loads that version. Another flyctl
+ * on the same account rewrites that memory from an older copy: `lose` drops the next so many of these writes.
+ */
 function fakeFly({ replacing = 1 } = {}) {
-  const state = { machines: [], staged: [], calls: [], updates: [], failUpdate: null, replacing };
+  const state = { machines: [], staged: [], versions: [], remembered: -1, lose: 0, syncs: 0, syncFails: false, calls: [], updates: [], failUpdate: null, replacing };
   const value = (args, name) => args[args.indexOf(name) + 1];
+  const remember = () => { if (state.lose > 0) state.lose--; else state.remembered = state.versions.length - 1; };
   const run = async (args, options = {}) => {
     state.calls.push(args);
     const [noun, verb] = args;
-    if (noun === 'secrets') { state.staged.push(options.input); return ''; }
+    if (noun === 'secrets' && verb === 'import') { state.staged.push(options.input); state.versions.push(options.input.trim().split('=').slice(1).join('=')); remember(); return ''; }
+    if (noun === 'secrets' && verb === 'sync') { if (state.syncFails) throw new Error('unknown command "sync" for "flyctl secrets"'); state.syncs++; remember(); return ''; }
+    if (noun === 'machine' && verb === 'exec' && args[3] === RUNTIME_SETTINGS_COMMAND) {
+      const machine = state.machines.find(item => item.id === args[2]);
+      const seen = machine.state !== 'started' ? { runtime: 'starting' } : { runtime: 'running', settingsSha256: hash(machine.secret),
+        reasoningEffort: JSON.parse(Buffer.from(machine.secret, 'base64').toString()).plan.reasoningEffort };
+      return `Connecting...\nFACTORY_RUNTIME_SETTINGS ${JSON.stringify(seen)}\n`;
+    }
     if (noun === 'volumes') return JSON.stringify({ id: `vol_${state.calls.filter(call => call[0] === 'volumes').length}` });
     if (noun === 'machine' && verb === 'list') {
       const listed = JSON.stringify(state.machines.map(({ settling, ...machine }) => machine));
@@ -211,16 +224,19 @@ function fakeFly({ replacing = 1 } = {}) {
         files: args.flatMap((arg, index) => arg === '--file-local' ? [args[index + 1].split('=')[0]] : []) });
       if (state.failUpdate?.(machine)) throw new Error('The provider refused this update.');
       machine.config = JSON.parse(readFileSync(value(args, '--machine-config'), 'utf8'));
+      machine.secret = state.versions[state.remembered];
       if (!skipStart) { machine.state = 'replacing'; machine.settling = state.replacing; }
       return '';
     }
     return '';
   };
   const infrastructure = { run, buildMachineConfig: () => ({ init: { cmd: ['upstream-runtime'] }, services: [] }),
-    createMachine: async ({ name, config }) => { const { files, ...kept } = config; state.machines.push({ id: `machine${state.machines.length}`, name, state: 'started', config: structuredClone(kept) }); } };
+    createMachine: async ({ name, config }) => { const { files, ...kept } = config; state.machines.push({ id: `machine${state.machines.length}`, name, state: 'started', config: structuredClone(kept), secret: state.versions[state.remembered] }); } };
   return { state, infrastructure };
 }
 const settingsOf = input => JSON.parse(Buffer.from(input.trim().slice('FACTORY_CLOUD_BOOTSTRAP_B64='.length), 'base64').toString());
+/** The reasoning effort in the secret a machine booted with. */
+const effortOf = value => JSON.parse(Buffer.from(value, 'base64').toString()).plan.reasoningEffort;
 
 async function deployedOnFly({ replacing } = {}) {
   const fly = fakeFly({ replacing }); const directory = fresh(); const providerKey = secret(); const deployKey = fixtureDeployKey();
@@ -254,7 +270,7 @@ test('a running fleet moves to another reasoning effort without a new run: same 
 
   const events = []; fleet.onEvent = event => events.push(event.type);
   const result = await fleet.updatePlan({ reasoningEffort: 'xhigh' }, { ...keys, pollMs: 1 });
-  assert.deepEqual(result, { updated: 3, digest: hash(fleet.state.plan), bundleSha256: hash('sdk-bytes'), reasoningEffort: 'xhigh' });
+  assert.deepEqual(result, { updated: 3, confirmed: 2, stopped: 1, digest: hash(fleet.state.plan), bundleSha256: hash('sdk-bytes'), reasoningEffort: 'xhigh' });
   const staged = settingsOf(fly.state.staged.at(-1));
   assert.equal(staged.plan.reasoningEffort, 'xhigh');
   assert.deepEqual(staged.credentials, credentials); assert.equal(staged.operatorToken, operatorToken);
@@ -262,6 +278,11 @@ test('a running fleet moves to another reasoning effort without a new run: same 
   // Workers first and the board's machine last, each running again before the next; the stopped worker stays stopped.
   assert.deepEqual(fly.state.updates.map(update => [update.id, update.skipStart, update.othersReplacing]), [[m1, true, 0], [m2, false, 0], [m0, false, 0]]);
   assert.deepEqual(fly.state.updates[0].files, ['/tmp/factory-sdk.tgz', '/opt/factory-bootstrap.sh']);
+  // flyctl is told to remember the latest secrets right before every machine update, and each running machine's runtime
+  // is asked which settings it started with.
+  const sent2 = fly.state.calls.slice(sent).map(call => call.slice(0, 2).join(' ')).filter(call => /^(secrets|machine (update|exec))/.test(call));
+  assert.deepEqual(sent2, ['secrets import', 'secrets sync', 'machine update', 'secrets sync', 'machine update', 'machine exec', 'secrets sync', 'machine update', 'machine exec']);
+  assert.deepEqual(fly.state.machines.map(machine => effortOf(machine.secret)), ['xhigh', 'xhigh', 'xhigh']);
   assert.deepEqual(fly.state.machines.map(machine => machine.state), ['started', 'stopped', 'started']);
   // Same run, machines, volumes and credentials.
   assert.deepEqual(fleet.state.machines, deployed.machines);
@@ -271,7 +292,7 @@ test('a running fleet moves to another reasoning effort without a new run: same 
     assert.equal(machine.config.metadata['factory.plan'], result.digest); assert.deepEqual(machine.config.mounts, [{ volume: deployed.machines[index].volumeId, path: '/data' }]);
   }
   assert.equal(fleet.state.plan.runId, 'provider-test'); assert.equal(fleet.state.status, 'provisioned'); assert.ok(fleet.state.planUpdate.completedAt);
-  assert.deepEqual(events.filter(type => type.startsWith('plan.')), ['plan.update_started', 'plan.staged', 'plan.machine_updated', 'plan.machine_updated', 'plan.machine_updated', 'plan.updated']);
+  assert.deepEqual(events.filter(type => type.startsWith('plan.')), ['plan.update_started', 'plan.staged', 'plan.machine_updated', 'plan.machine_updated', 'plan.machine_confirmed', 'plan.machine_updated', 'plan.machine_confirmed', 'plan.updated']);
   // The board on m0 takes the staged plan as the same fleet, with its credentials.
   const database = join(fresh(), 'board.sqlite');
   new CloudLiteBoard(database, { plan: deployed.plan, credentials }).close();
@@ -308,4 +329,71 @@ test('a plan update that stops part way is finished by calling it again', async 
   assert.equal(fly.state.staged.length, 4);
   assert.ok(fleet.state.planUpdate.completedAt);
   assert.ok(fly.state.machines.every(machine => machine.config.metadata['factory.plan'] === result.digest));
+});
+
+test('a machine that boots with an older secret is updated again until its runtime shows the new settings', async () => {
+  const { fly, fleet, deployed, keys } = await deployedOnFly();
+  const [m0, m1, m2] = deployed.machines.map(machine => machine.id);
+  // Another flyctl on the same account rewrites flyctl's memory twice: right after the staging, and after m1's first sync.
+  fly.state.lose = 2;
+  const events = []; fleet.onEvent = event => events.push(event);
+  const result = await fleet.updatePlan({ reasoningEffort: 'xhigh' }, { ...keys, pollMs: 1 });
+  assert.deepEqual([result.updated, result.confirmed, result.stopped], [3, 3, 0]);
+  // m1 booted with the old secret, so it was updated a second time; the others once.
+  assert.deepEqual(fly.state.updates.map(update => update.id), [m1, m1, m2, m0]);
+  assert.deepEqual(events.filter(event => event.type === 'plan.machine_settings_old').map(event => event.body), [{ machineId: m1, attempt: 1, reasoningEffort: 'high' }]);
+  assert.deepEqual(events.filter(event => event.type === 'plan.machine_confirmed').map(event => event.body), [m1, m2, m0].map(machineId => ({ machineId, reasoningEffort: 'xhigh' })));
+  assert.deepEqual(fly.state.machines.map(machine => effortOf(machine.secret)), ['xhigh', 'xhigh', 'xhigh']);
+  assert.deepEqual(Object.values(fleet.state.planUpdate.done), ['running', 'running', 'running']);
+});
+
+test('an update an earlier FACTORY counted as done is checked, and only machines still on the old settings restart', async () => {
+  const { fly, fleet, deployed, keys } = await deployedOnFly();
+  const [m0, m1, m2] = deployed.machines.map(machine => machine.id);
+  // What FACTORY 04fea53 left on a fleet whose staged version flyctl forgot: the journal and every machine's metadata
+  // say xhigh and done, but each machine booted with the old secret.
+  const journalPath = join(fleet.directory, 'fleet.json'), journal = JSON.parse(readFileSync(journalPath, 'utf8'));
+  journal.plan = validateCloudLitePlan({ ...journal.plan, reasoningEffort: 'xhigh' });
+  const digest = hash(journal.plan), bundleSha256 = hash('sdk-bytes'), at = new Date().toISOString();
+  journal.bundleSha256 = bundleSha256;
+  journal.planUpdate = { digest, bundleSha256, changes: ['reasoningEffort'], startedAt: at, stagedAt: at, completedAt: at };
+  writeFileSync(journalPath, JSON.stringify(journal));
+  for (const machine of fly.state.machines) Object.assign(machine.config.metadata, { 'factory.plan': digest, 'factory.bundle': bundleSha256 });
+  assert.deepEqual(fly.state.machines.map(machine => effortOf(machine.secret)), ['high', 'high', 'high']);
+  const events = []; fleet.onEvent = event => events.push(event);
+  const repaired = await fleet.updatePlan({ reasoningEffort: 'xhigh' }, { ...keys, pollMs: 1 });
+  assert.equal(repaired.unchanged, undefined);
+  assert.deepEqual([repaired.updated, repaired.confirmed, repaired.digest], [3, 3, digest]);
+  assert.deepEqual(events.filter(event => event.type === 'plan.machine_settings_old').map(event => [event.body.machineId, event.body.reasoningEffort]), [[m1, 'high'], [m2, 'high'], [m0, 'high']]);
+  assert.deepEqual(fly.state.updates.map(update => update.id), [m1, m2, m0]);
+  assert.deepEqual(fly.state.machines.map(machine => effortOf(machine.secret)), ['xhigh', 'xhigh', 'xhigh']);
+  // Now that every machine has shown it, the same call changes nothing.
+  const calls = fly.state.calls.length;
+  assert.equal((await fleet.updatePlan({ reasoningEffort: 'xhigh' }, keys)).unchanged, true);
+  assert.equal(fly.state.calls.length, calls);
+  // A fleet whose machines already run the new settings is only checked: no machine restarts.
+  const checkedJournal = JSON.parse(readFileSync(journalPath, 'utf8'));
+  delete checkedJournal.planUpdate.done; delete checkedJournal.planUpdate.settingsSha256;
+  writeFileSync(journalPath, JSON.stringify(checkedJournal));
+  const checked = await fleet.updatePlan({ reasoningEffort: 'xhigh' }, { ...keys, pollMs: 1 });
+  assert.deepEqual([checked.updated, checked.confirmed], [0, 3]);
+  assert.equal(fly.state.updates.length, 3);
+});
+
+test('a machine that keeps booting with an older secret stops the update with a clear message, and the same call finishes later', async () => {
+  const { fly, fleet, deployed, keys } = await deployedOnFly();
+  const [m0, m1, m2] = deployed.machines.map(machine => machine.id);
+  // flyctl forgets every version it sets, and it is too old to sync.
+  fly.state.lose = Infinity; fly.state.syncFails = true;
+  const events = []; fleet.onEvent = event => events.push(event.type);
+  await assert.rejects(fleet.updatePlan({ reasoningEffort: 'xhigh' }, { ...keys, pollMs: 1 }),
+    /still starts with older settings \(reasoning effort high\) after 3 updates.*call updatePlan again with the same settings/);
+  assert.deepEqual(fly.state.updates.map(update => update.id), [m1, m1, m1]);
+  assert.equal(fleet.state.planUpdate.completedAt, undefined);
+  assert.equal(events.filter(type => type === 'secrets.sync_failed').length, 3);
+  fly.state.lose = 0; fly.state.syncFails = false;
+  const result = await fleet.updatePlan({ reasoningEffort: 'xhigh' }, { ...keys, pollMs: 1 });
+  assert.deepEqual([result.updated, result.confirmed], [3, 3]);
+  assert.deepEqual(fly.state.updates.map(update => update.id), [m1, m1, m1, m1, m2, m0]);
+  assert.deepEqual(fly.state.machines.map(machine => effortOf(machine.secret)), ['xhigh', 'xhigh', 'xhigh']);
 });

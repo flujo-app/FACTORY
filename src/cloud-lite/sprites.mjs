@@ -13,7 +13,7 @@ export const SPRITES_API = 'https://api.sprites.dev/v1';
 /** A Sprite has no image: every one starts as the same ready-made Ubuntu computer. The fleet journal records this name instead. */
 export const SPRITE_IMAGE = 'sprite:ubuntu';
 /** The provider commands a fleet sends. A fleet command missing here would fail on Sprites, so a test compares the two. */
-export const SPRITES_FLEET_COMMANDS = Object.freeze(['apps create', 'apps destroy', 'secrets import', 'volumes create', 'volumes list',
+export const SPRITES_FLEET_COMMANDS = Object.freeze(['apps create', 'apps destroy', 'secrets import', 'secrets sync', 'volumes create', 'volumes list',
   'volumes destroy', 'machine destroy', 'machine list', 'machine start', 'machine stop', 'machine update', 'machine exec', 'ssh sftp']);
 
 const SERVICE = 'factory';
@@ -250,6 +250,8 @@ export function createSpritesInfrastructure({ directory, token, tokenFile, api =
         if (secrets[name]) { delete secrets[name]; writePrivate(secretsFile, JSON.stringify(secrets)); }
         return '';
       }
+      // Fly remembers on this computer which version of the app's secrets to load; here every update reads the file itself.
+      case 'secrets sync': app(); return '';
       case 'secrets import': {
         const name = app(), secrets = load(secretsFile);
         secrets[name] = { ...secrets[name] };

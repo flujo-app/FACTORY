@@ -122,6 +122,23 @@ const fileError = error => typeof error?.path === 'string' && FILE_CALLS.has(err
 const BUSY_ROUNDS = 3;
 // Machine states in which a machine is running or on its way there; an update brings it back to running.
 const RUNNING = new Set(['started', 'starting', 'replacing', 'updating']);
+/**
+ * Run on a machine with `machine exec`: which settings its runtime really started with. It reads the environment of the
+ * running factory-cloud-runtime process and prints only a fingerprint of the boot settings and the reasoning effort in
+ * them, never the settings themselves. Before the runtime runs (its set-up is still going) it says so.
+ */
+const RUNTIME_SETTINGS_CHECK = `const fs=require('node:fs'),{createHash}=require('node:crypto');let seen={runtime:'starting'};
+for(const pid of fs.readdirSync('/proc')){if(!/^[0-9]+$/.test(pid)||Number(pid)===process.pid)continue;let command='';
+try{command=fs.readFileSync('/proc/'+pid+'/cmdline','utf8');}catch{continue;}if(!command.includes('factory-cloud-runtime.mjs'))continue;
+const entry=fs.readFileSync('/proc/'+pid+'/environ','utf8').split(String.fromCharCode(0)).find(line=>line.startsWith('FACTORY_CLOUD_BOOTSTRAP_B64='));
+if(!entry){seen={runtime:'running'};break;}const value=entry.slice(entry.indexOf('=')+1);let effort=null;
+try{effort=JSON.parse(Buffer.from(value,'base64').toString()).plan.reasoningEffort??null;}catch{}
+seen={runtime:'running',settingsSha256:createHash('sha256').update(value).digest('hex'),reasoningEffort:effort};break;}
+console.log('FACTORY_RUNTIME_SETTINGS '+JSON.stringify(seen));`;
+/** The same check as one `machine exec` command. */
+export const RUNTIME_SETTINGS_COMMAND = `node -e "eval(Buffer.from('${Buffer.from(RUNTIME_SETTINGS_CHECK).toString('base64')}','base64').toString())"`;
+/** How many times a plan update loads the settings into one machine before it gives up and says so. */
+const SETTINGS_ATTEMPTS = 3;
 
 /** The keys a plan needs on its machines, checked before anything is created or staged. */
 function requireFleetKeys(plan, auth, { githubToken, deployKey, providerKey }) {
@@ -505,10 +522,21 @@ export class FactoryCloudLiteFleet {
     return original;
   }
   /**
+   * Make the next machine update load the app's latest secrets. flyctl remembers, in the user's own config file, the
+   * secrets version it last set for each app and asks Fly for at least that version on `machine update`. Another flyctl
+   * on the same account (a second fleet, a conductor) rewrites that file from its own older copy, so the remembered
+   * version can go back: the machine then boots with an older secret. `secrets sync` remembers the latest version again.
+   */
+  async #syncSecrets() {
+    try { await this.fly(['secrets', 'sync', '--app', this.state.plan.app]); }
+    catch (error) { this.event('secrets.sync_failed', { error: redact(error.message, this.knownSecrets ?? []) }); }
+  }
+  /**
    * Update one original Machine to the SDK bundle `digest`, with the staged secrets and any extra `metadata`. On Fly an
    * update also loads the app's staged secrets. A machine that is not running stays stopped with `skipStart`.
    */
   async #replaceMachine(machine, original, { digest, bundlePath, bootstrapPath, metadata = {}, skipStart = false }) {
+    await this.#syncSecrets();
     const config = original.config;
     config.init = { exec: ['/bin/bash', '/opt/factory-bootstrap.sh'] };
     config.env.FACTORY_BOARD_MACHINE_ID = this.state.machines[0].id;
@@ -540,7 +568,12 @@ export class FactoryCloudLiteFleet {
    * and each machine is updated, one at a time and the board's machine (m0) last, with the SDK bundle at `bundlePath`
    * (the one the machines run, or a newer one: then this is also a runtime update, in the same restart). A machine that
    * is stopped is updated and stays stopped. The keys go to the machines again, as for `deploy`, since the staged
-   * settings hold them. Calling again with the same settings finishes an update that stopped part way.
+   * settings hold them.
+   *
+   * A machine counts as done only when its running runtime shows the new settings (`machine exec` reads a fingerprint
+   * of them, never the settings). Fly can boot a machine with an older version of the app secret; such a machine is
+   * updated again, up to three times. Calling again with the same settings finishes an update that stopped part way,
+   * and checks machines an earlier update counted as done without that proof.
    */
   async updatePlan(changes, { bundlePath, githubToken, deployKey, providerKey, mcpSecrets, timeoutMs = 300000, pollMs = 5000 } = {}) {
     if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
@@ -558,44 +591,99 @@ export class FactoryCloudLiteFleet {
     requireFleetKeys(plan, this.auth, { githubToken, deployKey, providerKey });
     mcpSecrets = validateMcpSecrets(plan.mcpServers, mcpSecrets);
     const digest = hash(plan), bundleDigest = hash(readFileSync(bundlePath));
-    if (digest === hash(current) && bundleDigest === this.state.bundleSha256 && (!this.state.planUpdate || this.state.planUpdate.completedAt)) {
-      return { updated: 0, digest, bundleSha256: bundleDigest, reasoningEffort: plan.reasoningEffort, unchanged: true };
-    }
     const { credentials, operatorToken } = JSON.parse(readFileSync(join(this.directory, 'credentials.json')));
     const evidenceTokens = plan.collection ? JSON.parse(readFileSync(join(this.directory, 'evidence-credentials.json'))) : undefined;
     const initialAuth = plan.modelProvider ? {} : this.auth.read();
     const settings = bootSettings({ plan, credentials, operatorToken, initialAuth, githubToken, evidenceTokens, deployKey, providerKey, mcpSecrets });
     this.knownSecrets = [...(this.knownSecrets ?? []), githubToken, initialAuth.accessToken, operatorToken, deployKey, providerKey, ...Object.values(mcpSecrets),
       ...Object.values(credentials), ...Object.values(evidenceTokens ?? {}), settings];
+    const settingsSha256 = hash(settings);
+    // Machines an earlier call already proved, for these same settings and bundle.
+    const previous = this.state.planUpdate;
+    const done = previous?.digest === digest && previous.bundleSha256 === bundleDigest && previous.settingsSha256 === settingsSha256 ? { ...previous.done } : {};
+    if (digest === hash(current) && bundleDigest === this.state.bundleSha256 && previous?.completedAt && this.state.machines.every(machine => done[machine.id])) {
+      return { updated: 0, digest, bundleSha256: bundleDigest, reasoningEffort: plan.reasoningEffort, unchanged: true };
+    }
     const bootstrapPath = join(this.directory, `bootstrap-${bundleDigest}.sh`);
     writeFileSync(bootstrapPath, cloudLiteBootstrap(bundleDigest, { workerProgram: plan.workerProgram }), { mode: 0o600 });
-    this.state.planUpdate = { digest, bundleSha256: bundleDigest, changes: Object.keys(changes), startedAt: new Date().toISOString() }; this.save();
+    this.state.planUpdate = { digest, bundleSha256: bundleDigest, settingsSha256, changes: Object.keys(changes), startedAt: new Date().toISOString(), done }; this.save();
     this.event('plan.update_started', { digest, bundleSha256: bundleDigest, changes: Object.keys(changes) });
     // Staging the same settings again changes nothing, so a repeated call stages them again rather than trusting an earlier outcome.
     await this.fly(['secrets', 'import', '--app', plan.app, '--stage'], { input: `FACTORY_CLOUD_BOOTSTRAP_B64=${settings}\n` });
     this.state.plan = plan; this.state.planUpdate.stagedAt = new Date().toISOString(); this.save();
     this.event('plan.staged', { digest });
+    const seconds = Math.round(timeoutMs / 1000);
     // Worker machines first and the board's machine last: the board keeps serving the others while they restart.
     let updated = 0;
     for (const machine of [...this.state.machines.slice(1), this.state.machines[0]]) {
-      const original = await this.#ownedMachine(machine, 'A plan update');
-      if (original.config?.metadata?.['factory.plan'] === digest && original.config.metadata['factory.bundle'] === bundleDigest) continue;
+      if (done[machine.id]) continue;
+      let original = await this.#ownedMachine(machine, 'A plan update');
       const running = RUNNING.has(original.state);
-      let observed = await this.#replaceMachine(machine, original, { digest: bundleDigest, bundlePath, bootstrapPath, metadata: { 'factory.plan': digest }, skipStart: !running });
-      updated++; this.event('plan.machine_updated', { machineId: machine.id, digest, running });
-      // One machine at a time: the next one waits until this one runs again.
-      const deadline = Date.now() + timeoutMs;
-      while (running && observed?.state !== 'started') {
-        if (Date.now() >= deadline) throw new Error(`Machine ${machine.name} has its new settings but did not run again within ${Math.round(timeoutMs / 1000)} seconds. Look at it, then call updatePlan again with the same settings to update the other machines.`);
-        await new Promise(resolve => setTimeout(resolve, pollMs));
-        observed = JSON.parse(await this.fly(['machine', 'list', '--app', plan.app, '--json'])).find(value => value.id === machine.id);
+      // A running machine that already has this plan and bundle is only checked; a stopped one cannot be, so it is
+      // updated again (it stays stopped) to be sure it starts with these settings.
+      let load = !running || original.config?.metadata?.['factory.plan'] !== digest || original.config.metadata['factory.bundle'] !== bundleDigest;
+      let counted = false;
+      for (let attempt = 1; ; attempt++) {
+        if (load) {
+          // A new marker on every attempt makes each one a real change of the machine, so Fly loads the secrets again.
+          const metadata = { 'factory.plan': digest, 'factory.settings': `${settingsSha256.slice(0, 16)}.${Date.now().toString(36)}` };
+          let observed = await this.#replaceMachine(machine, original, { digest: bundleDigest, bundlePath, bootstrapPath, metadata, skipStart: !running });
+          if (!counted) { updated++; counted = true; }
+          this.event('plan.machine_updated', { machineId: machine.id, digest, running, attempt });
+          // One machine at a time: the next one waits until this one runs again.
+          const deadline = Date.now() + timeoutMs;
+          while (running && observed?.state !== 'started') {
+            if (Date.now() >= deadline) throw new Error(`Machine ${machine.name} has its new settings but did not run again within ${seconds} seconds. Look at it, then call updatePlan again with the same settings to update the other machines.`);
+            await new Promise(resolve => setTimeout(resolve, pollMs));
+            observed = JSON.parse(await this.fly(['machine', 'list', '--app', plan.app, '--json'])).find(value => value.id === machine.id);
+          }
+        }
+        if (!running) { done[machine.id] = 'stopped'; break; }
+        const seen = await this.#runtimeSettings(machine, Date.now() + timeoutMs, pollMs);
+        if (seen.settingsSha256 === settingsSha256) {
+          done[machine.id] = 'running';
+          this.event('plan.machine_confirmed', { machineId: machine.id, reasoningEffort: seen.reasoningEffort });
+          break;
+        }
+        this.event('plan.machine_settings_old', { machineId: machine.id, attempt, reasoningEffort: seen.reasoningEffort });
+        if (attempt >= SETTINGS_ATTEMPTS) {
+          throw new Error(`Machine ${machine.name} still starts with older settings (reasoning effort ${seen.reasoningEffort ?? 'unknown'}) after ${attempt} updates: Fly keeps giving it an older version of the app secret. Run \`flyctl secrets list --app ${plan.app}\` and look at the machine, then call updatePlan again with the same settings.`);
+        }
+        load = true; original = await this.#ownedMachine(machine, 'A plan update');
       }
+      this.state.planUpdate.done = done; this.save();
     }
     this.state.runtimeBundles = { ...this.state.runtimeBundles, ...Object.fromEntries(this.state.machines.map(machine => [machine.id, bundleDigest])) };
     this.state.bundleSha256 = bundleDigest;
     this.state.planUpdate.completedAt = new Date().toISOString(); this.save();
-    this.event('plan.updated', { digest, updated });
-    return { updated, digest, bundleSha256: bundleDigest, reasoningEffort: plan.reasoningEffort };
+    const confirmed = Object.values(done).filter(value => value === 'running').length, stopped = Object.values(done).filter(value => value === 'stopped').length;
+    this.event('plan.updated', { digest, updated, confirmed, stopped });
+    return { updated, confirmed, stopped, digest, bundleSha256: bundleDigest, reasoningEffort: plan.reasoningEffort };
+  }
+  /**
+   * The settings the runtime on a running machine started with, read with `machine exec` until the runtime runs (its
+   * set-up may still be going after a new bundle) or `deadline` passes.
+   */
+  async #runtimeSettings(machine, deadline, pollMs) {
+    let problem = 'its runtime did not start';
+    for (;;) {
+      try {
+        const raw = await this.fly(['machine', 'exec', machine.id, RUNTIME_SETTINGS_COMMAND, '--app', this.state.plan.app, '--timeout', '30']);
+        const line = String(raw).split('\n').findLast(value => value.startsWith('FACTORY_RUNTIME_SETTINGS '));
+        if (!line) problem = 'it did not answer the settings check';
+        else {
+          const seen = JSON.parse(line.slice('FACTORY_RUNTIME_SETTINGS '.length));
+          if (seen.runtime === 'running' && !seen.settingsSha256) throw new Error(`Machine ${machine.name} runs its runtime without boot settings; look at it before updating its plan.`);
+          if (seen.runtime === 'running') return seen;
+          problem = 'its runtime did not start';
+        }
+      } catch (error) {
+        if (/without boot settings/.test(error.message)) throw error;
+        problem = 'the settings check did not get through';
+      }
+      if (Date.now() >= deadline) throw new Error(`Machine ${machine.name} runs again, but ${problem} in time, so its new settings are not confirmed. Look at it (/data/factory/bootstrap.log), then call updatePlan again with the same settings.`);
+      await new Promise(resolve => setTimeout(resolve, pollMs));
+    }
   }
   async quiesce({ timeoutMs = 120000, attempt = 'default' } = {}) {
     if (!/^[a-z0-9-]{3,48}$/.test(attempt)) throw new Error('Select a stable stop attempt identity.');
