@@ -2,6 +2,11 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
 
+/** How long an ordinary request may take before its outcome counts as unknown. */
+export const REQUEST_TIMEOUT_MS = 30000;
+/** A request that got no answer in time. Codex may still finish it; its late answer is then dropped. */
+export function isRequestTimeout(error) { return error?.timedOut === true; }
+
 /** Native Codex app-server transport; the Codex harness retains its built-in tools. */
 export class CodexRpc extends EventEmitter {
   constructor({ command = 'codex', args = [], env = process.env, cwd, onRequest, onStderr } = {}) {
@@ -20,15 +25,19 @@ export class CodexRpc extends EventEmitter {
       try { const result = await this.onRequest?.(value.method, value.params); this.send({ id: value.id, result: result ?? {} }); }
       catch { this.send({ id: value.id, error: { code: -32000, message: 'Host request failed; inspect private trace.' } }); }
     } else if (value.id !== undefined) {
+      // A late answer to a request that already timed out finds nothing pending and is dropped.
       const p = this.pending.get(value.id); if (!p) return;
       clearTimeout(p.timer); this.pending.delete(value.id);
       value.error ? p.reject(Object.assign(new Error(value.error.message), { code: value.error.code })) : p.resolve(value.result);
     } else this.emit('notification', value);
   }
-  request(method, params = {}, timeoutMs = 30000) {
+  request(method, params = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
     return new Promise((resolve, reject) => {
       const id = ++this.next;
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`Codex ${method} timed out; original outcome is unknown.`)); }, timeoutMs);
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(Object.assign(new Error(`Codex ${method} timed out; original outcome is unknown.`), { timedOut: true }));
+      }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer }); this.send({ id, method, params });
     });
   }
