@@ -1045,7 +1045,10 @@ or Docker was restarted, call `start({ attempt })` with a new attempt name; a la
 `stop()` then stops them again. A container that is started again skips its
 set-up and is back in seconds. An agent resumes the session it had; a Codex
 session that never ran a turn has no history to resume, so that agent records it
-and opens a new one.
+and opens a new one. The same happens when a session does not resume within two
+minutes, on Fly too: only that agent opens a new session (its old session file is
+kept beside it, ending in `.unavailable`), and the machine's other agents resume
+as usual.
 
 `createDockerInfrastructure({ directory })` is the provider on its own. It answers
 the provider commands a fleet sends, for use as the `infrastructure` of a

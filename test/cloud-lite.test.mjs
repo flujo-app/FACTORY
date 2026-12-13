@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, fsync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, fsync, readdirSync } from 'node:fs';
+import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
 import { CloudLiteBoard } from '../src/cloud-lite/board.mjs';
@@ -10,7 +11,8 @@ import { startCloudLiteCoordinator } from '../src/cloud-lite/server.mjs';
 import { CloudLiteTrace } from '../src/cloud-lite/trace.mjs';
 import { NativeOperatorStop } from '../src/cloud-lite/operator-stop.mjs';
 import { collectCloudLiteSnapshot } from '../src/cloud-lite/collect.mjs';
-import { finalizeNativeStopCommand, isCurrentNativeTurn, nativeStopTurn, resumedNativeTurn } from '../src/cloud-lite/runtime.mjs';
+import { finalizeNativeStopCommand, isCurrentNativeTurn, nativeStopTurn, resumedNativeTurn, resumeRetainedThread, THREAD_RESUME_TIMEOUT_MS } from '../src/cloud-lite/runtime.mjs';
+import { CodexRpc, REQUEST_TIMEOUT_MS, isRequestTimeout } from '../src/cloud-lite/rpc.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { tempDir } from './support/temp-dir.mjs';
 
@@ -1142,4 +1144,104 @@ test('selective collection retains verified peers and distinguishes partial from
   const full = await fleet.collect({ machineIds: ['second'], concurrency: 1 });
   assert.equal(full.complete, true); assert.equal(full.collected, 2); assert.ok(fleet.state.artifacts.some(receipt => receipt.file === first.file));
   assert.deepEqual(readFileSync(first.file), archive);
+});
+
+// A stand-in for `codex app-server` on the same line protocol. A thread whose id starts with "slow" answers its
+// resume only after the caller gave up, then says so; "gone" has no rollout; "broken" fails in another way.
+const FAKE_CODEX_APP_SERVER = `import { createInterface } from 'node:readline';
+const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
+let started = 0;
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/start') return send({ id, result: { thread: { id: 'fresh-' + ++started } } });
+  if (method !== 'thread/resume') return send({ id, error: { code: -32601, message: 'unknown method' } });
+  const threadId = params.threadId;
+  if (threadId.startsWith('slow')) return setTimeout(() => {
+    send({ id, result: { thread: { id: threadId } } });
+    send({ method: 'test/lateAnswerSent', params: { threadId } });
+  }, Number(process.env.FAKE_RESUME_DELAY_MS));
+  if (threadId.startsWith('gone')) return send({ id, error: { code: -32600, message: 'no rollout found for thread id ' + threadId } });
+  if (threadId.startsWith('broken')) return send({ id, error: { code: -32603, message: 'failed to load rollout' } });
+  send({ id, result: { thread: { id: threadId } } });
+});
+`;
+async function fakeCodex(root, { resumeDelayMs = 300 } = {}) {
+  const server = join(root, 'fake-codex-app-server.mjs'); writeFileSync(server, FAKE_CODEX_APP_SERVER);
+  const rpc = new CodexRpc({ command: process.execPath, args: [server], env: { ...process.env, FAKE_RESUME_DELAY_MS: String(resumeDelayMs) } });
+  await rpc.initialize();
+  return rpc;
+}
+/** What runCloudLiteMachine does for each agent with a retained session: resume, or start fresh when it cannot. */
+async function enrol(rpc, root, sessions, timeoutMs) {
+  const recorded = [], bound = {};
+  for (const [agentId, threadId] of Object.entries(sessions)) {
+    const sessionFile = join(root, `${agentId}.session.json`);
+    writeFileSync(sessionFile, JSON.stringify({ threadId, agentId }));
+    let { result, unavailable } = await resumeRetainedThread({ rpc, sessionFile, timeoutMs, params: { threadId, cwd: root, approvalPolicy: 'never' },
+      record: (kind, body) => recorded.push({ agentId, kind, body }) });
+    if (unavailable) result = await rpc.request('thread/start', { cwd: root, approvalPolicy: 'never' });
+    bound[agentId] = result.thread.id;
+  }
+  return { recorded, bound };
+}
+
+test('a resume that times out gives only that agent a fresh thread; the others resume and a late answer binds nothing', async () => {
+  const root = fresh(); const rpc = await fakeCodex(root); const lateNotice = once(rpc, 'notification');
+  try {
+    const { recorded, bound } = await enrol(rpc, root, { 'm2-a0': 'kept-0', 'm2-a1': 'slow-1', 'm2-a2': 'kept-2', 'm2-a3': 'kept-3' }, 100);
+    assert.deepEqual(bound, { 'm2-a0': 'kept-0', 'm2-a1': 'fresh-1', 'm2-a2': 'kept-2', 'm2-a3': 'kept-3' });
+    assert.equal(recorded.length, 1);
+    const [{ agentId, kind, body }] = recorded;
+    assert.equal(agentId, 'm2-a1'); assert.equal(kind, 'agent.session_unavailable');
+    assert.equal(body.previousThreadId, 'slow-1'); assert.equal(body.cause, 'resume_timeout');
+    assert.match(body.reason, /did not finish resuming the prepared thread within 0\.1 seconds/);
+    // The old session file is kept aside, byte for byte, as for a missing rollout.
+    const original = readFileSync(join(root, 'm2-a1.session.json'));
+    assert.equal(body.preserved, join(root, `m2-a1.session.json.${hash(original)}.unavailable`));
+    assert.deepEqual(readFileSync(body.preserved), original);
+    // Codex finishes the old resume after all. Its answer arrives before this notice and finds nothing pending.
+    const [notice] = await lateNotice;
+    assert.deepEqual(notice, { method: 'test/lateAnswerSent', params: { threadId: 'slow-1' } });
+    assert.equal(rpc.pending.size, 0);
+    assert.equal(bound['m2-a1'], 'fresh-1');
+    // The connection still works for everything that follows.
+    assert.deepEqual(await rpc.request('thread/resume', { threadId: 'kept-0' }), { thread: { id: 'kept-0' } });
+  } finally { rpc.close(); }
+});
+
+test('a missing rollout still falls back, and any other resume error still stops the machine', async () => {
+  const root = fresh(); const rpc = await fakeCodex(root);
+  try {
+    const { recorded, bound } = await enrol(rpc, root, { 'm0-a0': 'kept-0', 'm0-a1': 'gone-1' }, 1000);
+    assert.deepEqual(bound, { 'm0-a0': 'kept-0', 'm0-a1': 'fresh-1' });
+    assert.equal(recorded.length, 1); assert.equal(recorded[0].body.cause, 'no_rollout');
+    assert.match(recorded[0].body.reason, /has no persisted history/);
+    const sessionFile = join(root, 'm0-a2.session.json'); writeFileSync(sessionFile, JSON.stringify({ threadId: 'broken-2', agentId: 'm0-a2' }));
+    const record = (kind, body) => recorded.push({ kind, body });
+    await assert.rejects(resumeRetainedThread({ rpc, sessionFile, params: { threadId: 'broken-2' }, record }),
+      error => error.code === -32603 && error.message === 'failed to load rollout' && !isRequestTimeout(error));
+    assert.equal(recorded.length, 1);
+    assert.deepEqual(readdirSync(root).filter(name => name.startsWith('m0-a2') && name.endsWith('.unavailable')), []);
+  } finally { rpc.close(); }
+});
+
+test('thread/resume has its own longer limit and the runtime resumes every agent through the fallback', async () => {
+  assert.equal(THREAD_RESUME_TIMEOUT_MS, 120000); assert.ok(THREAD_RESUME_TIMEOUT_MS > REQUEST_TIMEOUT_MS);
+  const limits = [];
+  const rpc = { request: async (method, params, timeoutMs) => { limits.push({ method, timeoutMs }); return { thread: { id: params.threadId } }; } };
+  const { result } = await resumeRetainedThread({ rpc, sessionFile: join(fresh(), 'unused.session.json'), params: { threadId: 'kept-0' }, record: () => assert.fail('nothing to record') });
+  assert.deepEqual(result, { thread: { id: 'kept-0' } });
+  assert.deepEqual(limits, [{ method: 'thread/resume', timeoutMs: THREAD_RESUME_TIMEOUT_MS }]);
+  // An ordinary request that gets no answer is marked as timed out.
+  const root = fresh(); const codex = await fakeCodex(root, { resumeDelayMs: 200 });
+  const lateNotice = once(codex, 'notification');
+  try {
+    await assert.rejects(codex.request('thread/resume', { threadId: 'slow-9' }, 20), error => isRequestTimeout(error) && /timed out; original outcome is unknown/.test(error.message));
+    await lateNotice;
+  } finally { codex.close(); }
+  const runtime = readFileSync(new URL('../src/cloud-lite/runtime.mjs', import.meta.url), 'utf8');
+  assert.equal(runtime.split("'thread/resume'").length - 1, 1, 'thread/resume is requested only inside resumeRetainedThread');
+  assert.match(runtime, /await resumeRetainedThread\(\{ rpc, sessionFile,/);
 });

@@ -124,7 +124,7 @@ assert.match(sdk.cloudLiteBootstrap('a'.repeat(64), { workerProgram: 'flujo' }),
 assert.match(sdk.codexProviderConfig(endpoint), /wire_api = "responses"/);
 assert.equal(sdk.claudeProviderEnvironment(endpoint, { key: 'package-smoke-key' }).ANTHROPIC_BASE_URL, 'https://model.example');
 // Self-hosted model serving ships its Python sources and profiles, but not its tests.
-assert.deepEqual(sdk.selfHostedProfiles().map(profile => profile.id), ['nemotron', 'qwen', 'qwen4']);
+assert.deepEqual(sdk.selfHostedProfiles().map(profile => profile.id), ['nemotron', 'qwen', 'qwen4', 'qwen4abl']);
 for (const file of ['app.py', 'settings.py', 'discovery.py', 'deploy.py', 'prices.json', 'profiles/qwen.json', 'profiles/nemotron.json']) {
   assert.equal(existsSync(join(sdk.SELFHOST_MODAL_DIR, file)), true, `${file} is missing`);
 }
@@ -134,4 +134,4 @@ assert.equal(typeof sdk.ModalSelfHostedModel, 'function');
 for (const file of ['boot.py', 'gpus.json', 'README.md']) assert.equal(existsSync(join(sdk.SELFHOST_RUNPOD_DIR, file)), true, `runpod/${file} is missing`);
 assert.equal(existsSync(join(sdk.SELFHOST_RUNPOD_DIR, 'test_boot.py')), false);
 assert.equal(typeof sdk.RunPodSelfHostedModel, 'function');
-assert.deepEqual(Object.keys(sdk.runpodGpus().gpus), ['B300', 'B200', 'H200']);
+assert.deepEqual(Object.keys(sdk.runpodGpus().gpus), ['B300', 'B200', 'H200', 'RTX-PRO-6000', 'RTX-PRO-6000-WK', 'H100-PCIE', 'H100']);

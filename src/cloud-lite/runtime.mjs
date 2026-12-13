@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { execFile, fork } from 'node:child_process';
 import { promisify } from 'node:util';
 import { freemem, totalmem, loadavg } from 'node:os';
-import { CodexRpc } from './rpc.mjs';
+import { CodexRpc, isRequestTimeout } from './rpc.mjs';
 import { ClaudeSessionDriver, claudeCommandWrapper, claudeEnvironment } from './claude-driver.mjs';
 import { FlujoProgram, FlujoSessionDriver, FLUJO_WORKER_PORT, FLUJO_WORKER_SERVERS, flujoEnvironment } from './flujo-driver.mjs';
 import { startCloudLiteCoordinator } from './server.mjs';
@@ -40,6 +40,35 @@ export function resumedNativeTurn(known, threadId, threadStatus) {
   if (!known || known.threadId !== threadId || !known.turnId || threadStatus === 'active') return null;
   if (['completed', 'interrupted', 'failed'].includes(known.turnStatus)) return { id: known.turnId, status: known.turnStatus, closed: false };
   return known.turnStatus === 'inProgress' ? { id: known.turnId, status: 'interrupted', closed: true } : null;
+}
+/**
+ * How long one agent's thread/resume may take. Reading a retained rollout is local work, but it can be slow;
+ * every other request keeps the ordinary limit.
+ */
+export const THREAD_RESUME_TIMEOUT_MS = 120000;
+/**
+ * Resumes one agent's retained thread. When the worker program confirms that the thread has no persisted
+ * history, or the resume does not answer in time, the session file is kept aside, `agent.session_unavailable`
+ * is recorded and `unavailable` is returned: the caller starts a fresh thread for this agent only, and the
+ * machine's other agents go on. A resume that timed out may still finish inside the worker program later; the
+ * transport drops that late answer, so the agent is never bound to the old thread. Any other failure still throws.
+ */
+export async function resumeRetainedThread({ rpc, sessionFile, params, record, timeoutMs = THREAD_RESUME_TIMEOUT_MS }) {
+  const { threadId } = params; let cause, reason;
+  try { return { result: await rpc.request('thread/resume', params, timeoutMs) }; }
+  catch (error) {
+    if (error.code === -32600 && error.message === `no rollout found for thread id ${threadId}`) {
+      cause = 'no_rollout';
+      reason = 'The worker program confirmed that the prepared thread has no persisted history. Original board claims and repository state remain; reconcile before continuing.';
+    } else if (isRequestTimeout(error)) {
+      cause = 'resume_timeout';
+      reason = `The worker program did not finish resuming the prepared thread within ${timeoutMs / 1000} seconds, so this agent starts a fresh thread. Original board claims and repository state remain; reconcile before continuing.`;
+    } else throw error;
+  }
+  const preserved = `${sessionFile}.${hash(readFileSync(sessionFile))}.unavailable`;
+  try { copyFileSync(sessionFile, preserved, constants.COPYFILE_EXCL); } catch (copyError) { if (copyError.code !== 'EEXIST') throw copyError; }
+  record('agent.session_unavailable', { previousThreadId: threadId, preserved, cause, reason });
+  return { unavailable: { threadId, cause } };
 }
 export async function finalizeNativeStopCommand({ prove, publish, flush, acknowledge, isRevoked, markStopped }) {
   await prove();
@@ -286,21 +315,15 @@ export async function runCloudLiteMachine(config) {
     // The job-board part is always kept; agentInstructions, or a seat's own text from a prepare hook, replace only the role part.
     const jobBoard = `You are ${agent.id}, ${agent.role}, on machine ${machine}. Your orchestrator is ${rootId}. Team: ${bootstrap.agents.map(x => x.id).join(', ')}.\nUse FACTORY identity/status/claim/message/inbox/checkpoint tools. Claim a stable task:<name> before work (issue:/pr: are available for repository work). One team owns each item. Orchestrators coordinate across teams; workers communicate within their team.`;
     const instructions = `${jobBoard}\n` + (slot?.instructions ?? plan.agentInstructions ?? `${agent.role === 'orchestrator' ? 'Actively decompose and complete the original goal. Delegate useful work, resolve dependencies, and integrate the outputs into one coherent final deliverable. Keep unmet acceptance requirements open.' : 'Produce or independently review your assigned deliverable and report evidence and remaining requirements.'}\nRetain native tools. Respect task-specific instructions and validation/publication policy. Work can be research, analysis, documents, data, operations or software; do not invent a repository or software checks for unrelated tasks. Save deliverables under your workspace or /data/results. Record progress and evidence. Credentials must never enter deliverables, messages or traces.\nThe original user goal follows unchanged.`);
-    let result; let recovering = existsSync(sessionFile); let unavailableSession;
+    let result; let recovering = existsSync(sessionFile); let unavailable;
     if (recovering) {
       const retained = JSON.parse(readFileSync(sessionFile));
-      try {
-        result = await rpc.request('thread/resume', { threadId: retained.threadId, cwd: directory, config: configOverride, approvalPolicy: 'never', sandbox,
+      // A thread that cannot be resumed (no history, or no answer in time) costs only this agent its old thread.
+      ({ result, unavailable } = await resumeRetainedThread({ rpc, sessionFile, record: (kind, body) => traces.get(agent.id).record(kind, body),
+        params: { threadId: retained.threadId, cwd: directory, config: configOverride, approvalPolicy: 'never', sandbox,
           // A driver without a long-lived native session needs these again after a restart.
-          ...(program.resumeNeedsSettings ? { model: agent.role === 'orchestrator' ? plan.model : plan.subagentModel, developerInstructions: instructions } : {}), ...program.sessionFields?.(agent) });
-      } catch (error) {
-        if (error.code !== -32600 || error.message !== `no rollout found for thread id ${retained.threadId}`) throw error;
-        unavailableSession = retained.threadId; recovering = false;
-        const preserved = `${sessionFile}.${hash(readFileSync(sessionFile))}.unavailable`;
-        try { copyFileSync(sessionFile, preserved, constants.COPYFILE_EXCL); } catch (copyError) { if (copyError.code !== 'EEXIST') throw copyError; }
-        traces.get(agent.id).record('agent.session_unavailable', { previousThreadId: unavailableSession, preserved,
-          reason: 'The worker program confirmed that the prepared thread has no persisted history. Original board claims and repository state remain; reconcile before continuing.' });
-      }
+          ...(program.resumeNeedsSettings ? { model: agent.role === 'orchestrator' ? plan.model : plan.subagentModel, developerInstructions: instructions } : {}), ...program.sessionFields?.(agent) } }));
+      if (unavailable) recovering = false;
     }
     if (!result) {
       result = await rpc.request('thread/start', { model: agent.role === 'orchestrator' ? plan.model : plan.subagentModel, cwd: directory, approvalPolicy: 'never', sandbox, config: configOverride,
@@ -338,7 +361,7 @@ export async function runCloudLiteMachine(config) {
     }
     // Operator-supervised agents start idle; every turn comes from a durable operator message.
     if (!operatorSupervised && current?.thread.status?.type !== 'active') {
-      const recoveryNote = unavailableSession ? `The prior prepared session ${unavailableSession} has no persisted rollout. Reconcile your existing FACTORY claims, inbox, checkout and GitHub state before continuing; do not replay previous delivery operations.\n` : '';
+      const recoveryNote = unavailable ? `The prior prepared session ${unavailable.threadId} ${unavailable.cause === 'resume_timeout' ? 'could not be resumed in time, so you continue on a fresh thread' : 'has no persisted rollout'}. Reconcile your existing FACTORY claims, inbox, checkout and GitHub state before continuing; do not replay previous delivery operations.\n` : '';
       const workflowNote = plan.workflow ? `\nYour team has exactly one independent reviewer: ${machine}-a${plan.agentsPerMachine-1}. Other workers produce deliverables. Orchestrators use factory_assign to retain the original goal/acceptance as a parent task and delegate child tasks; the SDK selects your reviewer. Choose task-appropriate executable gates or explicitly explain a review-only policy when objective checks do not apply. The orchestrator integrates accepted child outputs and submits the parent deliverable. Use factory_submit_workspace with selected relative paths, a stable submissionId and a summary; the SDK freezes files, transfers chunks and renews the claim. No Git metadata is required. Reviewers inspect the frozen packet and artifacts, then use factory_review; never edit the candidate or approve their own work. Semantic review, executable checks and delivery permission are separate. Revise rejected candidates. Continue useful unblocked work while checks are unavailable. Read your inbox/next actions and finish idle turns; the SDK wakes you on relevant events.\n` : '';
       const input = recoveryNote + workflowNote + (agent.role === 'orchestrator' ? plan.goal : `Work under ${rootId} toward this goal. Check inbox and shared ownership first:\n${plan.goal}`);
       if(plan.workflow){
