@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RunPodSelfHostedModel, runpodEndpointOrigin, runpodGpus, runpodPodRequest, runCommand, selfHostedProfiles, SELFHOST_RUNPOD_DIR,
+import { RunPodSelfHostedModel, runpodEndpointOrigin, runpodGpus, runpodPlaces, runpodPodRequest, runCommand, selfHostedProfiles, SELFHOST_RUNPOD_DIR,
   codexProviderConfig, claudeProviderEnvironment, validateCloudLitePlan } from '../src/public-sdk.mjs';
 import { tempDir } from './support/temp-dir.mjs';
 
@@ -15,7 +15,7 @@ const decode = value => Buffer.from(value, 'base64').toString('utf8');
 
 // A fake RunPod account (REST API v2) and the vLLM servers its pods run. The settings come from
 // the real profiles through the real Python script; nothing leaves this process.
-function fixture({ busyGpus = [], freeAfterTries = Infinity, catalogue = null, loseCreate = false, refuseStart = false, refuseKey = false,
+function fixture({ busyGpus = [], busyPlaces = [], freeAfterTries = Infinity, catalogue = null, loseCreate = false, refuseStart = false, refuseKey = false,
   completion, notServingReads = 2, accountKeys = [ACCOUNT_KEY], modelOptions = {}, modelId = 'nemotron-3.5-super-vl', limitCode = null } = {}) {
   const pods = new Map(), api = [], model = [], creates = [], calls = [];
   let tries = 0, serial = 0, reads = notServingReads;
@@ -35,7 +35,7 @@ function fixture({ busyGpus = [], freeAfterTries = Infinity, catalogue = null, l
         if (refuseKey) return reply(403, { detail: 'this token does not grant pods:write' });
         if (limitCode) return reply(409, { title: 'Conflict', status: 409, code: limitCode, detail: 'This account allows 8 concurrent GPUs; 8 are in use.' });
         tries++;
-        if (busyGpus.includes(body.gpu.id) && tries <= freeAfterTries) return reply(400, { detail: 'There are no instances available with the requested specifications.' });
+        if ((busyGpus.includes(body.gpu.id) || busyPlaces.includes(`${body.gpu.id}|${body.cloud}`)) && tries <= freeAfterTries) return reply(400, { detail: 'There are no instances available with the requested specifications.' });
         const pod = { id: `pod${String(++serial).padStart(6, '0')}`, name: body.name, status: 'PROVISIONING', gpu: body.gpu, env: body.env, image: body.image, reads: 0 };
         pods.set(pod.id, pod);
         if (loseCreate) throw new TypeError('fetch failed');
@@ -182,7 +182,7 @@ test('the profile pins the weights and only the official vLLM image runs; a vari
   await assert.rejects(copy.runpod.deploy({ overrides: { image: `someone/vllm-openai@sha256:${'a'.repeat(64)}` } }), /official vLLM image/);
   assert.equal(copy.runpod.status().phase, 'retired'); assert.equal(copy.creates.length, 0);
   const qwen = fixture();
-  await assert.rejects(qwen.runpod.deploy({ profile: 'qwen', gpus: ['L40S'] }), /RunPod GPUs here are B300, B200, H200, H100-PCIE, H100; L40S is not among them/);
+  await assert.rejects(qwen.runpod.deploy({ profile: 'qwen', gpus: ['L40S'] }), /RunPod GPUs here are B300, B200, H200, RTX-PRO-6000, RTX-PRO-6000-WK, H100-PCIE, H100; L40S is not among them/);
   const fast = fixture();
   await fast.runpod.deploy({ overrides: { variant: 'fast' } });
   const plan = JSON.parse(decode(fast.creates[0].env.FACTORY_SELFHOST_PLAN_B64));
@@ -253,7 +253,7 @@ test('only RunPod proxy origins are accepted as endpoints; an adopted model is o
   assert.equal(runpodEndpointOrigin('https://abc123xyz-8000.proxy.runpod.net'), 'https://abc123xyz-8000.proxy.runpod.net');
   for (const raw of ['http://abc123xyz-8000.proxy.runpod.net', 'https://abc123xyz-8000.proxy.runpod.net.example.test', 'https://abc123xyz-8000.proxy.runpod.net/v1',
     'https://user:pw@abc123xyz-8000.proxy.runpod.net', 'https://evil.example.test', 'not a url']) assert.equal(runpodEndpointOrigin(raw), null, raw);
-  assert.deepEqual(Object.keys(runpodGpus().gpus), ['B300', 'B200', 'H200', 'H100-PCIE', 'H100']);
+  assert.deepEqual(Object.keys(runpodGpus().gpus), ['B300', 'B200', 'H200', 'RTX-PRO-6000', 'RTX-PRO-6000-WK', 'H100-PCIE', 'H100']);
   const request = runpodPodRequest({ name: 'factory-nemotron-0123456789ab-r1', gpuId: B300, image: 'vllm/vllm-openai@sha256:' + 'a'.repeat(64),
     launch: { port: 8000, argv: ['vllm', 'serve', 'x'] }, key: 'k'.repeat(48), networkVolumeId: 'vol123abc', dataCenterIds: ['EU-RO-1'] });
   assert.deepEqual(request.mounts, { network: [{ volumeId: 'vol123abc', path: '/workspace' }] }); assert.deepEqual(request.dataCenterIds, ['EU-RO-1']);
@@ -312,4 +312,38 @@ test('an account limit (409) is a clear refusal: nothing is left running', async
   await assert.rejects(f.runpod.deploy(), /account limit \(GPU_CONCURRENCY_EXCEEDED\)/);
   assert.equal(f.pods.size, 0);
   assert.equal(f.runpod.status().phase, 'retired');
+});
+
+test('a cloud for each GPU: PRO 6000 community first, the same card on the secure cloud when no community GPU is free, H100 last', async () => {
+  const HF = 'hf_fixture_token_0123456789';
+  const PRO = 'NVIDIA RTX PRO 6000 Blackwell Server Edition';
+  const places = [{ gpu: 'RTX-PRO-6000', cloud: 'COMMUNITY' }, { gpu: 'RTX-PRO-6000', cloud: 'SECURE' }, 'H100-PCIE'];
+  const f = fixture({ modelId: 'qwen4-35b-a3b-abliterated', busyPlaces: [`${PRO}|COMMUNITY`], modelOptions: { env: { ...process.env, HF_TOKEN: HF } } });
+  const ready = await f.runpod.deploy({ profile: 'qwen4abl', gpus: places, volumeGb: 160 });
+  assert.equal(ready.phase, 'ready'); assert.equal(ready.gpu, 'RTX-PRO-6000'); assert.equal(ready.placement, 'SECURE');
+  assert.equal(ready.usdPerHourPerReplica, 2.69, 'the price of the cloud it runs in');
+  assert.deepEqual(f.creates.map(body => [body.gpu.id, body.cloud]), [[PRO, 'COMMUNITY'], [PRO, 'SECURE']]);
+  assert.deepEqual({ gpu: ready.lastPlaced.gpu, cloud: ready.lastPlaced.cloud }, { gpu: 'RTX-PRO-6000', cloud: 'SECURE' });
+  const plan = JSON.parse(decode(f.creates[1].env.FACTORY_SELFHOST_PLAN_B64));
+  assert.deepEqual(plan.argv, pythonSettings('qwen4abl', { gpu: 'RTX-PRO-6000' }).vllmCommand, 'sized for the 96 GB card');
+  assert.equal(plan.argv[plan.argv.indexOf('--max-model-len') + 1], '262144');
+
+  const free = fixture({ modelId: 'qwen4-35b-a3b-abliterated', modelOptions: { env: { ...process.env, HF_TOKEN: HF } } });
+  const community = await free.runpod.deploy({ profile: 'qwen4abl', gpus: places, volumeGb: 160 });
+  assert.equal(community.placement, 'COMMUNITY'); assert.equal(community.usdPerHourPerReplica, 1.69);
+  assert.equal(free.creates.length, 1);
+
+  const none = fixture({ modelId: 'qwen4-35b-a3b-abliterated', busyGpus: [PRO, 'NVIDIA H100 PCIe'], modelOptions: { env: { ...process.env, HF_TOKEN: HF } } });
+  await assert.rejects(none.runpod.deploy({ profile: 'qwen4abl', gpus: places }), /No RTX-PRO-6000 \(community\), RTX-PRO-6000, H100-PCIE GPU is free/);
+  assert.equal(none.pods.size, 0);
+});
+
+test('GPU places are checked before anything is rented', async () => {
+  assert.deepEqual(runpodPlaces(['B300', { gpu: 'B300', cloud: 'COMMUNITY' }, 'B300'], 'SECURE'), [{ gpu: 'B300', cloud: 'SECURE' }, { gpu: 'B300', cloud: 'COMMUNITY' }]);
+  assert.equal(runpodPlaces([{ gpu: 'B300', cloud: 'SPOT' }]), null);
+  assert.equal(runpodPlaces([]), null);
+  const f = fixture();
+  await assert.rejects(f.runpod.deploy({ gpus: [{ gpu: 'B300', cloud: 'SPOT' }] }), /gpus must list 1 to 8 GPU names/);
+  await assert.rejects(f.runpod.deploy({ gpus: ['b300'] }), /gpus must list/);
+  assert.equal(f.creates.length, 0);
 });

@@ -11,6 +11,10 @@
 // - A replica whose outcome is uncertain (`unknown`) is retired before it is used again, which is the
 //   model's own reconcile path; nothing uncertain is ever repeated.
 // - A replica that failed to start waits `retryAfterMs` before the next try.
+// - `deploy` may be a function: it is asked for the options at every new start, so a caller can change
+//   the GPU places to try (for example skip community pods after one failed) without a new backend.
+// - `retireStopped(filter)` retires stopped replicas the caller no longer wants restarted (their pod
+//   would come back on the same machine), for example one whose community machine proved unreliable.
 
 import { summarize } from '../pool.mjs';
 
@@ -20,12 +24,14 @@ const STATE = { ready: 'ready', deploying: 'starting', unverified: 'starting', p
 /**
  * options: { models: [RunPodSelfHostedModel, ...] (index order is start order),
  *            deploy: options passed to model.deploy() for a new pod ({ profile, overrides, gpus, cloud, volumeGb, ... }),
+ *                    or a function returning them (called at each start),
  *            keepStopped = 1, retryAfterMs = 120000, clock = Date.now, onEvent = (event) => {} }
  */
 export function runpodModelsBackend(options) {
   const models = options?.models;
   if (!Array.isArray(models) || !models.length || models.length > 8) throw new TypeError('models must list 1 to 8 RunPod self-hosted models.');
-  const deployOptions = { ...(options.deploy ?? {}) };
+  const fixedDeploy = typeof options.deploy === 'function' ? null : { ...(options.deploy ?? {}) };
+  const deployOptions = () => (fixedDeploy ?? { ...(options.deploy() ?? {}) });
   const keepStopped = options.keepStopped ?? 1;
   if (!Number.isSafeInteger(keepStopped) || keepStopped < 0) throw new TypeError('keepStopped must be a whole number of at least 0.');
   const retryAfterMs = options.retryAfterMs ?? 120_000;
@@ -39,7 +45,7 @@ export function runpodModelsBackend(options) {
   const replica = (model, index) => {
     const status = model.status();
     const phase = phaseOf(model);
-    return { id: `r${index + 1}`, state: STATE[phase] ?? 'failed', where: status.gpu ?? null, phase,
+    return { id: `r${index + 1}`, state: STATE[phase] ?? 'failed', where: status.gpu ?? null, placement: status.placement ?? null, phase,
       ...(lastError.has(index) ? { lastError: lastError.get(index) } : {}) };
   };
 
@@ -83,7 +89,7 @@ export function runpodModelsBackend(options) {
         started.push(`r${index + 1}`);
         track(index, 'start', async () => {
           if (phase === 'unknown' || phase === 'unverified') await model.retire();
-          await model.deploy(deployOptions);
+          await model.deploy(deployOptions());
         });
       } else if (['ready', 'unverified'].includes(phase)) {
         stopped.push(`r${index + 1}`);
@@ -107,6 +113,19 @@ export function runpodModelsBackend(options) {
     }
   }
 
+  /** Retire the stopped replicas for which filter(status) is true. Returns their ids; retiring continues in the background. */
+  function retireStopped(filter) {
+    const retired = [];
+    for (const [index, model] of models.entries()) {
+      if (pending.has(index) || model.busy) continue;
+      const status = model.status();
+      if (status.phase !== 'stopped' || !filter(status)) continue;
+      retired.push(`r${index + 1}`);
+      track(index, 'retire', () => model.retire());
+    }
+    return retired;
+  }
+
   /** Delete every pod and disk of every replica. */
   async function retire() {
     await Promise.allSettled([...pending.values()]);
@@ -128,7 +147,7 @@ export function runpodModelsBackend(options) {
       try {
         const provider = model.endpoint();
         ready.push({ id: `r${index + 1}`, baseUrl: provider.baseUrls[0], key: await model.key(), gpu: provider.gpu ?? null,
-          usdPerHour: provider.usdPerHourPerReplica ?? null });
+          placement: model.status().placement ?? null, usdPerHour: provider.usdPerHourPerReplica ?? null });
       } catch { /* not verified yet */ }
     }
     return ready;
@@ -137,5 +156,5 @@ export function runpodModelsBackend(options) {
   /** Wait for every background start, stop or retire (tests, shutdown). */
   const settle = () => Promise.allSettled([...pending.values()]);
 
-  return { observe, scaleTo, retire, tidy, endpoints, settle };
+  return { observe, scaleTo, retire, retireStopped, tidy, endpoints, settle };
 }
