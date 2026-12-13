@@ -58,7 +58,7 @@ function fakeDocker({ info = { ServerVersion: '29.0.0', NCPU: 8, MemTotal: 16e9,
     if (verb === 'inspect') return JSON.stringify(rest.slice(2).map(find).map(({ files, ...value }) => value));
     if (verb === 'create') {
       if (state.failNextCreate) { const message = state.failNextCreate; state.failNextCreate = null; fail(message); }
-      const valued = new Set(['--name', '--network', '--network-alias', '--label', '--mount', '--cpus', '--memory', '--restart', '--add-host', '--env', '--publish', '--entrypoint', '--security-opt']);
+      const valued = new Set(['--name', '--network', '--network-alias', '--label', '--mount', '--cpus', '--memory', '--memory-swap', '--restart', '--add-host', '--env', '--publish', '--entrypoint', '--security-opt']);
       const options = {}; let index = 0;
       for (; index < rest.length && rest[index].startsWith('--'); index++) {
         if (valued.has(rest[index])) (options[rest[index]] ??= []).push(rest[++index]);
@@ -71,7 +71,7 @@ function fakeDocker({ info = { ServerVersion: '29.0.0', NCPU: 8, MemTotal: 16e9,
       for (const mount of mounts) if (!state.volumes.has(mount.source)) fail(`a missing volume ${mount.source} would have been created silently`);
       state.containers.push({ Id: (++state.sequence).toString(16).padStart(64, 'c'), Name: `/${name}`, State: { Status: 'created' }, files: new Map(),
         Config: { Image: rest[index], Labels: labelsOf(rest.slice(0, index)), Env: options['--env'] ?? [], Entrypoint: options['--entrypoint'], Cmd: rest.slice(index + 1) },
-        HostConfig: { NetworkMode: options['--network'][0], NanoCpus: Number(options['--cpus']?.[0] ?? 0) * 1e9, Memory: options['--memory']?.[0], Init: options['--init'] === true,
+        HostConfig: { NetworkMode: options['--network'][0], NanoCpus: Number(options['--cpus']?.[0] ?? 0) * 1e9, Memory: options['--memory']?.[0], MemorySwap: options['--memory-swap']?.[0], Init: options['--init'] === true,
           RestartPolicy: { Name: options['--restart']?.[0] }, ExtraHosts: options['--add-host'] ?? [], SecurityOpt: options['--security-opt'] ?? null, PortBindings: Object.fromEntries((options['--publish'] ?? []).map(spec => [`${spec.split(':').at(-1)}/tcp`, [{ HostIp: spec.split(':')[0], HostPort: '' }]])) },
         NetworkSettings: { Networks: { [options['--network'][0]]: { Aliases: options['--network-alias'] } } },
         Mounts: mounts.map(mount => ({ Type: 'volume', Name: mount.source, Destination: mount.target })) });
@@ -112,6 +112,7 @@ test('a Docker fleet becomes one private network, one volume and one container p
     assert.equal(container.State.Status, 'running'); assert.equal(container.Config.Image, DOCKER_WORKER_IMAGE);
     assert.equal(container.HostConfig.NetworkMode, app); assert.equal(container.HostConfig.Init, true); assert.equal(container.HostConfig.RestartPolicy.Name, 'no');
     assert.equal(container.HostConfig.NanoCpus, 2e9); assert.equal(container.HostConfig.Memory, '4096m');
+    assert.equal(container.HostConfig.MemorySwap, '4096m', 'no swap, as on a Fly Machine');
     assert.deepEqual(container.HostConfig.ExtraHosts, ['host.docker.internal:host-gateway']);
     assert.deepEqual(container.Mounts, [{ Type: 'volume', Name: `${app}-factory_m${index}`, Destination: '/data' }]);
     assert.equal(container.Config.Labels['factory.run'], 'docker-test'); assert.equal(container.Config.Labels['factory.machine'], `m${index}`);

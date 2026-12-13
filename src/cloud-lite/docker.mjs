@@ -145,7 +145,9 @@ export function createDockerInfrastructure({ directory, command = 'docker', env 
       ...Object.entries(config.metadata ?? {}).flatMap(([key, value]) => ['--label', `${key}=${value}`]),
       ...(config.mounts ?? []).flatMap(mount => ['--mount', `type=volume,source=${mount.volume},target=${mount.path}`]),
       ...(config.guest?.cpus ? ['--cpus', String(config.guest.cpus)] : []),
-      ...(config.guest?.memory_mb ? ['--memory', `${config.guest.memory_mb}m`] : []),
+      // No swap, as on a Fly Machine: Docker would otherwise let a container swap as much again as its memory,
+      // so a plan that does not fit its memory would only slow down here instead of failing.
+      ...(config.guest?.memory_mb ? ['--memory', `${config.guest.memory_mb}m`, '--memory-swap', `${config.guest.memory_mb}m`] : []),
       // Workers reach a model server on this computer as host.docker.internal.
       '--restart', 'no', '--init', '--add-host', 'host.docker.internal:host-gateway',
       // Only when the fleet was created for it: without Docker's system-call filter the worker program's

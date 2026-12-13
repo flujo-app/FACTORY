@@ -178,8 +178,10 @@ export class FlujoSessionDriver extends EventEmitter {
     this.program.on('exit', result => this.emit('exit', result));
     this.program.on('restarting', result => this.onStderr?.(`FLUJO stopped unexpectedly (${result.code ?? result.signal}); restarting it.`));
     await this.program.start();
-    // This instance is ours alone: nothing runs in its default workspace.
+    // This instance is ours alone: nothing runs in its default workspace. FLUJO answers before it has
+    // set that workspace up; its tool servers (about 200 MB) would then start after this list was read.
     const home = this.client(null);
+    await home.api('GET', '/api/init', undefined, { timeoutMs: 120000 }).catch(() => {});
     for (const server of await home.servers().catch(() => [])) {
       if (!server.disabled) await home.api('PUT', `/api/mcp/servers/${encodeURIComponent(server.name)}`, { ...server, disabled: true }).catch(() => {});
     }

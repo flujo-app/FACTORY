@@ -10,8 +10,10 @@ import { pathToFileURL } from 'node:url';
 const ACTIVE = new Set(['running', 'awaiting_tool_approval', 'paused_debug']);
 
 export class FakeFlujo {
-  constructor({ tools = { bash: ['run'], filesystem: ['read_file'] }, script } = {}) {
+  constructor({ tools = { bash: ['run'], filesystem: ['read_file'] }, script, lateDefaultServers = false } = {}) {
     this.tools = tools;
+    // Like a fresh FLUJO: it answers before its start-up has given the default workspace its tool servers.
+    this.lateDefaultServers = lateDefaultServers;
     // Called for each new run with (run, api); by default a run answers and ends.
     this.script = script ?? (run => { run.say('answer'); run.done(); });
     this.workspaces = new Map();
@@ -32,9 +34,11 @@ export class FakeFlujo {
 
   space(name) {
     if (!this.workspaces.has(name)) this.workspaces.set(name, { name, roots: [], models: [], flows: [], conversations: new Map(),
-      servers: [...Object.keys(this.tools), 'flujo'].map(server => ({ name: server, disabled: false, transport: 'stdio' })) });
+      servers: this.lateDefaultServers && name === 'default-workspace' ? [] : this.bundledServers() });
     return this.workspaces.get(name);
   }
+
+  bundledServers() { return [...Object.keys(this.tools), 'flujo'].map(server => ({ name: server, disabled: false, transport: 'stdio' })); }
 
   json(response, status, body) { response.writeHead(status, { 'content-type': 'application/json' }); response.end(JSON.stringify(body)); }
 
@@ -52,7 +56,10 @@ export class FakeFlujo {
       if (method === 'DELETE') { this.workspaces.delete(body.name); return this.json(response, 200, { deleted: body.name }); }
     }
     const space = this.space(workspace);
-    if (path === '/api/init') return this.json(response, 200, { success: true });
+    if (path === '/api/init') {
+      if (!space.servers.length) space.servers = this.bundledServers();
+      return this.json(response, 200, { success: true });
+    }
     if (path === '/api/update') return this.json(response, 200, { currentVersion: '9.9.9' });
     if (path === '/api/model') {
       if (method === 'GET') return this.json(response, 200, space.models);
@@ -190,7 +197,7 @@ export class FakeFlujo {
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
   if (process.env.FAKE_FLUJO_EXIT_AT_START) process.exit(Number(process.env.FAKE_FLUJO_EXIT_AT_START));
-  const fake = await new FakeFlujo().listen(port);
+  const fake = await new FakeFlujo({ lateDefaultServers: process.env.FAKE_FLUJO_LATE_DEFAULT_SERVERS === '1' }).listen(port);
   process.stdout.write(`listening ${fake.origin}\n`);
   if (process.env.FAKE_FLUJO_CRASH_AFTER) setTimeout(() => process.exit(7), Number(process.env.FAKE_FLUJO_CRASH_AFTER));
   process.on('SIGTERM', () => process.exit(0));
