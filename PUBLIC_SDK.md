@@ -891,6 +891,12 @@ await fleet.command('m0-a1', { id: 'job-1', action: 'message', message: 'First j
   compaction point, and no telemetry or per-turn token reminder. That reminder
   would be an extra system message that templates move to the front of the
   prompt, which defeats the server's prompt cache.
+- **Text-only models.** A provider whose `inputModalities` leaves out `image` (`["text"]`) serves a model
+  that reads text only, and such a server refuses every request that carries a picture. Its workers
+  never get one: Codex has no image viewer (`features.view_image = false`), Claude Code may not `Read`
+  pictures or PDFs, and FLUJO's model record lists only text. A provider that does not say is treated
+  as reading images, as before. Pictures can still arrive from elsewhere (a tool server's screenshot),
+  so a refused thread is also cured on its own; see "When the model refuses a thread" below.
 - **Moving to another endpoint.** A running fleet may move to another endpoint that serves the
   same `model` (a shared pool, more replicas, a new address or key) with `fleet.updatePlan({ modelProvider })`;
   see [Changing a running fleet's reasoning effort or model endpoint](#changing-a-running-fleets-reasoning-effort-or-model-endpoint).
@@ -1158,6 +1164,23 @@ and opens a new one. The same happens when a session does not resume within two
 minutes, on Fly too: only that agent opens a new session (its old session file is
 kept beside it, ending in `.unavailable`), and the machine's other agents resume
 as usual.
+
+**When the model refuses a thread.** A model can refuse a thread for what it carries: a
+text-only server refuses every request with a picture in it (vLLM: "At most 0 image(s) may
+be provided in one prompt"), and any server refuses a conversation longer than it can read.
+Every later turn of that thread would be refused the same way, so the agent gets a fresh
+thread at once, on any worker program and provider: its old session file is kept aside
+(ending in `.unavailable`), `agent.session_unavailable` is recorded with the cause
+(`image_input` or `context_too_long`) and a plain reason, and the fresh thread starts with a
+note that says what happened and asks the agent to reconcile its board claims, inbox and
+checkout. The board keeps everything the agent had. Operator-supervised agents get the fresh
+thread and wait for the next message. A thread refused again within ten minutes waits out
+the rest of them before the next fresh one, so a refusal cannot spin. Until then the board
+shows the agent as broken (`nativeRuntime.broken: { cause, reason, since }`), not idle, and
+releases its tasks that have stop rules at once (rule `broken`; see "Stop rules for long
+tasks" in [WORKFLOWS.md](WORKFLOWS.md)). A running fleet gets this with a new worker
+bundle: `fleet.updateRuntime({ bundlePath })`, or `fleet.updatePlan({ modelProvider }, { bundlePath })`,
+which can also add `inputModalities` to the provider so image input is turned off as well.
 
 `createDockerInfrastructure({ directory })` is the provider on its own. It answers
 the provider commands a fleet sends, for use as the `infrastructure` of a

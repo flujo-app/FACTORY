@@ -288,7 +288,7 @@ test('a crash, a refused key and a wrong session end the turn as failed without 
   const auth = []; driver.on('authFailed', value => auth.push(value));
   const refused = h.finished();
   await driver.request('turn/start', { threadId: thread.id, input: text('REFUSED') });
-  assert.deepEqual((await refused).error, { code: 401 });
+  assert.deepEqual((await refused).error, { code: 401, message: 'Failed to authenticate' }, 'the error text comes along, so a refused thread can be told apart');
   assert.deepEqual(auth, [{ threadId: thread.id }]);
   const ok = h.finished();
   await driver.request('turn/start', { threadId: thread.id, input: text('fine') });

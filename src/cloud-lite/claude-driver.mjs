@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { applyProviderEnvironment, claudeProviderEnvironment } from '../model-provider.mjs';
+import { errorExcerpt } from './input-refusal.mjs';
 
 // Built-in tools a worker keeps. Automatic fanout, schedules, web access and the rest stay off, so
 // every session has its own board identity and policy, as with Codex's disabled multi-agent feature.
@@ -38,6 +39,16 @@ export function claudeCommandWrapper({ provider = false } = {}) {
   const removed = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', ...(provider ? ['GH_TOKEN'] : [])];
   return `#!/bin/sh\nexec env ${removed.map(name => `-u ${name}`).join(' ')} /bin/bash -c "$1"\n`;
 }
+
+/**
+ * Claude Code's Read tool hands pictures and PDFs to the model as images. A text-only model refuses every request that
+ * carries one, so for it these files are refused to Read (deny rules hold in every permission mode); the agent can still
+ * inspect them with commands. Lower and upper case, as file systems are case sensitive.
+ */
+export const IMAGE_READ_RULES = Object.freeze(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'pdf']
+  .flatMap(extension => [extension, extension.toUpperCase()]).map(extension => `Read(//**/*.${extension})`));
+/** Claude Code arguments that keep images away from a model that reads text only. */
+export const claudeImageArguments = ({ imageInput = true } = {}) => imageInput ? [] : ['--disallowedTools', IMAGE_READ_RULES.join(',')];
 
 /**
  * Maps a Codex sandbox name to Claude Code. The two narrow modes rely on Claude Code's operating
@@ -282,7 +293,9 @@ export class ClaudeSessionDriver extends EventEmitter {
       this.kill(thread, turn);
       return;
     }
-    turn.outcome = value.is_error ? { status: 'failed', ...(Number.isSafeInteger(value.api_error_status) ? { code: value.api_error_status } : {}) } : { status: 'completed' };
+    // The error text lets the runtime tell a refused thread (an image, too much context) from a passing fault.
+    turn.outcome = value.is_error ? { status: 'failed', ...(Number.isSafeInteger(value.api_error_status) ? { code: value.api_error_status } : {}),
+      ...(errorExcerpt(value.result) ? { message: errorExcerpt(value.result) } : {}) } : { status: 'completed' };
     clearTimeout(turn.steerTimer);
     // A message that has not come back yet is still queued, so this turn goes on with it.
     // Without more input the process ends by itself once anything it did take has run.
@@ -315,10 +328,10 @@ export class ClaudeSessionDriver extends EventEmitter {
     if (turn.finished) return;
     turn.finished = true;
     for (const timer of ['steerTimer', 'interruptTimer', 'exitTimer', 'exitTimer2', 'killTimer']) clearTimeout(turn[timer]);
-    const { status, code } = turn.outcome ?? { status: turn.interrupting ? 'interrupted' : 'failed' };
+    const { status, code, message } = turn.outcome ?? { status: turn.interrupting ? 'interrupted' : 'failed' };
     thread.child = null; thread.turn = null; thread.lastTurn = { id: turn.id, status };
     this.save(thread);
-    this.notify('turn/completed', { threadId: thread.id, turn: { id: turn.id, status, ...(status === 'completed' ? {} : { error: code === undefined ? {} : { code } }) } });
+    this.notify('turn/completed', { threadId: thread.id, turn: { id: turn.id, status, ...(status === 'completed' ? {} : { error: { ...(code === undefined ? {} : { code }), ...(message ? { message } : {}) } }) } });
     this.notify('thread/status/changed', { threadId: thread.id, status: { type: 'idle' } });
     if (this.closed && ![...this.threads.values()].some(other => other.child)) this.emit('exit', { code: 0, signal: null });
   }

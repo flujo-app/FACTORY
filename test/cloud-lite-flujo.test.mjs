@@ -191,7 +191,7 @@ test('a capped run counts as completed, and a failed run keeps its provider stat
     await h.driver.request('turn/start', { threadId: thread.id, input: text('two') });
     const failed = await ended;
     assert.equal(failed.status, 'failed');
-    assert.deepEqual(failed.error, { code: 429 });
+    assert.deepEqual(failed.error, { code: 429, message: 'failed' }, 'the error text comes along, so a refused thread can be told apart');
   } finally { await h.end(); }
 });
 

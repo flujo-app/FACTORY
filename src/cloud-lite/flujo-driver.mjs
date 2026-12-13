@@ -6,6 +6,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { join } from 'node:path';
 import { FlujoClient } from '../flujo-swarm/flujo-client.mjs';
+import { errorExcerpt } from './input-refusal.mjs';
 import { buildFactoryTeamSpecs, FACTORY_FLOW_NAMES } from '../flujo-swarm/template/factory-team.mjs';
 
 const invalid = message => Object.assign(new Error(message), { code: -32600 });
@@ -350,8 +351,9 @@ export class FlujoSessionDriver extends EventEmitter {
     const classification = conversation.recovery?.classification;
     if (classification === 'cancelled' || conversation.lastError?.code === 'cancelled') return { status: 'interrupted' };
     if (conversation.status === 'completed' || conversation.status === 'capped') return { status: 'completed' };
-    const code = conversation.lastError?.httpStatus;
-    return { status: 'failed', ...(Number.isSafeInteger(code) ? { code } : {}) };
+    const code = conversation.lastError?.httpStatus, message = errorExcerpt(conversation.lastError?.message);
+    // The error text lets the runtime tell a refused thread (an image, too much context) from a passing fault.
+    return { status: 'failed', ...(Number.isSafeInteger(code) ? { code } : {}), ...(message ? { message } : {}) };
   }
 
   startTurn({ threadId, input }) {
@@ -545,14 +547,14 @@ export class FlujoSessionDriver extends EventEmitter {
     return {};
   }
 
-  finish(thread, turn, { status, code }) {
+  finish(thread, turn, { status, code, message }) {
     if (turn.finished) return;
     turn.finished = true;
     clearInterval(turn.pollTimer); clearInterval(turn.interruptTimer);
     turn.abort.abort();
     thread.turn = null; thread.lastTurn = { id: turn.id, status };
     this.save(thread);
-    this.notify('turn/completed', { threadId: thread.id, turn: { id: turn.id, status, ...(status === 'completed' ? {} : { error: code === undefined ? {} : { code } }) } });
+    this.notify('turn/completed', { threadId: thread.id, turn: { id: turn.id, status, ...(status === 'completed' ? {} : { error: { ...(code === undefined ? {} : { code }), ...(message ? { message } : {}) } }) } });
     this.notify('thread/status/changed', { threadId: thread.id, status: { type: 'idle' } });
   }
 

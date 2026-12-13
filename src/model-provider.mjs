@@ -64,6 +64,12 @@ export function validateModelProvider(provider) {
   return provider;
 }
 
+/**
+ * Whether a provider says its model reads text only (`inputModalities` without `image`). A text-only server refuses
+ * every request that carries an image, so worker programs turn image input off for it. Unknown (left out) is not text only.
+ */
+export const providerTextOnly = provider => Array.isArray(provider?.inputModalities) && !provider.inputModalities.includes('image');
+
 /** The wire APIs a provider offers (the default keeps 0.4.0 descriptions valid for Codex). */
 export const providerApis = provider => provider.apis ?? ['responses'];
 
@@ -109,7 +115,8 @@ function codexEntries(provider, { index = 0, model, reasoningEffort } = {}) {
   ];
   if (typeof top[0][1] !== 'string' || !top[0][1]) throw new TypeError('Select the served model name.');
   const tables = [
-    ['features', [['multi_agent', false], ['goals', false], ['apps', false], ['plugins', false], ['memories', false]]],
+    // A text-only model gets no image viewer: one picture in a thread would make the server refuse every later turn.
+    ['features', [['multi_agent', false], ['goals', false], ['apps', false], ['plugins', false], ['memories', false], ...(providerTextOnly(provider) ? [['view_image', false]] : [])]],
     ['skills', [['include_instructions', false]]],
     // Agents' shell commands get only the basic variables, never the provider key.
     ['shell_environment_policy', [['inherit', 'core']]],
@@ -220,6 +227,8 @@ export function flujoProviderModel(provider, { index = 0, key, model } = {}) {
     // The Anthropic client adds /v1 itself.
     baseUrl: api === 'anthropic' ? base.replace(/\/+$/, '').replace(/\/v1$/, '') : base,
     ApiKey: key, supportsTools: true,
+    // FLUJO sends a model only the kinds of input its record lists.
+    ...(Array.isArray(provider.inputModalities) ? { inputModalities: [...provider.inputModalities], outputModalities: ['text'] } : {}),
     ...(provider.contextWindow ? { contextWindow: provider.contextWindow } : {}),
     ...(provider.autoCompactTokenLimit ? { compactionThreshold: provider.autoCompactTokenLimit } : {}) };
 }
