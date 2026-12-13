@@ -64,6 +64,11 @@ const workflows = await import(pathToFileURL(require.resolve('flujo-factory/work
 assert.equal(workflows.FactoryWorkflow,sdk.FactoryWorkflow);
 assert.equal(workflows.listWorkflowTemplates().length,5);
 assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','src','workflows','index.d.mts')),true);
+const workParts = await import(pathToFileURL(require.resolve('flujo-factory/work-parts')));
+assert.equal(typeof workParts.partition, 'function');
+assert.equal(typeof workParts.PartLedger, 'function');
+assert.equal(workParts.shareFor({ limits: { minutes: 60 }, waiting: 2, slots: 2 }).share.minutes, 30);
+assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','src','work-parts','index.d.mts')),true);
 assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','WORKFLOWS.md')),true);
 assert.equal(typeof observatory.createObservatoryClient, 'function');
 assert.equal(existsSync(join(consumer, 'node_modules', 'flujo-factory', 'src', 'observatory-client.d.mts')), true);
