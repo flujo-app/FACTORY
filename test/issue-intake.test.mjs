@@ -1,0 +1,464 @@
+// Issue intake for fleets (flujo-app/FACTORY#136): the rules, the three shared-claims gaps seen live on 13 Dec 2026,
+// a whole issue from label to gold with a fake GitHub and board, and a real git clone for the hand-in files.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, utimesSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  createIssueIntake, pieceOfBranch, taskIdFor, duplicatePrs, claimsOf, coveredPieces, issueRecords, needsVerify, peerBlocks,
+  buildTakenAgain, closesIssue, issuePieces, nextTeam, handInMatcher, gitWorkspace, fileClaims, fileStateStore, memoryStateStore,
+  teamsOf, itemDetails, githubCli, fleetBoard,
+} from '../src/issue-intake/index.mjs';
+
+const naming = { branchPrefix: 'swarm/', taskPrefix: 'velita-' };
+const fleetA = { shard: { of: 2, index: 0 } }, fleetB = { shard: { of: 2, index: 1 } };
+
+/* ---------------- fakes ---------------- */
+function fakeGithub(issues = []) {
+  const gh = { issues: new Map(issues.map(i => [i.number, { state: 'OPEN', labels: ['swarm'], ...i }])), prs: new Map(), comments: [], statuses: [], nextPr: 100, checksResult: { ok: true }, calls: [] };
+  Object.assign(gh, {
+    listIssues: async ({ label }) => [...gh.issues.values()].filter(i => i.state === 'OPEN' && i.labels.includes(label)).map(({ number, title, body, url }) => ({ number, title, body, url })),
+    viewIssue: async n => ({ state: gh.issues.get(n).state, labels: [...gh.issues.get(n).labels] }),
+    listOpenPrs: async () => [...gh.prs.values()].filter(p => p.state === 'OPEN').map(p => ({ number: p.number, branch: p.branch })),
+    viewPr: async n => ({ state: gh.prs.get(n).state, mergeable: 'MERGEABLE', head: gh.prs.get(n).sha }),
+    createPr: async ({ branch, title, body, labels, draft }) => { const number = gh.nextPr++; gh.prs.set(number, { number, branch, title, body, labels, draft, state: 'OPEN', sha: gh.lastSha }); return { number, url: `https://github.test/pull/${number}` }; },
+    mergePr: async (n, sha) => { assert.equal(gh.prs.get(n).sha, sha); gh.prs.get(n).state = 'MERGED'; },
+    closePr: async (n, comment) => { gh.prs.get(n).state = 'CLOSED'; gh.calls.push(['closePr', n, comment]); },
+    comment: async (n, body) => { gh.comments.push([n, body]); },
+    labels: async (n, { add = [], remove = [] }) => { const i = gh.issues.get(n); i.labels = [...new Set([...i.labels.filter(l => !remove.includes(l)), ...add])]; },
+    closeIssue: async (n, comment) => { gh.issues.get(n).state = 'CLOSED'; gh.comments.push([n, comment]); },
+    setStatus: async (...args) => { gh.statuses.push(args); },
+    checks: async () => gh.checksResult,
+  });
+  return gh;
+}
+function fakeBoard() {
+  const board = { tasks: new Map(), paused: [], messages: [], rejectionsOf: new Map(), files: new Map() };
+  Object.assign(board, {
+    assign: async args => { if (board.tasks.has(args.taskId)) throw new Error(`task ${args.taskId} already exists`); board.tasks.set(args.taskId, { ...args, status: 'ready' }); },
+    pause: async taskId => { board.paused.push(taskId); const t = board.tasks.get(taskId); if (t) t.paused = true; },
+    rejections: async taskId => board.rejectionsOf.get(taskId) ?? 0,
+    candidateFiles: async id => Object.keys(board.files.get(id) ?? {}).map(path => ({ path })),
+    readFile: async (id, path) => board.files.get(id)[path],
+    message: async (agent, m) => { board.messages.push([agent, m.text]); },
+    /** The reviewer accepts a hand-in of these files. */
+    accept(taskId, files, rationale = 'All points met.') {
+      const id = `cand-${taskId}`; board.files.set(id, files);
+      Object.assign(board.tasks.get(taskId), { status: 'accepted', candidate: { id }, review: { reviewer: 'reviewer', rationale } });
+    },
+    observation(teams = 2) {
+      return { plan: { machines: teams, agentsPerMachine: 4 }, agents: [], workflows: [...board.tasks.values()].map(t => ({ taskId: t.taskId, status: t.status, paused: t.paused, candidate: t.candidate, review: t.review, assignee: t.assignee })) };
+    },
+  });
+  return board;
+}
+function fakeWorkspace(github) {
+  const ws = { staged: [] };
+  ws.stage = async ({ branch, patch, isHandIn }) => {
+    const changed = patch.split('\n').filter(l => l.startsWith('+++ b/')).map(l => l.slice(6)).filter(p => !isHandIn(p));
+    ws.staged.push({ branch, changed });
+    return { status: 'ok', changed, lines: 10, discard: async () => {}, commit: async () => { github.lastSha = `sha-${branch}`; return github.lastSha; } };
+  };
+  return ws;
+}
+const patchOf = (...paths) => paths.map(p => `diff --git a/${p} b/${p}\n--- a/${p}\n+++ b/${p}\n@@ -0,0 +1 @@\n+x`).join('\n');
+function rig({ issues, settings = {}, teams = 2, store } = {}) {
+  const github = fakeGithub(issues), board = fakeBoard(), workspace = fakeWorkspace(github);
+  let t = Date.parse('2026-12-13T10:00:00Z');
+  const intake = createIssueIntake({ github, board, workspace, label: 'swarm', taskPrefix: 'velita-', branchPrefix: 'swarm/', holdLabel: 'final-review', goldLabel: 'swarm-gold',
+    store: store ?? memoryStateStore(), now: () => t, texts: { app: 'Velita' }, ...settings });
+  const tick = async () => { t += 60000; return intake.tick({ observation: board.observation(teams) }); };
+  return { github, board, workspace, intake, tick, advance: ms => { t += ms; } };
+}
+
+/* ---------------- naming and one PR per piece ---------------- */
+test('a branch names its piece, whatever tries it took, and only under this fleet\'s prefixes', () => {
+  assert.equal(pieceOfBranch('swarm/velita-201', naming), '201');
+  assert.equal(pieceOfBranch('swarm/velita-201-a2', naming), '201');
+  assert.equal(pieceOfBranch('swarm/velita-101-security-release-tags-undeployed-commit-a2-r2-r2', naming), '101:security-release-tags-undeployed-commit');
+  assert.equal(pieceOfBranch('swarm/velita-37-gold-a3-r2', naming), '37:verify');
+  assert.equal(pieceOfBranch('swarm/greenswarm-37', naming), null);
+  assert.equal(pieceOfBranch('fix/release-tags', naming), null);
+  assert.equal(pieceOfBranch(undefined, naming), null);
+  const piece = { issue: 101, item: 'security-release-tags-undeployed-commit', attempt: 3 };
+  assert.equal(pieceOfBranch(`swarm/${taskIdFor('velita-', piece)}-r2`, naming), '101:security-release-tags-undeployed-commit');
+  assert.equal(pieceOfBranch(`swarm/${taskIdFor('velita-', { issue: 37, kind: 'verify', attempt: 2 })}`, naming), '37:verify');
+});
+
+test('of two open PRs for one piece the newer closes and the oldest stays (the 13 Dec pairs)', () => {
+  const keys = { 711: '201', 736: '201', 704: '101:deploy', 741: '101:deploy', 705: '101:tags', 750: '101:tags', 729: '692' };
+  const open = Object.entries(keys).map(([number, key]) => ({ number: Number(number), key }));
+  assert.deepEqual(duplicatePrs(open).map(d => [d.number, d.keep]).sort((a, b) => a[0] - b[0]), [[736, 711], [741, 704], [750, 705]]);
+});
+
+test('a fleet claims every piece it holds, but not one it let go', () => {
+  const tasks = { a: { key: '201', status: 'held' }, b: { key: '200', status: 'verified' }, c: { key: '7', status: 'working' }, d: { key: '8', status: 'dropped' }, e: { key: '9', status: 'requeued' } };
+  assert.deepEqual(claimsOf(tasks), { 201: 'held', 200: 'verified', 7: 'working' });
+});
+
+test('pieces that would end in a second PR are found', () => {
+  const building = () => ({ k: { key: '201', issue: 201, status: 'working' } });
+  assert.match(coveredPieces(building(), [{ number: 698, key: '201' }], new Map(), fleetB)[0].why, /#698/);
+  for (const peer of ['held', 'merged', 'verified', 'ci', 'handed-back', 'already-fixed'])
+    assert.equal(coveredPieces(building(), [], new Map([['201', peer]]), fleetA).length, 1, peer);
+  // both fleets build it: the owner (odd issue: fleet B) keeps it
+  assert.equal(coveredPieces(building(), [], new Map([['201', 'working']]), fleetB).length, 0);
+  assert.equal(coveredPieces(building(), [], new Map([['201', 'working']]), fleetA).length, 1);
+  const own = { k: { key: '201', issue: 201, status: 'held', pr: 711 } };
+  assert.deepEqual(coveredPieces(own, [{ number: 711, key: '201' }], new Map()), []);
+  const dup = { k: { key: '201', issue: 201, status: 'held', pr: 736 }, m: { key: '300', issue: 300, status: 'held', pr: 800 } };
+  assert.deepEqual(coveredPieces(dup, [{ number: 711, key: '201' }], new Map()).map(c => c.task.key), ['201']);
+});
+
+test('hand-in files are told apart from the change', () => {
+  const isHandIn = handInMatcher();
+  for (const path of ['SWARM.patch', 'SWARM_NOTE.md', 'SWARM_VERIFY.md', 'SWARM_VERIFY-412.md', 'services/mind/SWARM_VERIFY.md', './SWARM.patch']) assert.equal(isHandIn(path), true, path);
+  for (const path of ['docs/swarm.md', 'services/mind/src/swarm.ts', 'SWARM_NOTES/a.md', 'e2e/SWARM.patch.ts']) assert.equal(isHandIn(path), false, path);
+});
+
+test('a review issue gives one piece per open checklist item, with its details', () => {
+  const body = '- [ ] **high** · Token leaks (`token-leak`)\n- [x] **low** · Old note (`old-note`)\n\n<details>\n\n**Token leaks**\n\nSeverity: high\nThe token is logged.\n\n**Old note**\n\nSeverity: low\n</details>';
+  const { keys, open } = issuePieces({ number: 101, title: 'Review', body });
+  assert.deepEqual(keys, ['101:token-leak', '101:old-note']);
+  assert.deepEqual(open.map(p => p.key), ['101:token-leak']);
+  assert.match(itemDetails(body, 'token-leak'), /The token is logged/);
+  assert.doesNotMatch(itemDetails(body, 'token-leak'), /Old note/);
+  assert.deepEqual(issuePieces({ number: 5, title: 'First minute', body: 'Done when ...' }).open.map(p => p.key), ['5']);
+});
+
+test('the teams of a fleet follow its machines, so a fleet that grows gets more teams', () => {
+  assert.deepEqual(teamsOf({ plan: { machines: 2, agentsPerMachine: 4 } }).map(t => [t.id, t.lead, t.builders]), [[0, 'm0-a0', ['m0-a1', 'm0-a2']], [1, 'm1-a0', ['m1-a1', 'm1-a2']]]);
+  assert.deepEqual(teamsOf({ plan: { machines: 2, agentsPerMachine: 4 }, agents: [{ id: 'm0-a0' }, { id: 'm1-a0' }, { id: 'm2-a0' }] }).map(t => t.id), [0, 1, 2]);
+  assert.equal(nextTeam({ a: { team: 0, status: 'working' } }, [0, 1], 1), 1);
+  assert.equal(nextTeam({}, [0, 1], 1, [0, 1]), 0, 'every team avoided: any team');
+  assert.equal(nextTeam({ a: { team: 0, status: 'working' }, b: { team: 1, status: 'review' } }, [0, 1], 1), null);
+});
+
+/* ---------------- the three gaps of FACTORY#136 ---------------- */
+test('gap 1 (velita#581): a gold check whose fix merged in the other fleet is free for the issue\'s owner', () => {
+  assert.equal(peerBlocks('581:verify', 'merged'), false);
+  assert.equal(peerBlocks('581:verify', 'working'), true);
+  assert.equal(peerBlocks('581:verify', 'verified'), true);
+  assert.equal(peerBlocks('581', 'merged'), true, 'built work is never built again');
+});
+
+test('gap 1 end to end: fleet B queues the gold check fleet A\'s merged fix needs', async () => {
+  const issue = { number: 581, title: 'Glide', body: 'Done when it glides.' };
+  const { intake } = rig({ issues: [issue], settings: { verify: true, shard: fleetB.shard, claims: { publish() {}, read: () => new Map([['581', 'merged'], ['581:verify', 'merged']]) } } });
+  const { queue } = await intake.tick();
+  assert.deepEqual(queue.map(p => [p.key, p.kind]), [['581:verify', 'verify']]);
+});
+
+test('gap 2 (velita#99): items the other fleet found already fixed get their gold check from the owner, not a rebuild', async () => {
+  const body = ['a', 'b', 'c', 'd'].map(x => `- [ ] **low** · Item ${x} (\`item-${x}\`)`).join('\n');
+  const peers = new Map(['a', 'b', 'c', 'd'].map(x => [`99:item-${x}`, 'already-fixed']));
+  const tasks = Object.fromEntries(['a', 'b', 'c', 'd'].map(x => [`99:item-${x}`, { key: `99:item-${x}`, issue: 99, item: `item-${x}`, status: 'dropped', team: 1 }]));
+  assert.equal(needsVerify(issueRecords(99, tasks, peers), undefined, { verify: true }), true);
+  const { intake } = rig({ issues: [{ number: 99, title: 'Review', body }], settings: { verify: true, shard: fleetB.shard, claims: { publish() {}, read: () => peers } },
+    store: memoryStateStore({ tasks, archive: [], events: [] }) });
+  const { queue } = await intake.tick();
+  assert.deepEqual(queue.map(p => p.key), ['99:verify']);
+});
+
+test('gap 3 (velita#218): a handed-back gold check labelled again gets a fresh team', async () => {
+  const tasks = {
+    218: { key: '218', issue: 218, kind: 'build', status: 'merged', team: 0, attempt: 1 },
+    '218:verify': { key: '218:verify', issue: 218, kind: 'verify', status: 'handed-back', team: 2, roundTeams: [1, 2], avoid: [0, 1], attempt: 2, taskId: 'velita-218-gold-a2' },
+  };
+  const { intake, github, tick } = rig({ issues: [{ number: 218, title: 'Sky', body: 'Done when ...' }], settings: { verify: true, maxTeams: 2 }, teams: 4, store: memoryStateStore({ tasks, archive: [], events: [] }) });
+  // still labelled: nothing is queued, and since every piece ended in a final state the label comes off
+  assert.deepEqual((await tick()).queue, []);
+  assert.deepEqual(github.issues.get(218).labels, []);
+  assert.ok(intake.records['218:verify'].unlabelledAt);
+  assert.equal(intake.records['218:verify'].status, 'handed-back');
+  // a person puts the label back: "take it again"
+  github.issues.get(218).labels = ['final-review', 'swarm'];
+  assert.deepEqual((await tick()).queue, []);
+  const record = intake.records['218:verify'];
+  assert.equal(record.status, 'assigned', 'assigned in the same round');
+  assert.equal(record.attempt, 3);
+  assert.deepEqual(record.roundTeams, [], 'a new round: maxTeams counts again');
+  assert.ok(![0, 1, 2].includes(record.team), 'prefers a team that neither built nor checked it');
+});
+
+test('a handed-back build piece labelled again is built again; merged work with the gold check is not', () => {
+  assert.equal(buildTakenAgain({ status: 'handed-back', unlabelledAt: 'x' }, { verify: true }), true);
+  assert.equal(buildTakenAgain({ status: 'handed-back' }, { verify: true }), false);
+  assert.equal(buildTakenAgain({ status: 'merged', unlabelledAt: 'x' }, { verify: true }), false);
+  assert.equal(buildTakenAgain({ status: 'merged', unlabelledAt: 'x' }, { verify: false }), true);
+  assert.equal(buildTakenAgain({ status: 'dropped' }, { verify: true }), true);
+});
+
+/* ---------------- a whole issue ---------------- */
+test('an issue goes from its label to a merged PR, then a gold check by another team closes it as gold', async () => {
+  const { intake, board, github, workspace, tick } = rig({ issues: [{ number: 5, title: 'First minute', body: 'Done when ...', url: 'https://github.test/issues/5' }], settings: { verify: true } });
+  await tick();
+  const build = intake.records['5'];
+  assert.equal(build.status, 'assigned');
+  assert.equal(build.taskId, 'velita-5');
+  const assigned = board.tasks.get('velita-5');
+  assert.equal(assigned.assignee, `m${build.team}-a0`);
+  assert.match(assigned.problem, /^Velita issue #5: First minute/);
+  assert.match(assigned.problem, /git checkout -B swarm\/velita-5 origin\/main/);
+  assert.match(assigned.problem, /hand-in files: hand them in, never commit them/);
+
+  board.accept('velita-5', { 'SWARM.patch': patchOf('src/a.mjs', 'test/a.test.mjs', 'SWARM_VERIFY.md'), 'SWARM_VERIFY.md': '- point: met in src/a.mjs' });
+  await tick();
+  assert.equal(intake.records['5'].status, 'ci');
+  assert.deepEqual(workspace.staged[0].changed, ['src/a.mjs', 'test/a.test.mjs'], 'hand-in files never reach the PR');
+  const pr = github.prs.get(intake.records['5'].pr);
+  assert.equal(pr.branch, 'swarm/velita-5');
+  assert.match(pr.body, /Every point of the issue/);
+  assert.equal(pr.draft, false);
+
+  await tick();
+  assert.equal(intake.records['5'].status, 'merged');
+  assert.equal(pr.state, 'MERGED');
+  assert.ok(github.comments.some(([n, body]) => n === 5 && /gold check/.test(body)));
+
+  await tick();
+  const gold = intake.records['5:verify'];
+  assert.equal(gold.kind, 'verify');
+  assert.notEqual(gold.team, build.team, 'a team that did not build it');
+  assert.match(board.tasks.get('velita-5-gold').problem, /^Gold check of Velita issue #5/);
+  board.accept('velita-5-gold', { 'SWARM_VERIFY.md': '- point: met, checked by running the test' });
+  await tick();
+  assert.equal(intake.records['5:verify'].status, 'verified');
+  assert.equal(github.issues.get(5).state, 'CLOSED');
+  assert.deepEqual(github.issues.get(5).labels, ['swarm-gold']);
+  assert.equal(github.prs.size, 1, 'the gold check opened no PR');
+});
+
+test('a change to held paths runs CI, then waits unmerged; when a person merges it the gold check follows', async () => {
+  const { intake, board, github, tick, advance } = rig({ issues: [{ number: 7, title: 'Deploy', body: 'x' }], settings: { verify: true, heldPaths: ['^\\.github/'] } });
+  await tick();
+  board.accept('velita-7', { 'SWARM.patch': patchOf('.github/workflows/ci.yml', 'test/ci.test.mjs') });
+  await tick();
+  const pr = github.prs.get(intake.records['7'].pr);
+  assert.equal(pr.draft, true);
+  assert.deepEqual(pr.labels, ['swarm', 'final-review']);
+  await tick();
+  assert.equal(intake.records['7'].status, 'held');
+  assert.equal(pr.state, 'OPEN');
+  assert.ok(github.issues.get(7).labels.includes('final-review'));
+  await tick();
+  assert.equal(github.issues.get(7).labels.includes('swarm'), false, 'held is final: the label comes off');
+  pr.state = 'MERGED';
+  github.issues.get(7).labels.push('swarm');
+  advance(11 * 60000);
+  await tick();
+  assert.equal(intake.records['7'].status, 'merged');
+  await tick();
+  assert.equal(intake.records['7:verify']?.status, 'assigned');
+});
+
+test('a piece its reviewer rejected twice goes to a fresh team, and after maxTeams waits for the final review', async () => {
+  const { intake, board, github, tick } = rig({ issues: [{ number: 9, title: 'Reef', body: 'x' }], settings: { maxTeams: 2 }, teams: 3 });
+  await tick();
+  const first = intake.records['9'];
+  board.rejectionsOf.set('velita-9', 2);
+  board.tasks.get('velita-9').status = 'revision_required';
+  await tick();
+  assert.equal(intake.records['9'].status, 'requeued');
+  await tick();
+  const second = intake.records['9'];
+  assert.equal(second.status, 'assigned');
+  assert.equal(second.taskId, 'velita-9-a2');
+  assert.notEqual(second.team, first.team);
+  assert.ok(board.paused.includes('velita-9'));
+  board.rejectionsOf.set('velita-9-a2', 2);
+  board.tasks.get('velita-9-a2').status = 'revision_required';
+  await tick();
+  await tick();
+  assert.equal(intake.records['9'].status, 'handed-back');
+  assert.ok(github.issues.get(9).labels.includes('final-review'));
+  assert.ok(github.comments.some(([, body]) => /2 team\(s\) could not finish it/.test(body)));
+});
+
+test('failed merge checks send the piece back as -r2, then to a fresh team', async () => {
+  const { intake, board, github, tick } = rig({ issues: [{ number: 11, title: 'Glide', body: 'x' }], settings: { maxTeams: 2 } });
+  await tick();
+  board.accept('velita-11', { 'SWARM.patch': patchOf('src/g.mjs', 'test/g.test.mjs') });
+  await tick();
+  github.checksResult = { ok: false, reason: 'GitHub CI failed: run 1' };
+  await tick();
+  const record = intake.records['11'];
+  assert.equal(record.taskId, 'velita-11-r2');
+  assert.equal(record.pr, null);
+  assert.deepEqual(record.previousPrs, [100]);
+  assert.equal(github.prs.get(100).state, 'CLOSED');
+  board.accept('velita-11-r2', { 'SWARM.patch': patchOf('src/g.mjs', 'test/g.test.mjs') });
+  await tick();
+  assert.equal(github.prs.get(intake.records['11'].pr).branch, 'swarm/velita-11-r2');
+  await tick();
+  assert.equal(intake.records['11'].status, 'requeued');
+});
+
+test('a change without tests or one too large is not opened as a PR', async () => {
+  const { intake, board, github, tick } = rig({ issues: [{ number: 12, title: 'x', body: 'x' }] });
+  await tick();
+  board.accept('velita-12', { 'SWARM.patch': patchOf('src/only.mjs') });
+  await tick();
+  assert.equal(github.prs.size, 0);
+  assert.equal(intake.records['12'].taskId, 'velita-12-r2');
+  assert.match(intake.records['12'].lastFailure, /no tests/);
+});
+
+test('an issue that loses its label while it is built is dropped and paused on the board; the label back takes it again', async () => {
+  const { intake, board, github, tick } = rig({ issues: [{ number: 13, title: 'x', body: 'x' }] });
+  await tick();
+  github.issues.get(13).labels = [];
+  await tick();
+  assert.equal(intake.records['13'].status, 'dropped');
+  assert.ok(board.paused.includes('velita-13'));
+  github.issues.get(13).labels = ['swarm'];
+  await tick();
+  assert.equal(intake.records['13'].taskId, 'velita-13-a2');
+});
+
+test('a duplicate PR is closed and the piece it covers is not built again', async () => {
+  const { intake, github, tick } = rig({ issues: [{ number: 14, title: 'x', body: 'x' }] });
+  github.prs.set(50, { number: 50, branch: 'swarm/velita-14', state: 'OPEN' });
+  github.prs.set(60, { number: 60, branch: 'swarm/velita-14-a2', state: 'OPEN' });
+  await tick();
+  assert.equal(github.prs.get(60).state, 'CLOSED');
+  assert.match(github.calls.find(c => c[0] === 'closePr')[2], /Duplicate of #50/);
+  assert.equal(intake.records['14'], undefined, 'PR #50 builds it already');
+});
+
+test('a big issue goes to its lead with FACTORY\'s limits and part settings', async () => {
+  const { board, tick } = rig({ issues: [{ number: 15, title: 'Big', body: 'x'.repeat(5000) }],
+    settings: { direct: true, bigIssueChars: 3000, parts: true, maxTaskMinutes: 240, maxIdleTurns: 30, partDefaults: { partMinutes: 60 } } });
+  await tick();
+  const task = board.tasks.get('velita-15');
+  assert.match(task.assignee, /-a0$/);
+  assert.equal(task.maxTaskMinutes, 240);
+  assert.equal(task.maxIdleTurns, 30);
+  assert.equal(task.releaseTo, 'supervisor');
+  assert.deepEqual(task.partDefaults, { maxIdleTurns: 30, partMinutes: 60, maxAttempts: 3, maxRejections: 2 });
+  assert.match(task.problem, /factory_plan_parts \{parentTask: "velita-15"/);
+});
+
+test('a small issue goes straight to a builder when direct is on', async () => {
+  const { board, tick } = rig({ issues: [{ number: 16, title: 'Small', body: 'x' }], settings: { direct: true } });
+  await tick();
+  assert.match(board.tasks.get('velita-16').assignee, /^m\d-a1$/);
+});
+
+test('a board that took a piece back (its limit) hands it to a fresh team', async () => {
+  const { intake, board, tick } = rig({ issues: [{ number: 17, title: 'x', body: 'x' }], settings: { maxTeams: 2, maxTaskMinutes: 60 } });
+  await tick();
+  Object.assign(board.tasks.get('velita-17'), { status: 'paused', paused: true });
+  const obs = board.observation();
+  obs.workflows[0].releases = [{ to: 'supervisor', reason: 'no hand-in within 60 minutes' }];
+  await intake.tick({ observation: obs });
+  assert.equal(intake.records['17'].status, 'requeued');
+  assert.match(intake.records['17'].note, /60 minutes/);
+});
+
+test('without an observation (machines stopped) nothing is assigned, but the queue and labels still work', async () => {
+  const { intake, board } = rig({ issues: [{ number: 18, title: 'x', body: 'x' }] });
+  const { queue } = await intake.tick();
+  assert.deepEqual(queue.map(p => p.key), ['18']);
+  assert.equal(board.tasks.size, 0);
+});
+
+test('a fleet with a shard takes only its own issues and leaves the rest alone', async () => {
+  const { intake } = rig({ issues: [{ number: 20, title: 'even', body: 'x' }, { number: 21, title: 'odd', body: 'x' }], settings: { shard: fleetB.shard } });
+  assert.deepEqual((await intake.tick()).queue.map(p => p.key), ['21']);
+});
+
+test('claims files: a fleet publishes what it holds, reads its peers, and ignores a stopped one', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'factory-intake-claims-'));
+  try {
+    let t = Date.parse('2026-12-13T10:00:00Z');
+    const a = fileClaims({ file: join(dir, 'a.json'), peerFiles: [join(dir, 'b.json')], now: () => t });
+    const b = fileClaims({ file: join(dir, 'b.json'), peerFiles: [join(dir, 'a.json'), join(dir, 'missing.json')], now: () => t });
+    a.publish({ 5: 'working', '5:verify': 'merged' });
+    assert.deepEqual([...b.read()], [['5', 'working'], ['5:verify', 'merged']]);
+    t += 16 * 60000;
+    assert.equal(b.read().size, 0, 'a claims file older than 15 minutes belongs to a stopped fleet');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('records survive a restart: a new intake on the same state file goes on where the last one stopped', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'factory-intake-state-'));
+  try {
+    const file = join(dir, 'state.json');
+    const one = rig({ issues: [{ number: 22, title: 'x', body: 'x' }], store: fileStateStore(file) });
+    await one.tick();
+    const two = createIssueIntake({ github: one.github, board: one.board, workspace: one.workspace, label: 'swarm', taskPrefix: 'velita-', branchPrefix: 'swarm/', store: fileStateStore(file) });
+    await two.tick({ observation: one.board.observation() });
+    assert.equal(two.records['22'].taskId, 'velita-22');
+    assert.equal(one.board.tasks.size, 1, 'not assigned twice');
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).tasks['22'].status, 'assigned');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the closing rule: a gold check closes its issue only when nothing else is open', () => {
+  const gold = { key: '41:verify', kind: 'verify', status: 'verified' };
+  assert.equal(closesIssue(gold, [gold, { key: '41:a', status: 'merged' }]), true);
+  assert.equal(closesIssue(gold, [gold, { key: '41:a', status: 'held' }]), false);
+  assert.equal(closesIssue({ key: '41:a', status: 'verified' }, [{ key: '41:a' }, { key: '41:b', status: 'verified' }]), true);
+  assert.equal(closesIssue({ key: '41:a', status: 'verified' }, [{ key: '41:a' }, { key: '41:b', status: 'merged' }]), false);
+});
+
+/* ---------------- adapters ---------------- */
+test('githubCli and fleetBoard speak gh and the board\'s operator route', async () => {
+  const seen = [];
+  const gh = githubCli({ repo: 'flujo-app/velita', run: async (args, options) => { seen.push([args, options?.input]); return args[0] === 'pr' && args[1] === 'create' ? 'https://github.com/flujo-app/velita/pull/77\n' : '[]'; } });
+  assert.deepEqual(await gh.createPr({ branch: 'swarm/velita-5', base: 'main', title: 'T', body: 'B', labels: ['swarm'], draft: true }), { number: 77, url: 'https://github.com/flujo-app/velita/pull/77' });
+  assert.deepEqual(seen[0], [['pr', 'create', '-R', 'flujo-app/velita', '--head', 'swarm/velita-5', '--base', 'main', '--title', 'T', '--body-file', '-', '--label', 'swarm', '--draft'], 'B']);
+  assert.throws(() => githubCli({ repo: 'not a repo' }), /owner\/name/);
+  const calls = [];
+  const board = fleetBoard({ request: async (path, body) => { calls.push([path, body]); return body.arguments.path ? { base64: Buffer.from('hi').toString('base64'), done: true } : { files: [{ path: 'SWARM.patch' }], next: null }; }, command: async (agent, c) => calls.push([agent, c]) });
+  assert.deepEqual(await board.candidateFiles('c1'), [{ path: 'SWARM.patch' }]);
+  assert.equal(await board.readFile('c1', 'SWARM.patch'), 'hi');
+  await board.message('m0-a0', { id: 'x', text: 'hello' });
+  assert.deepEqual(calls.at(-1), ['m0-a0', { id: 'x', action: 'message', message: 'hello' }]);
+  assert.equal(calls[0][0], '/operator/workflow');
+});
+
+test('gitWorkspace: a real clone; hand-in files never reach the commit, a hand-in-only patch changes nothing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'factory-intake-git-'));
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    const remote = join(dir, 'remote.git'), seed = join(dir, 'seed'), clone = join(dir, 'clone');
+    git(dir, 'init', '-q', '--bare', '-b', 'main', remote);
+    git(dir, 'init', '-q', '-b', 'main', seed);
+    for (const [k, v] of [['user.name', 'test'], ['user.email', 'test@example.invalid'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) git(seed, 'config', k, v);
+    writeFileSync(join(seed, 'a.txt'), 'one\n');
+    git(seed, 'add', '.'); git(seed, 'commit', '-q', '-m', 'seed'); git(seed, 'remote', 'add', 'origin', remote); git(seed, 'push', '-q', 'origin', 'main');
+    git(dir, 'clone', '-q', remote, clone);
+    for (const [k, v] of [['user.name', 'test'], ['user.email', 'test@example.invalid'], ['core.autocrlf', 'false']]) git(clone, 'config', k, v);
+    // a team's change, as it hands it in: code, a test, and its hand-in notes committed by mistake
+    writeFileSync(join(seed, 'a.txt'), 'two\n');
+    writeFileSync(join(seed, 'a.test.mjs'), 'test\n');
+    writeFileSync(join(seed, 'SWARM_VERIFY.md'), 'evidence\n');
+    writeFileSync(join(seed, 'SWARM_NOTE.md'), 'note\n');
+    git(seed, 'add', '.'); git(seed, 'commit', '-q', '-m', 'work');
+    const patch = git(seed, 'diff', '--binary', 'HEAD~1', 'HEAD');
+    const ws = gitWorkspace({ clone, workRoot: join(dir, 'work') });
+    const staged = await ws.stage({ branch: 'swarm/velita-5', patch, isHandIn: handInMatcher() });
+    assert.equal(staged.status, 'ok');
+    assert.deepEqual(staged.changed.sort(), ['a.test.mjs', 'a.txt']);
+    assert.equal(staged.lines, 3);
+    const sha = await staged.commit('Title (#5)', 'Body');
+    await staged.discard();
+    assert.deepEqual(git(remote, 'ls-tree', '--name-only', sha).trim().split('\n').sort(), ['a.test.mjs', 'a.txt']);
+    assert.equal(git(remote, 'rev-parse', 'refs/heads/swarm/velita-5').trim(), sha);
+
+    const onlyNotes = git(seed, 'diff', '--binary', 'HEAD~1', 'HEAD', '--', 'SWARM_VERIFY.md', 'SWARM_NOTE.md');
+    const empty = await ws.stage({ branch: 'swarm/velita-6', patch: onlyNotes, isHandIn: handInMatcher() });
+    assert.deepEqual(empty.changed, []);
+    await empty.discard();
+
+    git(seed, 'reset', '-q', '--hard', 'HEAD~1');
+    writeFileSync(join(seed, 'a.txt'), 'three\n'); git(seed, 'commit', '-q', '-am', 'other'); git(seed, 'push', '-q', 'origin', 'main');
+    const conflict = await ws.stage({ branch: 'swarm/velita-7', patch, isHandIn: handInMatcher() });
+    assert.equal(conflict.status, 'conflict');
+    assert.equal(git(clone, 'worktree', 'list').trim().split('\n').length, 1, 'every worktree removed again');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

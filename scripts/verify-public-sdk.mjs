@@ -70,6 +70,11 @@ assert.equal(typeof workParts.PartLedger, 'function');
 assert.equal(workParts.shareFor({ limits: { minutes: 60 }, waiting: 2, slots: 2 }).share.minutes, 30);
 assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','src','work-parts','index.d.mts')),true);
 assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','WORKFLOWS.md')),true);
+const intake = await import(pathToFileURL(require.resolve('flujo-factory/issue-intake')));
+assert.equal(typeof intake.createIssueIntake, 'function');
+assert.equal(intake.pieceOfBranch('swarm/app-5-gold-a2', { branchPrefix: 'swarm/', taskPrefix: 'app-' }), '5:verify');
+assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','src','issue-intake','index.d.mts')),true);
+assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','ISSUE_INTAKE.md')),true);
 assert.equal(typeof observatory.createObservatoryClient, 'function');
 assert.equal(existsSync(join(consumer, 'node_modules', 'flujo-factory', 'src', 'observatory-client.d.mts')), true);
 

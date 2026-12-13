@@ -192,6 +192,12 @@ integrate. `factory_assign` takes `partInstructions` (the rules every part follo
 `partDefaults` (the limits of each attempt and the budget), so the lead only lists the parts. See "Plan large jobs in parts" in [WORKFLOWS.md](WORKFLOWS.md); the same
 planner, ledger and budget work without a board from `flujo-factory/work-parts`.
 
+**GitHub issues as work.** `flujo-factory/issue-intake` points a fleet at a repository and a
+label: labelled issues (and each open checklist item) become pieces on the board, an accepted
+hand-in becomes exactly one pull request, CI decides whether it merges or waits for a person, a
+team that did not build an issue gold-checks it before it closes, and several fleets on one
+repository never build the same piece twice. See [ISSUE_INTAKE.md](ISSUE_INTAKE.md).
+
 **Handing in text.** An agent without a folder of its own hands in with
 `factory_submit_workspace {taskId, submissionId, summary, files: [{path, content}]}` instead of
 `paths`.

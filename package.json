@@ -40,6 +40,7 @@
     "selfhost/runpod/gpus.json",
     "README.md",
     "PUBLIC_SDK.md",
+    "ISSUE_INTAKE.md",
     "WORKFLOWS.md",
     "LICENSE"
   ],
@@ -52,6 +53,10 @@
     "./work-parts": {
       "types": "./src/work-parts/index.d.mts",
       "default": "./src/work-parts/index.mjs"
+    },
+    "./issue-intake": {
+      "types": "./src/issue-intake/index.d.mts",
+      "default": "./src/issue-intake/index.mjs"
     },
     "./observatory": {
       "types": "./src/observatory-client.d.mts",
