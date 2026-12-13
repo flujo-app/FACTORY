@@ -642,9 +642,35 @@ await fleet.deploy({ runId: 'my-flujo-run', app: 'my-flujo-app', goal: ownerGoal
   Fly needs the full reference, such as `docker.io/library/node@sha256:...`.
 - **Sessions:** each agent slot has its own FLUJO workspace with one conversation, so its
   board identity, model record and tools stay apart. FLUJO runs on port 4210 on the
-  Machine's loopback, or `FACTORY_FLUJO_PORT`. Each workspace runs its own tool servers, so
-  plan on about 400 MB per agent plus 300 MB for FLUJO. FLUJO restarts by itself up to
+  Machine's loopback, or `FACTORY_FLUJO_PORT`. FLUJO restarts by itself up to
   three times in ten minutes; after that the worker stops, as with the other programs.
+- **Memory:** plan on about 250 MB for FLUJO and the runtime, about 100 MB per agent for
+  its workspace's tool servers (shell, files, board), and what the agent's own commands
+  need, which is most of it: 150 to 300 MB per agent for a package install and its tests,
+  up to about 500 MB for a small Next.js production build. Measured on local Docker
+  (December 2026, FLUJO built from its main branch just after 3.49.8, 2 CPUs, no swap),
+  the most memory in use apart from disk cache was:
+
+  | Agents | Their work | Most in use | Room left of 2 GB |
+  |---|---|---|---|
+  | 1 | clone, install and test a small library | 0.76 GB | 1.3 GB |
+  | 1 | the same with a small Next.js app, plus its production build | 0.88 GB | 1.2 GB |
+  | 2 | one small library each, at the same time | 0.97 GB | 1.1 GB |
+  | 2 | one small Next.js app each, built at the same time | 1.25 GB | 0.8 GB |
+
+  These were measured before FACTORY switched off the tool servers of FLUJO's unused default
+  workspace, which saves about 0.2 GB on each line: the last one measured 1.04 GB with it.
+  None was stopped for lack of memory or waited for it. With two builds at once the disk
+  cache filled the rest, some files were read from disk again, and the two CPUs were the
+  limit. So 2 GB holds one or two agents on small projects. A project whose own build or
+  tests need a gigabyte or more (a large Next.js or TypeScript app) needs 4 GB per agent or
+  more. With a FLUJO newer than 3.49.8, a tool server that has not been used for ten minutes
+  closes and starts again on its next use, so an idle worker holds about 250 MB.
+- **CPU:** a 2 GB machine on Fly has shared CPUs, which get a sixteenth of a core each once
+  their burst is spent. The tasks above used 20 to 130 CPU-seconds each. Limited to an
+  eighth of a core (two shared CPUs after their burst), FLUJO took about a minute to start
+  instead of seven seconds and the small-library task took 3.4 minutes instead of one,
+  without failing; a task with more CPU work slows down by up to sixteen times.
 - **Team:** with `flujo.teamConcurrency` an orchestrator gets the `swarm_team` flow, with one
   native gate for its subflows, and `flujo.specialists` can give it a role catalog. The others get `swarm_agent`. A turn ends, and a stop receipt
   is issued, only after every child conversation has ended too. Each conversation lists its
@@ -926,8 +952,11 @@ What a plan turns into:
   as `<machine id>.vm.<app>.internal`, so the worker runtime is unchanged.
 - **The host reaches the board on a loopback-only port** that Docker picks
   (`127.0.0.1`). No worker port is published, so nothing is open to the local network.
-- **`cpus` and `memoryMb` are limits for each container.** `region` and `cpuKind`
-  have no effect.
+- **`cpus` and `memoryMb` are limits for each container.** A container gets no
+  swap, as a Fly Machine has none, so a plan too big for its memory fails here
+  too instead of only slowing down. `region` and `cpuKind` have no effect: a
+  container's CPUs run at full speed, like a Fly shared CPU only while its burst
+  lasts.
 - **`diskGb` has no effect.** On Fly every machine gets its own disk of that size.
   A Docker volume is a folder on Docker's one shared disk, and Docker sets no
   size limit per volume: every machine can write until that shared disk is full.

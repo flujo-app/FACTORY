@@ -565,6 +565,17 @@ test('a driver owns its FLUJO process: it starts it, reports its version and end
   await exited;
 });
 
+test('a fresh FLUJO gets the tool servers of its unused default workspace switched off, though it sets them up after it answers', async () => {
+  const root = fresh();
+  const driver = new FlujoSessionDriver({ program: new FlujoProgram(await programOptions({ FAKE_FLUJO_LATE_DEFAULT_SERVERS: '1' })), stateDirectory: join(root, 'state'), modelRecord: () => flujoProviderModel(provider(), { key }), pollMs: 20 });
+  const exited = new Promise(resolve => driver.on('exit', resolve));
+  await driver.initialize();
+  const servers = await driver.client(null).servers();
+  assert.deepEqual(servers.map(server => [server.name, server.disabled]), [['bash', true], ['filesystem', true], ['flujo', true]]);
+  driver.close();
+  await exited;
+});
+
 test('evidence from a FLUJO worker holds its conversations and none of its keys', () => {
   const root = fresh(), space = join(root, 'workspaces', 'factory-thread', 'db');
   mkdirSync(join(space, 'conversations'), { recursive: true }); mkdirSync(join(space, 'conversation-logs')); mkdirSync(join(root, 'workspaces', 'factory-thread', 'mcp-servers'));
