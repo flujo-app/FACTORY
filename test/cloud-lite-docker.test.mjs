@@ -449,3 +449,29 @@ test('extra MCP servers: one on this computer is reached as host.docker.internal
   assert.match(loopback.outcome.message, /localhost is the container itself; reach an MCP server on this computer as http:\/\/host\.docker\.internal:<port>/);
   assert.equal(existsSync(join(loopback.directory, 'fleet.json')), false); assert.equal(loopback.docker.state.networks.size, 0);
 });
+
+test('a plan update replaces each container in place, workers first, and leaves a stopped one stopped until start', async () => {
+  const { docker, fleet, directory, result } = await deployed();
+  const { credentials } = JSON.parse(readFileSync(join(directory, 'credentials.json'), 'utf8'));
+  const before = docker.state.containers.map(value => value.Id);
+  await fleet.infrastructure.run(['machine', 'stop', result.machines[1].id, '--app', 'factory-docker-test']);
+  const updated = await fleet.updatePlan({ reasoningEffort: 'high' }, { bundlePath: join(directory, 'bundle.tgz'), pollMs: 1 });
+  assert.equal(updated.updated, 2); assert.equal(updated.reasoningEffort, 'high');
+  // The worker's container is made first, the board's last.
+  assert.deepEqual(docker.state.calls.filter(call => call.args[0] === 'create').slice(-2).map(call => call.args[call.args.indexOf('--name') + 1]),
+    ['factory-docker-test-m1', 'factory-docker-test-m0']);
+  const byName = () => [...docker.state.containers].sort((a, b) => a.Name.localeCompare(b.Name));
+  for (const [index, container] of byName().entries()) {
+    assert.equal(before.includes(container.Id), false);
+    assert.equal(container.Name, `/factory-docker-test-m${index}`);
+    assert.equal(container.Config.Labels['factory.docker.id'], result.machines[index].id);
+    assert.equal(container.Config.Labels['factory.plan'], updated.digest);
+    assert.deepEqual(container.Mounts, [{ Type: 'volume', Name: `factory-docker-test-factory_m${index}`, Destination: '/data' }]);
+    const settings = JSON.parse(Buffer.from(container.files.get('run/factory/secrets/FACTORY_CLOUD_BOOTSTRAP_B64').bytes.toString('utf8'), 'base64').toString('utf8'));
+    assert.equal(settings.plan.reasoningEffort, 'high'); assert.deepEqual(settings.credentials, credentials);
+    assert.equal(container.files.get('tmp/factory-sdk.tgz').bytes.toString(), 'sdk-bytes');
+  }
+  assert.deepEqual(byName().map(value => value.State.Status), ['running', 'created']);
+  await fleet.start({ attempt: 'after-plan-update' });
+  assert.deepEqual(byName().map(value => value.State.Status), ['running', 'running']);
+});

@@ -122,7 +122,7 @@ export function createDockerInfrastructure({ directory, command = 'docker', env 
   }
   const boardPort = config => Number(config?.env?.FACTORY_BOARD_PORT ?? BOARD_PORT);
 
-  async function createContainer({ app, name, id, config, files = [] }) {
+  async function createContainer({ app, name, id, config, files = [], launch = true }) {
     checked(name, /^[A-Za-z0-9][A-Za-z0-9_.-]{0,200}$/, 'machine name');
     checked(config?.image, IMAGE_NAME, 'image');
     const start = config.init?.exec ?? [...(config.init?.entrypoint ?? []), ...(config.init?.cmd ?? [])];
@@ -162,7 +162,7 @@ export function createDockerInfrastructure({ directory, command = 'docker', env 
         { path: 'run/factory/', mode: 0o700, folder: true }, { path: `${SECRETS_FOLDER}/`, mode: 0o700, folder: true },
         ...Object.entries(secrets).map(([key, value]) => ({ path: `${SECRETS_FOLDER}/${key}`, mode: 0o600, bytes: Buffer.from(value, 'utf8') })),
         ...files]) });
-      await docker(['start', name]);
+      if (launch) await docker(['start', name]);
     } catch (error) {
       // This call created the container, so this call may remove it again.
       await docker(['rm', '--force', '--volumes', name]).catch(() => {});
@@ -219,14 +219,15 @@ export function createDockerInfrastructure({ directory, command = 'docker', env 
       case 'machine stop': await docker(['stop', '-t', String(STOP_SECONDS), (await machine(app(), words[2])).container], { timeoutMs: (STOP_SECONDS + 60) * 1000 }); return '';
       case 'machine update': {
         // A container's settings are fixed, so an update is a new container with the same name, identity
-        // and volume. The old one is set aside first and only removed once the new one is running.
+        // and volume. The old one is set aside first and only removed once the new one is in place. With
+        // --skip-start (as on Fly) the new one is left stopped.
         const name = app(), target = await machine(name, words[2]);
         const config = JSON.parse(readFileSync(flag('--machine-config'), 'utf8'));
         const files = (flags['--file-local'] ?? []).map(pair => ({ path: pair.slice(0, pair.indexOf('=')).replace(/^\/+/, ''), mode: 0o644, bytes: readFileSync(pair.slice(pair.indexOf('=') + 1)) }));
         const running = target.state === 'started';
         if (running) await docker(['stop', '-t', String(STOP_SECONDS), target.container], { timeoutMs: (STOP_SECONDS + 60) * 1000 });
         await docker(['rename', target.container, `${target.name}.replaced-${randomBytes(4).toString('hex')}`]);
-        try { await createContainer({ app: name, name: target.name, id: target.id, config, files }); }
+        try { await createContainer({ app: name, name: target.name, id: target.id, config, files, launch: !flags['--skip-start'] }); }
         catch (error) {
           await docker(['rename', target.container, target.name]).catch(() => {});
           if (running) await docker(['start', target.container]).catch(() => {});

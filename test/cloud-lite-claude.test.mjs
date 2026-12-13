@@ -428,3 +428,28 @@ test('a fleet board accepts a move to another endpoint of the same model, and no
   assert.throws(() => new CloudLiteBoard(database, { plan: plan({ modelProvider: provider({ baseUrls: ['https://shared-pool.example.test/v1'], model: 'other-model' }) }), credentials }), /plan differs/);
   assert.throws(() => new CloudLiteBoard(database, { plan: plan({ modelProvider: moved.modelProvider, goal: 'Something else' }), credentials }), /plan differs/);
 });
+
+test('a fleet board takes a new reasoning effort and keeps its messages, credentials and sessions; nothing else changes it', () => {
+  const directory = fresh(); const database = join(directory, 'board.sqlite');
+  const first = plan({ reasoningEffort: 'high' }); const credentials = Object.fromEntries(agentInventory(first).map(agent => [agent.id, secret()]));
+  const session = '0123abcd-0000-4000-8000-000000000001';
+  let board = new CloudLiteBoard(database, { plan: first, credentials });
+  board.call(board.authenticate(credentials['m0-a0']), 'factory_message', { recipient: 'm0-a1', messageId: 'before-the-change', message: { work: 'task:keep' } });
+  board.registerSession('m0-a1', session);
+  board.close();
+  // A board restarted with its unchanged plan, as an older bundle restarts it, still takes it.
+  new CloudLiteBoard(database, { plan: plan({ reasoningEffort: 'high' }), credentials }).close();
+  const raised = plan({ reasoningEffort: 'xhigh' });
+  board = new CloudLiteBoard(database, { plan: raised, credentials });
+  try {
+    assert.equal(board.snapshot().plan.reasoningEffort, 'xhigh');
+    const worker = board.authenticate(credentials['m0-a1']);
+    assert.equal(board.inventory().find(agent => agent.id === 'm0-a1').session, session);
+    assert.deepEqual(board.call(worker, 'factory_inbox').messages.map(message => message.message_id), ['before-the-change']);
+  } finally { board.close(); }
+  // The order of a plan's settings does not make it another fleet.
+  new CloudLiteBoard(database, { plan: Object.fromEntries(Object.entries(raised).reverse()), credentials }).close();
+  for (const other of [{ goal: 'Something else' }, { agentsPerMachine: 3 }, { modelProvider: provider({ model: 'other-model' }) }, { workerProgram: 'codex', modelProvider: provider({ apis: ['responses'] }) }]) {
+    assert.throws(() => new CloudLiteBoard(database, { plan: plan({ reasoningEffort: 'xhigh', ...other }), credentials }), /plan differs/, JSON.stringify(other));
+  }
+});

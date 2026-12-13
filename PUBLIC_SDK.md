@@ -544,6 +544,38 @@ app), set `existingApp: true` in the plan. The fleet then never creates or destr
 only this run's own Machines (by run label and journal) and the volumes its journal created, and leaves everything
 else in the app alone.
 
+#### Changing a running fleet's reasoning effort or model endpoint
+
+Two plan settings can change while a fleet runs, without a new run: `reasoningEffort`, and
+`modelProvider` when the new one serves the same `model` (another address, a shared pool, more
+replicas, a new key). Everything else, including another model, needs a new run.
+
+```js
+await fleet.updatePlan({ reasoningEffort: 'xhigh' }, {
+  bundlePath: '/absolute/private/flujo-factory.tgz',
+  providerKey: await model.key(), deployKey: readOnlyDeployKey,
+});
+```
+
+- **Checked first.** Only these two settings, the same served model, and an effort the provider
+  lists in `efforts` (when it lists them): anything else is refused before anything is staged.
+- **Same fleet.** The run, its Machines and volumes, the board with its tasks and messages, every
+  credential and each agent's session stay. Neither setting is part of a fleet's identity
+  (`planIdentity`), so the board on m0 takes the new plan as the same fleet.
+- **Machines.** The new boot settings are staged, then each Machine is updated, one at a time:
+  the workers first and m0, which holds the board, last; each one runs again before the next
+  starts. A Machine that is stopped is updated and stays stopped (`--skip-start`), so `start()` later
+  brings it up with the new settings. A turn in progress on a Machine ends when it restarts; its agent
+  resumes its thread and the next turn uses the new effort.
+- **Keys.** Give the same keys as to `deploy` (`providerKey`, `deployKey` or `githubToken`,
+  `mcpSecrets`): the boot settings hold them, and the provider never gives them back.
+- **Bundle.** `bundlePath` is the SDK bundle the Machines run, or a newer one: then the same restart
+  is also a runtime update. The board must run a release with this change, so the first effort change
+  of an older fleet passes the newer bundle. An older board still takes its unchanged plan.
+- **Again.** An update that stopped part way (a Machine that did not come back within `timeoutMs`,
+  default 5 minutes, or a refused update) is finished by the same call with the same settings: Machines
+  that already have them are skipped. The same call on a finished update changes nothing.
+
 The coordinator lives on the first machine and retains the one authoritative
 FactoryControl database on its volume. Orchestrators can message other
 orchestrators and their own machine's agents; subagents can message only their
@@ -836,15 +868,19 @@ await fleet.command('m0-a1', { id: 'job-1', action: 'message', message: 'First j
   Machine *i* uses `baseUrls[i % n]`, so each machine keeps its prompt cache on one
   server. Codex offers no `apply_patch` tool to an unknown model, so ask agents to
   edit files with shell commands.
-- **Moving to another endpoint.** A running fleet may move to another endpoint that serves the
-  same `model` (a shared pool, more replicas, a new address or key): stage the new boot settings
-  and restart the machines. The board keeps its tasks, because the endpoint is not part of a fleet's
-  identity (`planIdentity`); any other plan change, including another `model`, is still refused.
   Claude Code gets the server root as `ANTHROPIC_BASE_URL`, the key as a bearer
   token, every model alias on the served model, the real context window and
   compaction point, and no telemetry or per-turn token reminder. That reminder
   would be an extra system message that templates move to the front of the
   prompt, which defeats the server's prompt cache.
+- **Moving to another endpoint.** A running fleet may move to another endpoint that serves the
+  same `model` (a shared pool, more replicas, a new address or key) with `fleet.updatePlan({ modelProvider })`;
+  see [Changing a running fleet's reasoning effort or model endpoint](#changing-a-running-fleets-reasoning-effort-or-model-endpoint).
+  The board keeps its tasks, because the endpoint is not part of a fleet's identity (`planIdentity`);
+  any other plan change, including another `model`, is still refused.
+- **`efforts`** (optional) lists the reasoning efforts the served model accepts, when it accepts only
+  some; `ModalSelfHostedModel` and `RunPodSelfHostedModel` fill it in from the profile. A plan whose
+  `reasoningEffort` is not in the list is refused (FLUJO workers send no effort, so theirs is not checked).
 - **`supervision: 'operator'`**: agents start idle. There is no automatic first
   turn, follow-up or wake; every turn comes from a durable
   `fleet.command(agent, { id, action: 'message' | 'stop' })`. The default,
@@ -947,7 +983,7 @@ qualification and those held FLUJO deliveries are not asserted.
 Fly. It needs Docker with Linux containers, no Fly account and no flujo-cloud.
 The plan, the worker programs (Codex, Claude Code, FLUJO), the logins, the shared
 board and every fleet action (`observe`, `command`, `stop`, `start`,
-`updateRuntime`, `quiesce`, `collect`, `supervise`, `retire`) are those of
+`updateRuntime`, `updatePlan`, `quiesce`, `collect`, `supervise`, `retire`) are those of
 `FactoryCloudLiteFleet`.
 
 ```js

@@ -52,6 +52,10 @@ export function validateModelProvider(provider) {
   for (const name of ['streamIdleTimeoutMs', 'requestTimeoutMs']) {
     if (provider[name] !== undefined && (!Number.isSafeInteger(provider[name]) || provider[name] < 1000)) throw new TypeError(`modelProvider.${name} must be at least 1000.`);
   }
+  // The reasoning efforts the served model accepts, when it accepts only some (null: not known).
+  if (provider.efforts != null && (!Array.isArray(provider.efforts) || !provider.efforts.length || provider.efforts.length > 16
+    || !provider.efforts.every(effort => typeof effort === 'string' && /^[a-z]{1,20}$/.test(effort))))
+    throw new TypeError('modelProvider.efforts must list the reasoning efforts the model accepts, for example ["low", "high", "xhigh"].');
   return provider;
 }
 

@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { validateCloudLitePlan, secret } from '../src/cloud-lite/protocol.mjs';
+import { validateCloudLitePlan, secret, hash, agentInventory } from '../src/cloud-lite/protocol.mjs';
+import { CloudLiteBoard } from '../src/cloud-lite/board.mjs';
 import { cloudLiteBootstrap } from '../src/cloud-lite/bootstrap.mjs';
 import { FactoryCloudLiteFleet } from '../src/cloud-lite/fleet.mjs';
 import { codexEnvironment, isStreamingDelta, nativeAgentConfig, providerConfigToml, runPrepareHook } from '../src/cloud-lite/runtime.mjs';
@@ -170,4 +171,141 @@ test('a Fly fleet refuses a model server on the deploying computer before anythi
     await assert.rejects(fleet.deploy({ ...plan(), modelProvider: { ...provider(), baseUrls: [url] } }, { image, providerKey: secret(), deployKey: fixtureDeployKey() }), /cannot be reached from Fly machines/);
     assert.equal(calls.length, 0); assert.equal(fleet.state, null);
   }
+});
+
+test('a plan keeps to the reasoning efforts its model lists', () => {
+  const listed = { ...provider(), efforts: ['low', 'high', 'xhigh'] };
+  assert.equal(plan({ modelProvider: listed, reasoningEffort: 'xhigh' }).reasoningEffort, 'xhigh');
+  // The default, medium, is not one of them: refused here instead of a 400 from the model on every turn.
+  assert.throws(() => plan({ modelProvider: listed }), /accepts the reasoning efforts low, high, xhigh; choose one of them instead of medium/);
+  assert.throws(() => plan({ modelProvider: listed, reasoningEffort: 'max' }), TypeError);
+  // FLUJO workers send no effort; a provider without a list takes any effort word, as before.
+  assert.equal(plan({ workerProgram: 'flujo', modelProvider: listed }).reasoningEffort, 'medium');
+  assert.equal(plan({ reasoningEffort: 'max' }).reasoningEffort, 'max');
+  assert.equal(plan({ modelProvider: { ...provider(), efforts: null } }).modelProvider.efforts, null);
+  for (const efforts of [[], 'high', ['High'], [7], Array(17).fill('low')]) assert.throws(() => plan({ modelProvider: { ...provider(), efforts } }), /modelProvider\.efforts/, JSON.stringify(efforts));
+  for (const reasoningEffort of ['', 'HIGH', 'x high', null, 3]) assert.throws(() => plan({ reasoningEffort }), /reasoningEffort must be/, JSON.stringify(reasoningEffort));
+});
+
+/**
+ * A Fly that keeps its machines (states and settings) and the staged secrets. A started machine that is updated
+ * replaces itself and reads as started again a moment later (after `replacing` lists), as on Fly.
+ */
+function fakeFly({ replacing = 1 } = {}) {
+  const state = { machines: [], staged: [], calls: [], updates: [], failUpdate: null, replacing };
+  const value = (args, name) => args[args.indexOf(name) + 1];
+  const run = async (args, options = {}) => {
+    state.calls.push(args);
+    const [noun, verb] = args;
+    if (noun === 'secrets') { state.staged.push(options.input); return ''; }
+    if (noun === 'volumes') return JSON.stringify({ id: `vol_${state.calls.filter(call => call[0] === 'volumes').length}` });
+    if (noun === 'machine' && verb === 'list') {
+      const listed = JSON.stringify(state.machines.map(({ settling, ...machine }) => machine));
+      for (const machine of state.machines) if (machine.state === 'replacing' && --machine.settling <= 0) machine.state = 'started';
+      return listed;
+    }
+    if (noun === 'machine' && verb === 'update') {
+      const machine = state.machines.find(item => item.id === args[2]);
+      const skipStart = args.includes('--skip-start');
+      state.updates.push({ id: machine.id, skipStart, othersReplacing: state.machines.filter(item => item.state === 'replacing').length,
+        files: args.flatMap((arg, index) => arg === '--file-local' ? [args[index + 1].split('=')[0]] : []) });
+      if (state.failUpdate?.(machine)) throw new Error('The provider refused this update.');
+      machine.config = JSON.parse(readFileSync(value(args, '--machine-config'), 'utf8'));
+      if (!skipStart) { machine.state = 'replacing'; machine.settling = state.replacing; }
+      return '';
+    }
+    return '';
+  };
+  const infrastructure = { run, buildMachineConfig: () => ({ init: { cmd: ['upstream-runtime'] }, services: [] }),
+    createMachine: async ({ name, config }) => { const { files, ...kept } = config; state.machines.push({ id: `machine${state.machines.length}`, name, state: 'started', config: structuredClone(kept) }); } };
+  return { state, infrastructure };
+}
+const settingsOf = input => JSON.parse(Buffer.from(input.trim().slice('FACTORY_CLOUD_BOOTSTRAP_B64='.length), 'base64').toString());
+
+async function deployedOnFly({ replacing } = {}) {
+  const fly = fakeFly({ replacing }); const directory = fresh(); const providerKey = secret(); const deployKey = fixtureDeployKey();
+  const bundlePath = join(directory, 'sdk.tgz'); writeFileSync(bundlePath, 'sdk-bytes');
+  const fleet = new FactoryCloudLiteFleet({ directory: join(directory, 'fleet'), infrastructure: fly.infrastructure });
+  const modelProvider = { ...provider(), efforts: ['low', 'high', 'xhigh'] };
+  const deployed = await fleet.deploy(plan({ modelProvider, reasoningEffort: 'high', machines: 3, agentsPerMachine: 2 }), { image, bundlePath, providerKey, deployKey });
+  return { fly, fleet, deployed, modelProvider, keys: { bundlePath, providerKey, deployKey } };
+}
+
+test('a running fleet moves to another reasoning effort without a new run: same machines, credentials and board', async () => {
+  const { fly, fleet, deployed, modelProvider, keys } = await deployedOnFly();
+  const credentialsFile = join(fleet.directory, 'credentials.json'), credentialsBefore = readFileSync(credentialsFile, 'utf8');
+  const { credentials, operatorToken } = JSON.parse(credentialsBefore);
+  const [m0, m1, m2] = deployed.machines.map(machine => machine.id);
+  fly.state.machines[1].state = 'stopped';
+  // Everything is checked before anything reaches the provider or the journal.
+  const sent = fly.state.calls.length;
+  await assert.rejects(fleet.updatePlan({ reasoningEffort: 'medium' }, keys), /accepts the reasoning efforts low, high, xhigh/);
+  await assert.rejects(fleet.updatePlan({ reasoningEffort: 'max' }, keys), /accepts the reasoning efforts/);
+  await assert.rejects(fleet.updatePlan({ goal: 'Another goal' }, keys), /change only its reasoningEffort and modelProvider; goal needs a new run/);
+  await assert.rejects(fleet.updatePlan({ reasoningEffort: 'xhigh', machines: 4 }, keys), /machines needs a new run/);
+  await assert.rejects(fleet.updatePlan({ modelProvider: { ...modelProvider, model: 'other-model' } }, keys), /keeps its served model/);
+  await assert.rejects(fleet.updatePlan({ modelProvider: undefined }, keys), /keeps its served model/);
+  await assert.rejects(fleet.updatePlan({}, keys), /Name the settings to change/);
+  await assert.rejects(fleet.updatePlan({ reasoningEffort: 'xhigh' }, { ...keys, providerKey: undefined }), /needs its API key/);
+  await assert.rejects(fleet.updatePlan({ reasoningEffort: 'xhigh' }, { ...keys, bundlePath: undefined }), /absolute SDK tarball/);
+  assert.equal(fly.state.calls.length, sent, 'nothing reached the provider');
+  const journal = JSON.parse(readFileSync(join(fleet.directory, 'fleet.json'), 'utf8'));
+  assert.equal(journal.plan.reasoningEffort, 'high'); assert.equal(journal.planUpdate, undefined);
+
+  const events = []; fleet.onEvent = event => events.push(event.type);
+  const result = await fleet.updatePlan({ reasoningEffort: 'xhigh' }, { ...keys, pollMs: 1 });
+  assert.deepEqual(result, { updated: 3, digest: hash(fleet.state.plan), bundleSha256: hash('sdk-bytes'), reasoningEffort: 'xhigh' });
+  const staged = settingsOf(fly.state.staged.at(-1));
+  assert.equal(staged.plan.reasoningEffort, 'xhigh');
+  assert.deepEqual(staged.credentials, credentials); assert.equal(staged.operatorToken, operatorToken);
+  assert.equal(staged.providerKey, keys.providerKey); assert.equal(staged.deployKey, keys.deployKey); assert.deepEqual(staged.initialAuth, {});
+  // Workers first and the board's machine last, each running again before the next; the stopped worker stays stopped.
+  assert.deepEqual(fly.state.updates.map(update => [update.id, update.skipStart, update.othersReplacing]), [[m1, true, 0], [m2, false, 0], [m0, false, 0]]);
+  assert.deepEqual(fly.state.updates[0].files, ['/tmp/factory-sdk.tgz', '/opt/factory-bootstrap.sh']);
+  assert.deepEqual(fly.state.machines.map(machine => machine.state), ['started', 'stopped', 'started']);
+  // Same run, machines, volumes and credentials.
+  assert.deepEqual(fleet.state.machines, deployed.machines);
+  assert.equal(readFileSync(credentialsFile, 'utf8'), credentialsBefore);
+  for (const [index, machine] of fly.state.machines.entries()) {
+    assert.equal(machine.config.metadata['factory.run'], 'provider-test'); assert.equal(machine.config.metadata['factory.machine'], `m${index}`);
+    assert.equal(machine.config.metadata['factory.plan'], result.digest); assert.deepEqual(machine.config.mounts, [{ volume: deployed.machines[index].volumeId, path: '/data' }]);
+  }
+  assert.equal(fleet.state.plan.runId, 'provider-test'); assert.equal(fleet.state.status, 'provisioned'); assert.ok(fleet.state.planUpdate.completedAt);
+  assert.deepEqual(events.filter(type => type.startsWith('plan.')), ['plan.update_started', 'plan.staged', 'plan.machine_updated', 'plan.machine_updated', 'plan.machine_updated', 'plan.updated']);
+  // The board on m0 takes the staged plan as the same fleet, with its credentials.
+  const database = join(fresh(), 'board.sqlite');
+  new CloudLiteBoard(database, { plan: deployed.plan, credentials }).close();
+  const board = new CloudLiteBoard(database, { plan: staged.plan, credentials });
+  try { assert.equal(board.snapshot().plan.reasoningEffort, 'xhigh'); assert.equal(board.authenticate(credentials['m2-a1']).id, 'm2-a1'); } finally { board.close(); }
+  // The same call again changes nothing; another endpoint of the same model is the same kind of change.
+  const calls = fly.state.calls.length;
+  assert.equal((await fleet.updatePlan({ reasoningEffort: 'xhigh' }, keys)).unchanged, true);
+  assert.equal(fly.state.calls.length, calls);
+  const moved = await fleet.updatePlan({ modelProvider: { ...modelProvider, baseUrls: ['https://shared-pool.example.test/v1'] } }, { ...keys, pollMs: 1 });
+  assert.equal(moved.updated, 3);
+  assert.deepEqual(settingsOf(fly.state.staged.at(-1)).plan.modelProvider.baseUrls, ['https://shared-pool.example.test/v1']);
+  assert.equal(settingsOf(fly.state.staged.at(-1)).plan.reasoningEffort, 'xhigh');
+  assert.equal(JSON.stringify(JSON.parse(readFileSync(join(fleet.directory, 'fleet.json'), 'utf8'))).includes(keys.providerKey), false);
+});
+
+test('a plan update that stops part way is finished by calling it again', async () => {
+  const { fly, fleet, deployed, keys } = await deployedOnFly({ replacing: Infinity });
+  const [m0, m1, m2] = deployed.machines.map(machine => machine.id);
+  // m1 does not come back in time: the update stops there and says what to do.
+  await assert.rejects(fleet.updatePlan({ reasoningEffort: 'xhigh' }, { ...keys, timeoutMs: 1000, pollMs: 50 }), /did not run again within 1 seconds.*call updatePlan again/);
+  assert.equal(fleet.state.plan.reasoningEffort, 'xhigh'); assert.equal(fleet.state.planUpdate.completedAt, undefined);
+  assert.deepEqual(fly.state.updates.map(update => update.id), [m1]);
+  for (const machine of fly.state.machines) machine.state = 'started';
+  fly.state.replacing = 1;
+  // The provider refuses the board machine's update once.
+  fly.state.failUpdate = machine => machine.id === m0 && !fly.state.failedOnce && (fly.state.failedOnce = true);
+  await assert.rejects(fleet.updatePlan({ reasoningEffort: 'xhigh' }, { ...keys, timeoutMs: 5000, pollMs: 1 }), /refused this update/);
+  assert.deepEqual(fly.state.updates.map(update => update.id), [m1, m2, m0]);
+  const result = await fleet.updatePlan({ reasoningEffort: 'xhigh' }, { ...keys, timeoutMs: 5000, pollMs: 1 });
+  // Only the machine still on the old settings is updated; the settings are staged again each time.
+  assert.equal(result.updated, 1);
+  assert.deepEqual(fly.state.updates.map(update => update.id), [m1, m2, m0, m0]);
+  assert.equal(fly.state.staged.length, 4);
+  assert.ok(fleet.state.planUpdate.completedAt);
+  assert.ok(fly.state.machines.every(machine => machine.config.metadata['factory.plan'] === result.digest));
 });
