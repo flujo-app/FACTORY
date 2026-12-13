@@ -183,6 +183,17 @@ test('the no-progress limit counts turns without a hand-in, a new child task or 
   assert.equal(intro.limitState.idleTurns, 0, 'the new owner starts with a clean count');
   assert.equal(intro.checklist.summary, '1 of 3 done', 'the checklist stays with the task');
   assert.deepEqual(w.recordTurn('b1', { turnId: 't7' }).counted, [], 'the old owner no longer counts for it');
+
+  // While the whole factory is paused nobody can make progress: neither turns nor time count against a task.
+  f.task('outro', 'b2', { maxIdleTurns: 1, maxTaskMinutes: 5 });
+  w.control.pause();
+  assert.deepEqual(w.recordTurn('b2', { turnId: 'p1' }).counted, []);
+  f.later(10);
+  assert.deepEqual(w.enforceLimits().released, []);
+  w.control.resume();
+  assert.equal(w.getTask('outro').limitState.dueAt, f.now() + 5 * MINUTE, 'the time limit counts from the resume');
+  assert.deepEqual(w.enforceLimits().released, []);
+  assert.deepEqual(moved(w.recordTurn('b2', { turnId: 'p2' }).released), [['outro', 'no-progress', 'b2', 'lead']]);
 });
 
 test('a lead whose job waits for its child tasks is not idle; once it can put them together, its turns count', t => {

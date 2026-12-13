@@ -56,8 +56,8 @@ without them keeps exactly the record and behavior it always had.
 * `maxTaskMinutes`: a time limit. A task with no accepted hand-in this many minutes
   after it was given to its owner is taken from that owner. The clock starts when
   the task could start (a task waiting for a dependency starts once the dependency is
-  accepted), starts again when a paused task is resumed and when the task moves to a
-  new owner, and runs while the owner's child tasks are open. A hand-in waiting for
+  accepted), starts again when a paused task (or the whole factory) is resumed and
+  when the task moves to a new owner, and runs while the owner's child tasks are open. A hand-in waiting for
   its review is never taken away; if it comes back rejected after the limit, the
   task is released then.
 * `maxIdleTurns`: a no-progress limit. After this many turns of its owner in a row
@@ -66,7 +66,7 @@ without them keeps exactly the record and behavior it always had.
   taken from its owner. A turn counts only while the task waits on its owner (not
   while a lead waits for its child tasks), and a turn in which the owner made
   progress on any of its tasks does not count, so working through tasks one after
-  another is not idleness.
+  another is not idleness. Turns while the whole factory is paused do not count.
 * `releaseTo`: where a task a limit stops goes. `'lead'` (the default) gives it to
   the owner's team lead; a lead's own task, or one its lead already had, goes to the
   supervisor. `'supervisor'` pauses it until the supervisor decides. A list of agent

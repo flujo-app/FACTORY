@@ -114,7 +114,7 @@ export class FactoryWorkflow {
     const owner = parse(this.db.prepare('SELECT body FROM workflow_owners WHERE task=?').get(taskId));
     const limit = hasLimits(spec) ? this.#limitState(taskId, false) : null;
     return { ...spec, ...(owner ? { assignee: owner.assignee, reviewerId: owner.reviewerId, releases: owner.releases } : {}), ...(progress ? { checklist: progress } : {}),
-      ...(limit ? { limitState: { since: limit.since, idleTurns: limit.idleTurns, ...(spec.maxTaskMinutes ? { dueAt: limit.since + spec.maxTaskMinutes * 60000 } : {}) } } : {}),
+      ...(limit ? { limitState: { since: this.#since(limit), idleTurns: limit.idleTurns, ...(spec.maxTaskMinutes ? { dueAt: this.#since(limit) + spec.maxTaskMinutes * 60000 } : {}) } } : {}),
       status, coreStatus: core.status, candidate, review, verifications, waitingFor, paused: Boolean(row.paused),
       lease: core.status === 'running' ? { owner: core.owner, epoch: core.epoch, expires: core.expires, controlEpoch: core.control_epoch } : null };
   }
@@ -319,7 +319,8 @@ export class FactoryWorkflow {
     id(agentId);
     if (turnId !== undefined && turnId !== null && (typeof turnId !== 'string' || !turnId || turnId.length > 200)) throw new TypeError('turnId is a short text that names the turn.');
     const none = { agentId, counted: [], released: [] };
-    if (!this.#limitsInUse() || !this.db.prepare("SELECT 1 FROM cells WHERE id=? AND status='ready'").get(agentId)) return none;
+    // A paused factory waits as a whole: no agent can make progress then, so its turns do not count.
+    if (!this.#limitsInUse() || !this.db.prepare("SELECT 1 FROM cells WHERE id=? AND status='ready'").get(agentId) || this.control.control().status !== 'active') return none;
     return this.control.transaction(() => {
       const state = this.#turnState(agentId);
       if (turnId && state.recent.includes(turnId)) return { ...none, duplicate: true };
@@ -348,14 +349,14 @@ export class FactoryWorkflow {
   enforceLimits({ now = this.clock() } = {}) {
     if (!Number.isSafeInteger(now)) throw new TypeError('now is a time in milliseconds.');
     const due = this.db.prepare('SELECT s.task, s.body AS state, w.body AS spec FROM workflow_limit_state s JOIN workflow_tasks w ON w.id=s.task').all()
-      .filter(row => { const minutes = JSON.parse(row.spec).maxTaskMinutes; return minutes && JSON.parse(row.state).since + minutes * 60000 <= now; });
+      .filter(row => { const minutes = JSON.parse(row.spec).maxTaskMinutes; return minutes && this.#since(JSON.parse(row.state)) + minutes * 60000 <= now; });
     // A paused factory waits as a whole: nothing is released while it is paused.
     if (!due.length || this.control.control().status !== 'active') return { released: [] };
     return this.control.transaction(() => {
       const released = [];
       for (const { task: taskId } of due) {
         const task = this.getTask(taskId), limit = this.#limitState(taskId);
-        if (!['ready', 'running', 'revision_required'].includes(task.status) || limit.since + task.maxTaskMinutes * 60000 > now) continue;
+        if (!['ready', 'running', 'revision_required'].includes(task.status) || this.#since(limit) + task.maxTaskMinutes * 60000 > now) continue;
         released.push(this.#release(task, 'time-limit', `no accepted hand-in ${minutesInWords(task.maxTaskMinutes)} after it was given to ${task.assignee}`, now));
       }
       return { released };
@@ -398,6 +399,11 @@ export class FactoryWorkflow {
   #notOwner(task, actor, text) {
     const release = (task.releases ?? []).findLast(item => item.from === actor);
     return release ? `${task.taskId} was taken from you: ${release.reason}. It belongs to ${release.to === 'supervisor' ? 'the supervisor' : release.to} now.` : text;
+  }
+  /** When a task's clock started: given to its owner, able to start, resumed, or the whole factory resumed, whichever came last. */
+  #since(limit) {
+    const resumed = this.db.prepare("SELECT max(observed) AS at FROM events WHERE type='resumed' AND subject='root'").get().at ?? 0;
+    return Math.max(limit.since, resumed);
   }
   #limitsInUse() { return Boolean(this.db.prepare('SELECT 1 FROM workflow_limit_state LIMIT 1').get()); }
   #limitState(taskId, create = true) {
