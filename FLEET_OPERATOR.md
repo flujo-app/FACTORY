@@ -103,6 +103,35 @@ the finished job when that operator runs the fleet.
 - `operator/feed.jsonl`: one JSON line per thing that happened (`{at, type, text, ...}`), `text` in plain words.
   `factory-herdr fleet <fleet folder>` prints these lines in its own pane, next to one pane per agent.
 
+### On a screen: the fleet view
+
+`readFleetView(fleetFolder, { fleetId })` (`factory operator view <fleet folder> --id <name>`) turns the files above,
+plus the fleet's last board observation (`observation.json`) and its trace (`traces.jsonl`), into what a screen
+shows, in the shape of a FLUJO Ultrateam card:
+
+- `state`: `working` (a machine is up), `starting`, `resting` (every machine stopped; the operator waits for work),
+  `retired`, or `not-reporting` (no operator round in the last three intervals, at least 5 minutes);
+- the fleet (app, run, size, model, effort, goal), the operator (reporting, last round, problems, running job),
+  the intake (waiting, in progress, by status) and every machine (state, bundle, restarts, failing, parked);
+- `members`: every agent with its machine, role (`lead` = the machine's orchestrator, `reviewer` = an agent named
+  as reviewer on the board, else `builder`), state (`working`, `waiting`, `starting`, `broken`, or `asleep` while its
+  machine is stopped), the task it works on and its own last note;
+- `board`: tasks per column (`todo`, `doing`, `review`, `done`), every open task and the 20 latest accepted ones,
+  each with its checklist ("2 of 5 done") and hand-in round. While the fleet rests, the board is the one seen last
+  (`boardSeenAt`);
+- `messages`: the latest messages the agents delivered to each other (`factory_message` calls that succeeded), read
+  from the end of the trace and then only from what it gained since;
+- `feed`: the operator's latest feed lines.
+
+It holds no keys, tokens, prompts or model addresses, and never calls the machines.
+
+`factory operator present --fleet <name>=<fleet folder> [--fleet ...] [--token-file <file>] [--port 4344]` serves
+these views read-only on 127.0.0.1, under the same rules as the presentation server
+([BRAIN_ONLINE_INTEGRATION.md](BRAIN_ONLINE_INTEGRATION.md)): a bearer viewer token (from the private file, or
+`FACTORY_VIEWER_TOKEN`), `GET /v1/fleets` (every fleet; one whose files cannot be read is listed with
+`state: "unavailable"`) and `GET /v1/fleets/<name>`, nothing else. One server can show several fleets, each run by its
+own operator. FLUJO's Waves FACTORY view reads it through `FACTORY_FLEETS_URL` and `FACTORY_FLEETS_TOKEN`.
+
 ## Settings
 
 `intervalMs` (60000), `maxRestarts` (3) and `restartWindowMinutes` (60), `retryMinutes` (5), `maxAttempts` (3),
