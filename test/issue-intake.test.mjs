@@ -462,3 +462,53 @@ test('gitWorkspace: a real clone; hand-in files never reach the commit, a hand-i
     assert.equal(git(clone, 'worktree', 'list').trim().split('\n').length, 1, 'every worktree removed again');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+/* ---------------- task actions from the fleet's controls (FACTORY#160) ---------------- */
+test('cancel-task: the piece stops, waits for a person, and its label coming back hands it over again', async () => {
+  const { intake, board, github, tick } = rig({ issues: [{ number: 21, title: 'Lantern', body: 'x' }] });
+  await tick();
+  assert.equal(intake.records['21'].status, 'assigned');
+  const text = await intake.cancelTask('velita-21', { by: 'mario' });
+  assert.match(text, /velita-21 \(#21\) is cancelled by mario/);
+  assert.deepEqual([intake.records['21'].status, intake.records['21'].cancelledBy], ['handed-back', 'mario']);
+  assert.ok(github.comments.some(([n, body]) => n === 21 && /cancelled by mario/.test(body)));
+  await tick();
+  assert.ok(board.paused.includes('velita-21'), 'its board task is paused once the board is up');
+  assert.equal(intake.records['21'].status, 'handed-back', 'not handed out again');
+  assert.equal(github.issues.get(21).labels.includes('swarm'), false, 'the label comes off');
+  await assert.rejects(intake.cancelTask('velita-21'), /already ended/);
+  await assert.rejects(intake.cancelTask('velita-999'), /not a piece this intake handed out/);
+  // Sent round again with a fresh team: the label comes back and another team takes it as a new try.
+  const first = intake.records['21'].team;
+  assert.match(await intake.retryTask('velita-21', { freshTeam: true, by: 'mario' }), /goes round again by mario with a fresh team/);
+  assert.ok(github.issues.get(21).labels.includes('swarm'));
+  await tick();
+  const again = intake.records['21'];
+  assert.deepEqual([again.status, again.taskId], ['assigned', 'velita-21-a2']);
+  assert.notEqual(again.team, first);
+});
+
+test('retry-task closes an open PR of the piece and starts a new try; finished pieces are not retried', async () => {
+  const { intake, board, github, tick } = rig({ issues: [{ number: 22, title: 'Tide', body: 'x' }, { number: 23, title: 'Moon', body: 'x' }] });
+  await tick();
+  github.checksResult = { wait: true };
+  board.accept('velita-22', { 'SWARM.patch': patchOf('src/t.mjs', 'test/t.test.mjs') });
+  await tick();
+  const pr = intake.records['22'].pr;
+  assert.equal(intake.records['22'].status, 'ci');
+  await intake.retryTask('velita-22', { by: 'mario' });
+  assert.equal(github.prs.get(pr).state, 'CLOSED');
+  assert.deepEqual([intake.records['22'].status, intake.records['22'].pr, intake.records['22'].previousPrs], ['requeued', null, [pr]]);
+  await tick();
+  assert.equal(intake.records['22'].taskId, 'velita-22-a2');
+  assert.ok(board.paused.includes('velita-22'), 'the old board task is paused');
+  // A busy intake (in its round) refuses for now; the operator tries again next round.
+  intake.busy = true;
+  await assert.rejects(intake.retryTask('velita-23'), error => error.busy === true);
+  intake.busy = false;
+  github.checksResult = { ok: true };
+  board.accept('velita-23', { 'SWARM.patch': patchOf('src/m.mjs', 'test/m.test.mjs') });
+  await tick(); await tick();
+  assert.equal(intake.records['23'].status, 'merged');
+  await assert.rejects(intake.retryTask('velita-23'), /is finished \(merged\)/);
+});

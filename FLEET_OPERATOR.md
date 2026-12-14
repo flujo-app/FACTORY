@@ -6,8 +6,9 @@ call (or nothing at all).
 
 What the operator does, every round (default: once a minute):
 
-1. **Takes requests.** Rollouts, resizes and the rest are requests. A request filed from any process (the app,
-   the CLI, a person) waits in the operator's folder until the running operator takes it.
+1. **Takes requests.** Rollouts, resizes, a pause and the rest are requests. A request filed from any process (the
+   app, the CLI, a person, the control door below) waits in the operator's folder until the running operator takes it.
+   This goes on while the fleet is paused.
 2. **Looks after the machines.** A machine that stopped on its own (Fly's restart policy for fleet machines is
    `no`) is started again. Since FACTORY#135 a runtime that cannot resume one agent's session starts that agent
    fresh instead of stopping, so a start usually holds. A machine that stops again and again (by default the
@@ -19,6 +20,9 @@ What the operator does, every round (default: once a minute):
    only waits while a rollout restarts m0; nothing else pauses it. When the board cannot be read, the intake still
    does its GitHub side (duplicate PRs, labels).
 5. **Writes one status** (`operator/status.json`) and adds what happened to the feed (`operator/feed.jsonl`).
+
+A paused fleet does light rounds: requests (1), the machines' states without starting any (2) and the status (5),
+with the board as last seen. See *Pause and resume*.
 
 One fleet has one operator: it holds a lock file in the fleet folder, and a second one refuses to start.
 
@@ -33,6 +37,15 @@ One fleet has one operator: it holds a lock file in the fleet folder, and a seco
 | Fewer machines | `resize({ machines })` | the highest machines are parked: see below |
 | A failing machine is fixed | `clear('m3')` | it is looked after again |
 | Hold new work | `pause-intake` / `resume-intake` requests | the intake skips its rounds |
+| Pause the whole fleet | `pause({ why })` / `pause` request | stops every machine once no job runs; light rounds go on |
+| Go on after a pause | `resume()` / `resume` request | starts the machines again; waiting jobs run |
+| A new goal | `setGoal({ text })` / `set-goal` request | every team lead is told, once |
+| What comes first | `setPriority({ issues })` / `set-priority` request | the intake hands out these issues first |
+| Stop one piece | `cancel-task { taskId }` request | the intake pauses it; it waits for a person |
+| Try one piece again | `retry-task { taskId, freshTeam }` request | the intake sends it round as a new try |
+
+Every request may name who sends it (`by`, one line of up to 80 characters); it is kept with the request and on
+every feed line the request causes.
 
 Both kinds of rollout go through every machine one at a time, workers first and m0 last. A machine counts as done
 only when its running runtime shows the new settings (read on the machine, not only Fly's metadata); a machine
@@ -52,6 +65,76 @@ team's pieces are done, or after `drainMinutes` (120) at the latest; its volume 
 
 After a rollout or resize the operator writes the fleet's plan to `planFile`, when given, so the app's copy of the
 plan still matches the fleet (`deploy()` compares plans exactly).
+
+## Pause and resume
+
+`pause { why }` stops the fleet on purpose: a person at night, or an app's money guard when credit runs out (it files
+the same request, with its reason). The operator lets a running rollout or resize finish, then stops every machine
+(`fleet.stop()`, m0 last); volumes, sessions and the board stay. While paused:
+
+- the operator keeps doing light rounds, so its status stays fresh with `state: "paused"` and
+  `paused: { since, why, by, stopped, resuming }`, and the fleet view shows **paused** with the reason (not
+  "not reporting", which stays for an operator that really stopped writing);
+- requests are still taken: a rollout or resize filed now is queued and runs after the resume; goal, priority and
+  task actions take effect at once;
+- the health check starts nothing and the intake does no rounds.
+
+`resume` starts every machine again (`fleet.start()`); a parked machine that came up with them stops again once its
+team has no work. A pause or a resume that fails (the provider refused a call) is tried again in the next round and
+shown as a problem until it works. This replaces app-side pause files: an app that had one files `pause` instead.
+
+## Goal and priority
+
+`set-goal { text }` gives the fleet a new goal. The fleet's `plan.goal` in its journal is part of the run's identity
+(the board checks it when m0 restarts), so it is not rewritten: the operator keeps the new goal in its own state,
+shows it as the fleet's goal in the status and the view, and tells every team lead (`mN-a0`) once, as a board message,
+the next time the board can be read (parked teams when they work again).
+
+`set-priority { issues: [n, ...] }` sets the issues the intake hands out first, in that order, before the app's own
+`priority`/`order`; `[]` clears it. It is saved in the operator's state in the fleet folder, not in app code. Which
+issues the fleet works on at all stays a GitHub label (the view's `controls.addWork` names it).
+
+## Task actions
+
+`cancel-task { taskId }` and `retry-task { taskId, freshTeam }` go to the issue intake
+([ISSUE_INTAKE.md](ISSUE_INTAKE.md)) between its rounds. A cancelled piece's board task is paused, an open PR of it
+is closed, and the piece waits for a person (putting the label back on its issue hands it over again). A retried piece
+goes round again as a new try; with `freshTeam: true` a team that has not tried it takes it. `taskId` is the board
+task (`velita-412`, `velita-412-a2`) or the piece's key. A piece the intake does not know, or one already finished, is
+refused with the reason. The status lists the pieces that can be acted on (`intake.pieces`).
+
+## The control door
+
+`factory operator present ... --control-token-file <file>` turns the fleet view server into the fleets' control door.
+The control token is its own token (32 to 256 letters, digits, `_` or `-`, from a private file checked like the viewer
+token's), never the viewer token. With it:
+
+- `POST /v1/fleets/<name>/requests` (control token only; the viewer token gets 403 `CONTROL_TOKEN_REQUIRED`), body
+  `application/json`, at most 16 KB: `{ kind, by, requestId?, ...fields }`. Only these kinds and fields:
+
+  | kind | fields |
+  |---|---|
+  | `pause` | `why` (1 to 300 characters) |
+  | `resume`, `pause-intake`, `resume-intake` | none |
+  | `resize` | `machines` (whole number ≥ 1) |
+  | `rollout` | `reasoningEffort` (one the model lists in `efforts`) and/or `endpoints` (1 to 8 https addresses of the same served model) |
+  | `clear` | `machine` (`m3`) |
+  | `set-goal` | `text` (1 to 4000 characters) |
+  | `set-priority` | `issues` (up to 500 different issue numbers; `[]` clears) |
+  | `cancel-task` | `taskId` |
+  | `retry-task` | `taskId`, `freshTeam` (true or false, optional) |
+
+  `by` (who sends it) is required. Any other kind (`UNKNOWN_KIND`), any other field (`UNKNOWN_FIELD`), a missing one
+  (`MISSING_FIELD`) or a wrong value (`INVALID_FIELD`, with the reason) is refused with 400 and nothing is filed. A new
+  SDK bundle is a file on the operator's computer, so a bundle rollout stays with the CLI. The answer is 202 with
+  `request: { id, kind, by, requestedAt, status: "waiting", text }`. Sending the same `requestId` again answers 200 with
+  the first request and files nothing.
+- `GET /v1/fleets/<name>/requests/<id>` (either token): where that request stands, `status` one of `waiting` (filed,
+  not taken yet), `queued`, `running`, `retry`, `done`, `failed` or `refused`, with `text` in plain words. The
+  operator remembers the last 200 requests.
+
+`/v1/fleets` then says `capabilities: { fleets: true, commands: true, requests: [...] }`. Everything else stays as
+without the door: 127.0.0.1 only, bearer tokens, no query strings.
 
 ## Setting it up
 
@@ -86,6 +169,12 @@ factory operator rollout <fleet folder> --bundle /home/app/flujo-factory.tgz --e
 factory operator rollout <fleet folder> --endpoint https://pool.example/v1
 factory operator resize <fleet folder> --machines 25
 factory operator clear <fleet folder> --machine m3
+factory operator pause <fleet folder> --why "RunPod credit is used up" --by "money guard"
+factory operator resume <fleet folder>
+factory operator set-goal <fleet folder> --text "..."
+factory operator set-priority <fleet folder> --issues 412,7      (--issues none clears it)
+factory operator cancel-task <fleet folder> --task velita-412
+factory operator retry-task <fleet folder> --task velita-412 --fresh-team
 factory operator status <fleet folder> [--json]
 ```
 
@@ -109,8 +198,9 @@ the finished job when that operator runs the fleet.
 plus the fleet's last board observation (`observation.json`) and its trace (`traces.jsonl`), into what a screen
 shows, in the shape of a FLUJO Ultrateam card:
 
-- `state`: `working` (a machine is up), `starting`, `resting` (every machine stopped; the operator waits for work),
-  `retired`, or `not-reporting` (no operator round in the last three intervals, at least 5 minutes);
+- `state`: `paused` (on purpose; `paused` says since when, why and by whom), `working` (a machine is up), `starting`,
+  `resting` (every machine stopped; the operator waits for work), `retired`, or `not-reporting` (no operator round in
+  the last three intervals, at least 5 minutes);
 - the fleet (app, run, size, model, effort, goal), the operator (reporting, last round, problems, running job),
   the intake (waiting, in progress, by status) and every machine (state, bundle, restarts, failing, parked);
 - `members`: every agent with its machine, role (`lead` = the machine's orchestrator, `reviewer` = an agent named
@@ -121,16 +211,22 @@ shows, in the shape of a FLUJO Ultrateam card:
   (`boardSeenAt`);
 - `messages`: the latest messages the agents delivered to each other (`factory_message` calls that succeeded), read
   from the end of the trace and then only from what it gained since;
-- `feed`: the operator's latest feed lines.
+- `feed`: the operator's latest feed lines (with `by` where a request caused them);
+- `controls`: one entry per kind of the control door, `{ available, why }`: what can be changed right now and, if not,
+  why not ("A rollout is running", "The fleet is paused: resume it first"), with what a screen needs to offer it (the
+  efforts the model takes, the failing machines to clear, the task ids that can be cancelled or retried, the current
+  priority); `addWork` names the GitHub label that hands an issue to the fleet. Board tasks that are intake pieces
+  carry their `issue`.
 
 It holds no keys, tokens, prompts or model addresses, and never calls the machines.
 
-`factory operator present --fleet <name>=<fleet folder> [--fleet ...] [--token-file <file>] [--port 4344]` serves
-these views read-only on 127.0.0.1, under the same rules as the presentation server
+`factory operator present --fleet <name>=<fleet folder> [--fleet ...] [--token-file <file>] [--control-token-file <file>] [--port 4344]` serves
+these views on 127.0.0.1 (read-only unless a control token is given), under the same rules as the presentation server
 ([BRAIN_ONLINE_INTEGRATION.md](BRAIN_ONLINE_INTEGRATION.md)): a bearer viewer token (from the private file, or
 `FACTORY_VIEWER_TOKEN`), `GET /v1/fleets` (every fleet; one whose files cannot be read is listed with
-`state: "unavailable"`) and `GET /v1/fleets/<name>`, nothing else. One server can show several fleets, each run by its
-own operator. FLUJO's Waves FACTORY view reads it through `FACTORY_FLEETS_URL` and `FACTORY_FLEETS_TOKEN`.
+`state: "unavailable"`) and `GET /v1/fleets/<name>`, nothing else (with a control token, also the control door above). One server can show several
+fleets, each run by its own operator. FLUJO's Waves FACTORY view reads it through `FACTORY_FLEETS_URL` and
+`FACTORY_FLEETS_TOKEN`.
 
 ## Settings
 
@@ -142,4 +238,5 @@ own operator. FLUJO's Waves FACTORY view reads it through `FACTORY_FLEETS_URL` a
 
 It runs Fly cloud-lite fleets (`FactoryCloudLiteFleet`); Docker and Sprites fleets keep their own calls. It does
 not change a plan beyond the reasoning effort, the model endpoint and the number of machines: anything else is a
-new run. It does not stop or retire the fleet; `fleet.stop()` and `verifiedShutdown()` stay with the app.
+new run. It pauses and resumes the fleet, but does not retire it or shut it down for good; `verifiedShutdown()` and
+`retire()` stay with the app.

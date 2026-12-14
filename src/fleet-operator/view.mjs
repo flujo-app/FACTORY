@@ -100,13 +100,47 @@ function roleOf(agent, reviewers) {
   return reviewers.has(agent.id) ? 'reviewer' : 'builder';
 }
 
-/** Overall: working (a machine is up), resting (all down, the operator watches for work), or not reporting. */
-function fleetState({ machines, operatorFresh, journal }) {
+/** Overall: paused (on purpose), working (a machine is up), resting (all down, the operator watches for work), or not reporting. */
+function fleetState({ machines, operatorFresh, journal, status }) {
   if (!operatorFresh) return 'not-reporting';
+  if (status?.paused) return 'paused';
   if (machines.some(machine => machine.state === 'started')) return 'working';
   if (machines.some(machine => ['starting', 'created', 'replacing'].includes(machine.state))) return 'starting';
   if (journal?.status === 'retired') return 'retired';
   return 'resting';
+}
+
+/**
+ * What a person can change on this fleet right now, one entry per request kind of the control door
+ * (`present --control-token-file`): `{ available, why }`, `why` saying in plain words why not (or what to know).
+ */
+function controlsOf({ journal, status, plan, operatorFresh, machines }) {
+  const no = why => ({ available: false, why }), yes = (extra = {}) => ({ available: true, ...extra });
+  const kinds = ['pause', 'resume', 'rollout', 'resize', 'clear', 'pause-intake', 'resume-intake', 'set-goal', 'set-priority', 'cancel-task', 'retry-task'];
+  if (journal.status === 'retired' || journal.shutdownIntent) return Object.fromEntries(kinds.map(kind => [kind, no('The fleet is shut down for good.')]));
+  const paused = status?.paused, job = status?.job, intake = status?.intake ?? null;
+  const busy = paused ? no('The fleet is paused: resume it first (a change filed now runs after the resume).')
+    : job ? no(`A ${clip(job.kind ?? 'job', 40)} is running; a change filed now runs after it.`) : null;
+  const failing = machines.filter(machine => machine.failing).map(machine => machine.name);
+  const pieces = intake?.pieces ?? [];
+  const noIntake = no('This fleet runs no issue intake.');
+  const controls = {
+    pause: paused ? no(`Already paused since ${paused.since}: ${clip(paused.why, 200)}`) : yes(),
+    resume: !paused ? no('The fleet is not paused.') : paused.resuming ? no('It is being resumed now.') : yes(),
+    rollout: busy ?? yes({ reasoningEffort: plan.reasoningEffort ?? null, efforts: Array.isArray(plan.modelProvider?.efforts) ? plan.modelProvider.efforts : null, endpoint: Boolean(plan.modelProvider) }),
+    resize: busy ?? yes({ machines: plan.machines ?? machines.length, min: 1 }),
+    clear: failing.length ? yes({ machines: failing }) : no('No machine is reported as failing.'),
+    'pause-intake': !intake ? noIntake : intake.paused === 'on request' ? no('The intake is already paused.') : yes(),
+    'resume-intake': !intake ? noIntake : intake.paused === 'on request' ? yes() : no('The intake is not paused on request.'),
+    'set-goal': yes(),
+    'set-priority': !intake ? noIntake : yes({ issues: status?.priority ?? [] }),
+    'cancel-task': !intake ? noIntake : pieces.some(piece => ['assigned', 'working', 'review', 'pr', 'ci'].includes(piece.status))
+      ? yes({ taskIds: pieces.filter(piece => ['assigned', 'working', 'review', 'pr', 'ci'].includes(piece.status)).map(piece => piece.taskId) }) : no('No piece of the intake is in progress.'),
+    'retry-task': !intake ? noIntake : pieces.length ? yes({ taskIds: pieces.map(piece => piece.taskId) }) : no('No piece of the intake can be sent round again.'),
+  };
+  if (!operatorFresh) for (const kind of kinds) if (controls[kind].available) controls[kind].why = 'The operator is not reporting: the request waits until it runs again.';
+  if (intake?.label) controls.addWork = { label: intake.label, how: `Label a GitHub issue \`${intake.label}\` to hand it to the fleet; taking the label off stops its work.` };
+  return controls;
 }
 
 /**
@@ -134,12 +168,14 @@ export function readFleetView(directory, { fleetId, now = Date.now(), ...limits 
 
   const workflows = Array.isArray(observation?.workflows) ? observation.workflows : [];
   const reviewers = new Set(workflows.map(task => task.reviewerId).filter(Boolean));
+  const pieceOf = new Map((status?.intake?.pieces ?? []).map(piece => [piece.taskId, piece]));
   const tasks = workflows.map(task => ({
     taskId: task.taskId, title: clip(String(task.problem ?? '').split('\n')[0], 200) ?? '', assignee: task.assignee ?? null,
     reviewer: task.reviewerId ?? null, status: task.status, column: COLUMN[task.status] ?? 'todo',
     ...(task.parentTask ? { parentTask: task.parentTask } : {}),
     ...(task.checklist?.summary ? { checklist: task.checklist.summary, checklistDone: task.checklist.done ?? 0, checklistTotal: task.checklist.total ?? 0 } : {}),
     ...(task.candidate?.round ? { round: task.candidate.round } : {}),
+    ...(pieceOf.has(task.taskId) ? { issue: pieceOf.get(task.taskId).issue, piece: pieceOf.get(task.taskId).status } : {}),
     updatedAt: iso(Math.max(task.checklist?.updatedAt ?? 0, task.candidate?.submittedAt ?? 0) || NaN),
   }));
   const counts = Object.fromEntries(FLEET_COLUMNS.map(column => [column, tasks.filter(task => task.column === column).length]));
@@ -163,24 +199,27 @@ export function readFleetView(directory, { fleetId, now = Date.now(), ...limits 
   const messages = recentMessages(join(directory, 'traces.jsonl'), cfg.traceTailBytes, Math.max(cfg.messages, 200))
     .map(message => ({ ...message, text: clip(message.text, cfg.textLength) }));
   const feed = tailLines(join(operatorDirectory(directory), 'feed.jsonl'), 200_000).map(parse).filter(line => line?.text)
-    .slice(-cfg.feedLines).map(line => ({ at: line.at, type: line.type, text: clip(line.text, 400) }));
+    .slice(-cfg.feedLines).map(line => ({ at: line.at, type: line.type, text: clip(line.text, 400), ...(typeof line.by === 'string' ? { by: clip(line.by, 80) } : {}) }));
 
   const working = members.filter(member => member.state === 'working').length;
   return {
     schemaVersion: FLEET_VIEW_SCHEMA, fleetId, observedAt: iso(now),
-    state: fleetState({ machines, operatorFresh, journal }),
+    state: fleetState({ machines, operatorFresh, journal, status }),
+    paused: status?.paused ? { since: status.paused.since ?? null, why: clip(status.paused.why, 300), by: clip(status.paused.by, 80),
+      stopped: Boolean(status.paused.stopped), resuming: Boolean(status.paused.resuming) } : null,
     fleet: { app: plan.app ?? null, runId: plan.runId ?? null, status: journal.status ?? null, machines: plan.machines ?? machines.length,
       agentsPerMachine: plan.agentsPerMachine ?? null, model: plan.model ?? null, reasoningEffort: plan.reasoningEffort ?? null,
-      goal: clip(plan.goal, 400) },
+      goal: clip(status?.goal?.text ?? plan.goal, 400), ...(status?.goal ? { goalSetAt: status.goal.setAt ?? null, goalBy: clip(status.goal.by, 80) } : {}) },
     operator: { reporting: operatorFresh, lastRoundAt: status?.at ?? null, intervalMs,
       problems: (status?.problems ?? []).map(problem => clip(String(problem), 300)), job: status?.job ? clip(status.job.kind ?? 'job', 40) : null },
     intake: status?.intake ? { queue: status.intake.queue ?? null, active: status.intake.active ?? 0, paused: status.intake.paused ?? false,
-      byStatus: status.intake.byStatus ?? {} } : null,
+      byStatus: status.intake.byStatus ?? {}, ...(status.intake.label ? { label: status.intake.label } : {}), ...(status.priority?.length ? { priority: status.priority } : {}) } : null,
     boardSeenAt: status?.agents?.observedAt ?? (observation ? iso(statSync(join(directory, 'observation.json')).mtimeMs) : null),
     machines,
     members, working,
     board: { counts, total: tasks.length, tasks: [...open, ...done] },
     messages: messages.slice(-cfg.messages),
     feed,
+    controls: controlsOf({ journal, status, plan, operatorFresh, machines }),
   };
 }

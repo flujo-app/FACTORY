@@ -191,13 +191,69 @@ export class IssueIntake {
     }
     this.save();
   }
-  /** Dropped pieces whose board task may still run: pause each one once. */
+  /** Dropped pieces whose board task may still run, and board tasks a person cancelled or retried: pause each one once. */
   async pauseDropped() {
     for (const task of Object.values(this.state.tasks).filter(t => t.status === 'dropped' && !t.boardPaused)) {
       try { await this.board.pause(task.taskId); task.boardPaused = true; }
       catch (error) { this.note(`Could not pause ${task.taskId} on the board: ${errorText(error)}`); return; }
     }
+    for (const taskId of [...(this.state.toPause ?? [])]) {
+      try { await this.board.pause(taskId); this.state.toPause = this.state.toPause.filter(id => id !== taskId); }
+      catch (error) { this.note(`Could not pause ${taskId} on the board: ${errorText(error)}`); break; }
+    }
     this.save();
+  }
+
+  /* ---------------- task actions from the fleet's controls (FACTORY#160) ---------------- */
+  /** The piece behind a board task id (any try of it), or its key. */
+  pieceOf(taskId) {
+    const tasks = Object.values(this.records);
+    return tasks.find(t => t.taskId === taskId) ?? tasks.find(t => t.baseTaskId === taskId || t.key === taskId) ?? null;
+  }
+  /** A board task to pause once the board can be reached (the next round with an observation). */
+  pauseLater(taskId) { this.state.toPause = [...new Set([...(this.state.toPause ?? []), taskId])]; }
+  #actionTarget(taskId) {
+    if (this.busy) throw Object.assign(new Error('The intake is in a round right now.'), { busy: true });
+    this.load();
+    const task = this.pieceOf(taskId);
+    if (!task) throw new Error(`${taskId} is not a piece this intake handed out.`);
+    return task;
+  }
+  /**
+   * A person cancels a piece: its board task is paused, an open PR of it closes, and it waits for a person like a
+   * handed-back piece (the label comes off once the issue has nothing else open; putting it back hands it over again).
+   * Returns what happened, in plain words.
+   */
+  async cancelTask(taskId, { by = null } = {}) {
+    const task = this.#actionTarget(taskId);
+    if (ENDED.includes(task.status)) throw new Error(`${task.taskId} already ended (${task.status}); there is nothing to cancel.`);
+    const who = by ? ` by ${by}` : '';
+    if (task.pr) await this.github.closePr(task.pr, comments.cancelledPr(task, who)).catch(error => this.note(`Could not close PR #${task.pr}: ${errorText(error)}`));
+    this.pauseLater(task.taskId);
+    this.set(task, 'handed-back', { handedBackAt: this.iso(), cancelledAt: this.iso(), cancelledBy: by, note: `cancelled${who}`, roundTeams: triedTeams(task), ci: null, ...forgetPr(task) });
+    await this.github.comment(task.issue, comments.cancelled(task, who, this.cfg.label)).catch(() => {});
+    this.note(`${task.taskId}: cancelled${who}.`);
+    this.save();
+    return `${task.taskId} (#${task.issue}) is cancelled${who}: its board task is paused and it waits for a person. Putting the \`${this.cfg.label}\` label back on #${task.issue} hands it over again.`;
+  }
+  /**
+   * A person sends a piece round again: its board task is paused, an open PR of it closes, and it goes back on the
+   * queue as a new try. With `freshTeam` the teams that tried it are avoided (unless every team did). The issue gets
+   * its label back, so the intake takes the piece in its next round.
+   */
+  async retryTask(taskId, { freshTeam = false, by = null } = {}) {
+    const task = this.#actionTarget(taskId);
+    if (DONE.includes(task.status)) throw new Error(`${task.taskId} is finished (${task.status}); label #${task.issue} again to build it again.`);
+    const who = by ? ` by ${by}` : '', tried = triedTeams(task);
+    if (task.pr) await this.github.closePr(task.pr, comments.retriedPr(task, who)).catch(error => this.note(`Could not close PR #${task.pr}: ${errorText(error)}`));
+    if (!ENDED.includes(task.status) || task.status === 'held') this.pauseLater(task.taskId);
+    await this.github.labels(task.issue, { add: [this.cfg.label] }).catch(error => this.note(`Could not label #${task.issue}: ${errorText(error)}`));
+    this.set(task, 'requeued', { requeuedAt: this.iso(), retriedBy: by, note: `sent round again${who}${freshTeam ? ' to a fresh team' : ''}`,
+      roundTeams: freshTeam ? tried : [], avoid: freshTeam ? [...new Set([...(task.avoid ?? []), ...tried])] : [], ci: null, ...forgetPr(task) });
+    await this.github.comment(task.issue, comments.retried(task, who, freshTeam)).catch(() => {});
+    this.note(`${task.key}: sent round again${who}${freshTeam ? `, to a team other than ${tried.join(', ') || 'the last'}` : ''}.`);
+    this.save();
+    return `${task.taskId} (#${task.issue}) goes round again${who}${freshTeam ? ' with a fresh team' : ''}: the intake hands it out in its next round with the board up.`;
   }
 
   /* ---------------- handing out ---------------- */
