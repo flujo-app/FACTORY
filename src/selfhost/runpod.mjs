@@ -86,6 +86,11 @@ export function runpodPodRequest({ name, gpuId, gpuCount = 1, image, launch, key
   };
 }
 
+// What a pod runs, from the settings script's answer: journaled at prepare time and compared by launchDrift.
+const launchPlan = s => ({ version: 1, argv: s.vllmCommand, env: s.env ?? {}, inputModalities: s.inputModalities, port: s.port,
+  idleMinutes: s.scaledownMinutes, startupMinutes: s.startupTimeoutMinutes });
+const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
 /**
  * One owned self-hosted model on RunPod: one GPU pod per replica. Phases as on Modal: prepared →
  * deploying → unverified → ready, stopped (GPU off, disks kept), retired (pods deleted and
@@ -331,8 +336,7 @@ export class RunPodSelfHostedModel {
       }
       const account = fingerprint(this.#accountKey());
       const choices = await this.#gpuChoices(fitting.map(item => ({ gpu: item.gpu, cloud: item.cloud })), signal);
-      const launch = { version: 1, argv: s.vllmCommand, env: s.env ?? {}, inputModalities: s.inputModalities, port: s.port,
-        idleMinutes: s.scaledownMinutes, startupMinutes: s.startupTimeoutMinutes };
+      const launch = launchPlan(s);
       await this.store.set(this.keyName, randomBytes(48).toString('base64url'));
       if (listed.hf_secret && !this.#hfToken()) throw notApplied(`This model is gated on Hugging Face: set ${HF_TOKEN_ENV} to a token whose account accepted its terms.`);
       this.#save({ ...this.record, account, hints: fitting[0].hints ?? {}, gpus: choices, launch, image: s.image, pods: [], needsHfToken: Boolean(listed.hf_secret),
@@ -488,6 +492,32 @@ export class RunPodSelfHostedModel {
     if (this.record?.phase !== 'ready') return this.status();
     this.busy = true;
     try { await this.#refresh(signal); return this.status(); } finally { this.busy = false; }
+  }
+
+  /**
+   * Whether this replica still runs what a new deploy with these options would run: null when it does (or there
+   * is nothing to compare yet), else what differs, in plain words. A pod keeps the vLLM command it was made with,
+   * so a changed profile (say, image input turned on) reaches it only through a new pod. Reads the profile through
+   * the same settings script as deploy, sized for the GPU this replica uses; no RunPod call, no journal change.
+   */
+  async launchDrift({ profile = 'nemotron', overrides = {}, signal } = {}) {
+    const r = this.record;
+    if (!r?.launch || !['ready', 'stopped', 'unverified'].includes(r.phase)) return null;
+    if (r.profile !== profile) return `it runs the ${short(r.profile)} profile; new pods run ${short(profile)}`;
+    if (!same(r.overrides ?? {}, overrides ?? {})) return 'its settings differ from the ones new pods get';
+    const gpu = r.pods?.find(pod => pod?.gpu)?.gpu ?? String(r.settings?.gpu ?? '').split(', ')[0];
+    const table = runpodGpus().gpus;
+    if (!table[gpu]) return null;
+    const { settings: s } = await this.#describe({ appName: r.appName, profile, overrides: { ...overrides, gpu: table[gpu].settingsAs ?? gpu } }, signal);
+    const wanted = launchPlan(s), had = r.launch, changes = [];
+    const reads = list => (list?.includes('image') ? 'on' : 'off');
+    if (reads(had.inputModalities) !== reads(wanted.inputModalities)) changes.push(`image input is ${reads(wanted.inputModalities)} now but ${reads(had.inputModalities)} on this pod`);
+    else if (!same(had.inputModalities, wanted.inputModalities)) changes.push('what it reads is recorded differently now');
+    if (!same(had.argv, wanted.argv)) changes.push('the vLLM command changed');
+    if (!same(had.env, wanted.env)) changes.push('the server environment changed');
+    if (r.image !== s.image) changes.push('the vLLM image changed');
+    if (had.port !== wanted.port || had.idleMinutes !== wanted.idleMinutes || had.startupMinutes !== wanted.startupMinutes) changes.push('its port, idle or start-up time changed');
+    return changes.length ? changes.join('; ') : null;
   }
 
   /** A model-provider description for workers (see validateModelProvider); never the key. */
