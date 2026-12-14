@@ -378,3 +378,26 @@ test('GPU places are checked before anything is rented', async () => {
   await assert.rejects(f.runpod.deploy({ gpus: ['b300'] }), /gpus must list/);
   assert.equal(f.creates.length, 0);
 });
+
+test('launchDrift: a pod made before image input was on is outdated; a current one is not', async () => {
+  const HF = 'hf_fixture_token_0123456789';
+  const f = fixture({ modelId: 'qwen4-35b-a3b-abliterated', modelOptions: { env: { ...process.env, HF_TOKEN: HF, RUNPOD_API_KEY: 'x' } } });
+  assert.equal(await f.runpod.launchDrift({ profile: 'qwen4abl' }), null, 'nothing deployed: nothing to compare');
+  await f.runpod.deploy({ profile: 'qwen4abl', gpus: ['H100-PCIE'], volumeGb: 160 });
+  assert.equal(await f.runpod.launchDrift({ profile: 'qwen4abl' }), null, 'just made: current');
+  const describes = () => f.calls.filter(call => JSON.parse(call.input ?? '{}').action === 'describe');
+  assert.equal(JSON.parse(describes().at(-1).input).overrides.gpu, 'H100', 'sized for the GPU the pod is on');
+  assert.match(await f.runpod.launchDrift({ profile: 'nemotron' }), /runs the qwen4abl profile; new pods run nemotron/);
+  assert.match(await f.runpod.launchDrift({ profile: 'qwen4abl', overrides: { scaledown_minutes: 3 } }), /settings differ/);
+  // The journal of a pod made before #148: text only, the vision encoder left out.
+  const old = structuredClone(f.runpod.record);
+  old.launch.inputModalities = ['text']; old.launch.argv = [...old.launch.argv, '--language-model-only'];
+  f.runpod.record = old;
+  const drift = await f.runpod.launchDrift({ profile: 'qwen4abl' });
+  assert.match(drift, /image input is on now but off on this pod/); assert.match(drift, /the vLLM command changed/);
+  // A stopped pod is compared too (it would come back with its old command); a retired one is not.
+  await f.runpod.stop();
+  assert.match(await f.runpod.launchDrift({ profile: 'qwen4abl' }), /image input is on now/);
+  await f.runpod.retire();
+  assert.equal(await f.runpod.launchDrift({ profile: 'qwen4abl' }), null);
+});

@@ -108,3 +108,144 @@ test('deploy options asked at each start, and stopped replicas retired on reques
   assert.deepEqual(models.map(m => m.status().phase), ['retired', 'retired']);
   assert.deepEqual(pool.retireStopped(() => true), [], 'nothing stopped is left');
 });
+
+// A fake pod that knows the launch it was made with. `profile.version` is what a new deploy runs now; a stopped
+// pod started again keeps its old launch, as a real RunPod pod does.
+function launchedModel(name, profile, { failDeploy = 0 } = {}) {
+  const model = fakeModel(name, { failDeploy });
+  let launch = null;
+  const deploy = model.deploy;
+  Object.defineProperty(model, 'launch', { get: () => launch });
+  Object.assign(model, {
+    async deploy(options) {
+      const restarting = model.status().phase === 'stopped';
+      await deploy.call(model, options);
+      if (!restarting) launch = profile.version;
+    },
+    async launchDrift() {
+      model.calls.push(['check']);
+      if (profile.broken) throw new Error('The model settings could not be read.');
+      return launch && launch !== profile.version ? `image input is on now but off on this pod (${launch} → ${profile.version})` : null;
+    },
+    endpoint: () => ({ baseUrls: [`https://${name}-8000.proxy.runpod.net/v1`], gpu: 'H100-PCIE', usdPerHourPerReplica: 2.89,
+      inputModalities: launch === 'v2' ? ['text', 'image'] : ['text'] }),
+  });
+  return model;
+}
+
+test('a profile change replaces two running pods one after the other; the ready count never drops', async () => {
+  let now = 0;
+  const profile = { version: 'v1' };
+  const models = ['pa', 'pb', 'pc', 'pd'].map(name => launchedModel(name, profile));
+  const events = [];
+  const pool = runpodModelsBackend({ models, keepStopped: 1, drainMs: 30_000, clock: () => now, onEvent: e => events.push(e) });
+  await pool.scaleTo(2); await pool.settle();
+  assert.deepEqual(await pool.inputModalities(), ['text']);
+  assert.equal((await pool.observe()).outdated, 0);
+
+  profile.version = 'v2'; // image input turned on; the cached check sees it after checkEveryMs
+  now += 600_000;
+  const lowest = { ready: Infinity, endpoints: Infinity };
+  const seen = [];
+  for (let tick = 0; tick < 20; tick++) {
+    const o = await pool.observe();
+    await pool.settle();
+    const doors = await pool.endpoints();
+    lowest.ready = Math.min(lowest.ready, o.ready); lowest.endpoints = Math.min(lowest.endpoints, doors.length);
+    seen.push(doors.map(d => d.id).join(','));
+    now += 10_000;
+  }
+  assert.ok(lowest.ready >= 2 && lowest.endpoints >= 2, `never fewer than 2 ready (${JSON.stringify(lowest)})`);
+  // r1 is replaced by r3 first; once r1 is gone its slot takes over from r2.
+  assert.deepEqual(events.filter(e => e.kind === 'replaced').map(e => [e.replica, e.old]), [['r3', 'r1'], ['r1', 'r2']]);
+  assert.deepEqual(models.map(m => m.status().phase), ['ready', 'retired', 'ready', 'off']);
+  assert.deepEqual(models.map(m => m.launch), ['v2', 'v1', 'v2', null]);
+  assert.ok(seen.includes('r2,r3'), 'the leaving pod is out of the front door while its requests finish');
+  assert.deepEqual(await pool.inputModalities(), ['text', 'image']);
+  const final = await pool.observe();
+  assert.equal(final.outdated, 0); assert.equal(final.ready, 2);
+  assert.ok(events.every(e => e.ok), JSON.stringify(events.filter(e => !e.ok)));
+  assert.match(events.find(e => e.kind === 'replacing').message, /r1 runs an outdated launch \(image input is on now/);
+  // Only one new pod at a time: the second replacement started after the first was done.
+  const order = events.filter(e => ['replacing', 'replaced'].includes(e.kind)).map(e => e.kind);
+  assert.deepEqual(order, ['replacing', 'replaced', 'replacing', 'replaced']);
+  // A later scale step keeps the two current pods and starts nothing.
+  const step = await pool.scaleTo(2);
+  assert.deepEqual([step.started, step.stopped], [[], []]);
+});
+
+test('one pod serving: the new one comes up beside it before the old one goes', async () => {
+  let now = 0;
+  const profile = { version: 'v1' };
+  const models = ['pa', 'pb'].map(name => launchedModel(name, profile));
+  const pool = runpodModelsBackend({ models, drainMs: 0, clock: () => now });
+  await pool.scaleTo(1); await pool.settle();
+  profile.version = 'v2'; now += 600_000;
+  const first = await pool.observe();
+  assert.deepEqual([first.ready, first.starting], [1, 1]);
+  assert.equal(first.replicas[1].replacing, 'r1'); assert.match(first.replicas[0].outdated, /image input/);
+  assert.deepEqual((await pool.endpoints()).map(e => e.id), ['r1'], 'the old pod serves while the new one starts');
+  await pool.settle(); await pool.observe(); await pool.settle();
+  assert.deepEqual(models.map(m => m.status().phase), ['retired', 'ready']);
+  assert.deepEqual((await pool.endpoints()).map(e => e.id), ['r2']);
+});
+
+test('a stopped outdated pod is retired, not restarted', async () => {
+  let now = 0;
+  const profile = { version: 'v1' };
+  const models = ['pa', 'pb'].map(name => launchedModel(name, profile));
+  const events = [];
+  const pool = runpodModelsBackend({ models, keepStopped: 2, clock: () => now, onEvent: e => events.push(e) });
+  await pool.scaleTo(2); await pool.settle();
+  await pool.scaleTo(0); await pool.settle();
+  assert.deepEqual(models.map(m => m.status().phase), ['stopped', 'stopped']);
+  profile.version = 'v2'; now += 600_000;
+  // Wanted again: r1 starts as a fresh pod (old pod and disk retired first); r2 is retired though keepStopped allows 2.
+  assert.deepEqual((await pool.scaleTo(1)).started, ['r1']);
+  await pool.settle();
+  assert.deepEqual(models[0].calls.slice(-2).map(c => c[0]), ['retire', 'deploy']);
+  assert.equal(models[0].launch, 'v2');
+  assert.deepEqual(models.map(m => m.status().phase), ['ready', 'retired']);
+  assert.ok(events.some(e => e.kind === 'outdated' && /r2 is stopped with an outdated launch .* retired instead of being started again/.test(e.message)));
+  // Switched off: an outdated stopped pod is started again as it is.
+  const off = ['pc'].map(name => launchedModel(name, profile));
+  const plain = runpodModelsBackend({ models: off, replaceOutdated: false, clock: () => now });
+  await plain.scaleTo(1); await plain.settle(); await plain.scaleTo(0); await plain.settle();
+  profile.version = 'v3'; now += 600_000;
+  await plain.scaleTo(1); await plain.settle();
+  assert.equal(off[0].launch, 'v2'); assert.ok(!off[0].calls.some(c => c[0] === 'check' || c[0] === 'retire'));
+});
+
+test('a new pod that cannot start leaves the old one serving; the replacement is tried again later', async () => {
+  let now = 0;
+  const profile = { version: 'v1' };
+  const models = [launchedModel('pa', profile), launchedModel('pb', profile, { failDeploy: 1 })];
+  const events = [];
+  const pool = runpodModelsBackend({ models, drainMs: 0, retryAfterMs: 60_000, clock: () => now, onEvent: e => events.push(e) });
+  await pool.scaleTo(1); await pool.settle();
+  profile.version = 'v2'; now += 600_000;
+  await pool.observe(); await pool.settle();
+  assert.deepEqual(models.map(m => m.status().phase), ['ready', 'retired']);
+  assert.deepEqual((await pool.endpoints()).map(e => e.id), ['r1'], 'the old pod keeps serving');
+  assert.ok(events.some(e => e.kind === 'start' && !e.ok && e.reason === 'outdated'));
+  assert.match(events.find(e => e.kind === 'kept').message, /r1 keeps serving/);
+  // Not again at once; after retryAfterMs it is.
+  now += 10_000; await pool.observe(); await pool.settle();
+  assert.equal(models[1].calls.filter(c => c[0] === 'deploy').length, 1);
+  now += 60_000; await pool.observe(); await pool.settle(); await pool.observe(); await pool.settle();
+  assert.deepEqual(models.map(m => m.status().phase), ['retired', 'ready']);
+  assert.equal(models[1].launch, 'v2');
+});
+
+test('a launch that cannot be checked is not treated as outdated', async () => {
+  let now = 0;
+  const profile = { version: 'v1' };
+  const models = ['pa', 'pb'].map(name => launchedModel(name, profile));
+  const pool = runpodModelsBackend({ models, clock: () => now });
+  await pool.scaleTo(1); await pool.settle();
+  profile.broken = true; profile.version = 'v2'; now += 600_000;
+  const seen = await pool.observe(); await pool.settle();
+  assert.equal(seen.outdated, 0); assert.match(seen.replicas[0].checkError, /could not be read/);
+  assert.deepEqual(models.map(m => m.status().phase), ['ready', 'off']);
+  assert.throws(() => runpodModelsBackend({ models, drainMs: -1 }), /drainMs/);
+});
