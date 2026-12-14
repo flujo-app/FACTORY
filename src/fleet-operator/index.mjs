@@ -4,3 +4,5 @@
 // issue intake and writes one status and a feed. FLEET_OPERATOR.md explains it in full.
 export { createFleetOperator, FleetOperator, OPERATOR_DEFAULTS, requestFleetOperator, readFleetOperatorStatus, validateOperatorRequest, operatorDirectory } from './operator.mjs';
 export { runOperatorCli } from './cli.mjs';
+export { readFleetView, FLEET_VIEW_SCHEMA, FLEET_COLUMNS } from './view.mjs';
+export { createFleetPresentationServer, startFleetPresentationServer, FLEET_PRESENTATION_CAPABILITIES } from './present.mjs';

@@ -2,6 +2,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createFleetOperator, readFleetOperatorStatus, requestFleetOperator } from './operator.mjs';
+import { readFleetView } from './view.mjs';
+import { startFleetPresentationServer } from './present.mjs';
+import { loadViewerToken } from '../presentation.mjs';
 
 export const OPERATOR_USAGE = `Usage: factory operator <command> ...
   run <config.mjs>                    runs the operator until Ctrl+C. The module's default export is its options
@@ -12,6 +15,10 @@ export const OPERATOR_USAGE = `Usage: factory operator <command> ...
   resize <fleet folder> --machines <n>  grows the fleet, or parks its highest machines (m0 always stays).
   clear <fleet folder> --machine <mN>   a machine reported as failing is started again when it stops.
   pause-intake | resume-intake <fleet folder>
+  view <fleet folder> [--id <name>]  what a screen shows of the fleet (machines, agents, board, messages, feed) as JSON.
+  present --fleet <name>=<fleet folder> [--fleet ...] [--token-file <file>] [--port 4344]
+                                      serves those views read-only on 127.0.0.1 for FLUJO's Waves view (bearer token
+                                      from the file or FACTORY_VIEWER_TOKEN; GET /v1/fleets, /v1/fleets/<name>).
 Requests go to the operator that runs the fleet; it takes them in its next round.
 `;
 
@@ -43,12 +50,17 @@ export async function runOperatorCli(argv, { out = process.stdout, err = process
       try { await operator.run({ signal: controller.signal }); } finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); }
       return 0;
     }
+    if (command === 'present') return await present(args, { out, signal });
     const directory = rest[0] && resolve(rest[0]);
     if (!directory || !existsSync(join(directory, 'fleet.json'))) throw new Error(`Give the fleet folder (the one with fleet.json).\n${OPERATOR_USAGE}`);
     if (command === 'status') {
       const status = readFleetOperatorStatus(directory);
       if (!status) { out.write('No status yet: the operator has not finished a round for this fleet.\n'); return 1; }
       out.write(values.json ? JSON.stringify(status, null, 2) + '\n' : plainStatus(status));
+      return 0;
+    }
+    if (command === 'view') {
+      out.write(JSON.stringify(readFleetView(directory, { fleetId: typeof values.id === 'string' ? values.id : 'fleet' }), null, 2) + '\n');
       return 0;
     }
     let request;
@@ -74,6 +86,30 @@ export async function runOperatorCli(argv, { out = process.stdout, err = process
     err.write(`${error.message}\n`);
     return 1;
   }
+}
+
+/** `factory operator present`: runs until Ctrl+C (or `signal`). Fleets are repeated `--fleet name=folder`. */
+async function present(args, { out, signal }) {
+  const fleets = [], settings = {};
+  for (let index = 0; index < args.length; index++) {
+    const name = args[index], value = args[++index];
+    if (name === '--fleet' && typeof value === 'string' && value.includes('=')) {
+      const [id, folder] = value.split(/=(.*)/s, 2);
+      fleets.push({ id, directory: resolve(folder) });
+    } else if (['--token-file', '--port'].includes(name) && typeof value === 'string') settings[name.slice(2)] = value;
+    else throw new Error(OPERATOR_USAGE.trim());
+  }
+  for (const fleet of fleets) if (!existsSync(join(fleet.directory, 'fleet.json'))) throw new Error(`No fleet.json in ${fleet.directory} (fleet ${fleet.id}).`);
+  const token = await loadViewerToken({ tokenFile: settings['token-file'] && resolve(settings['token-file']) });
+  const server = await startFleetPresentationServer({ fleets, token, port: settings.port === undefined ? 4344 : Number(settings.port) });
+  const address = server.address();
+  out.write(`${JSON.stringify({ listening: { host: address.address, port: address.port }, fleets: fleets.map(fleet => fleet.id), scope: 'cloud-lite-fleets', capabilities: { fleets: true, commands: false } })}\n`);
+  await new Promise(done => {
+    const stop = () => { server.close(done); server.closeIdleConnections(); };
+    process.once('SIGINT', stop); process.once('SIGTERM', stop);
+    signal?.addEventListener('abort', stop, { once: true });
+  });
+  return 0;
 }
 
 /** The status in a few plain lines. */

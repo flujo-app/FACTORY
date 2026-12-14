@@ -77,3 +77,29 @@ export class FleetOperator {
   note(type: string, text: string, body?: Record<string, unknown>): void;
 }
 export function runOperatorCli(argv: string[], io?: { out?: NodeJS.WritableStream; err?: NodeJS.WritableStream; signal?: AbortSignal }): Promise<number>;
+
+/** One fleet as a screen shows it (readFleetView, GET /v1/fleets). Columns are those of a FLUJO Ultrateam card. */
+export type FleetColumn = 'todo' | 'doing' | 'review' | 'done';
+export interface FleetView {
+  schemaVersion: 1; fleetId: string; observedAt: string;
+  /** working: a machine is up; resting: all machines stopped, the operator waits for work; not-reporting: no operator round lately. */
+  state: 'working' | 'starting' | 'resting' | 'retired' | 'not-reporting' | 'unavailable';
+  error?: 'FLEET_UNAVAILABLE';
+  fleet: { app: string | null; runId: string | null; status: string | null; machines: number; agentsPerMachine: number | null; model: string | null; reasoningEffort: string | null; goal: string | null };
+  operator: { reporting: boolean; lastRoundAt: string | null; intervalMs: number; problems: string[]; job: string | null };
+  intake: { queue: number | null; active: number; paused: false | string; byStatus: Record<string, number> } | null;
+  /** When the board on m0 was last read; a resting fleet shows the board as it was then. */
+  boardSeenAt: string | null;
+  machines: Array<{ name: string; state: string; bundle: string; agents: number; restarts: number; failing?: true; parked?: true }>;
+  members: Array<{ name: string; machine: string; role: 'lead' | 'builder' | 'reviewer'; state: 'working' | 'waiting' | 'starting' | 'broken' | 'asleep'; task: string | null; note: string | null; updatedAt: string | null; problem?: string }>;
+  working: number;
+  board: { counts: Record<FleetColumn, number>; total: number; tasks: Array<{ taskId: string; title: string; assignee: string | null; reviewer: string | null; status: string; column: FleetColumn; parentTask?: string; checklist?: string; checklistDone?: number; checklistTotal?: number; round?: number; updatedAt: string | null }> };
+  messages: Array<{ messageId: string; from: string; to: string; text: string; at: string | null; kind?: string }>;
+  feed: Array<{ at: string; type: string; text: string }>;
+}
+export const FLEET_VIEW_SCHEMA: 1;
+export const FLEET_COLUMNS: readonly FleetColumn[];
+export function readFleetView(directory: string, options: { fleetId: string; now?: number; messages?: number; doneTasks?: number; feedLines?: number; traceTailBytes?: number }): FleetView;
+export const FLEET_PRESENTATION_CAPABILITIES: Readonly<{ fleets: true; commands: false }>;
+export function createFleetPresentationServer(options: { fleets: Array<{ id: string; directory: string }>; token: string; clock?: () => number }): import('node:http').Server;
+export function startFleetPresentationServer(options: { fleets: Array<{ id: string; directory: string }>; token: string; port?: number; host?: '127.0.0.1'; clock?: () => number }): Promise<import('node:http').Server>;

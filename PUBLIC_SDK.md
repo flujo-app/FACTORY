@@ -202,7 +202,9 @@ repository never build the same piece twice. See [ISSUE_INTAKE.md](ISSUE_INTAKE.
 owns a cloud-lite fleet: it starts a machine that stopped on its own and reports one that keeps
 stopping, rolls a new bundle, reasoning effort or model endpoint through every machine with one
 call (m0 last, each proved to run the new settings), grows the fleet or parks machines, runs
-the issue intake, and writes one status and a feed that `factory-herdr fleet` shows. See
+the issue intake, and writes one status and a feed that `factory-herdr fleet` shows.
+`readFleetView` and `factory operator present` turn a fleet folder into a team view (machines, agents with role and
+state, board columns with checklists, messages, feed) and serve it read-only for FLUJO's Waves view. See
 [FLEET_OPERATOR.md](FLEET_OPERATOR.md).
 
 **Handing in text.** An agent without a folder of its own hands in with
