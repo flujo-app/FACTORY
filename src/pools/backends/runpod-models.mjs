@@ -223,10 +223,18 @@ export function runpodModelsBackend(options) {
         start(index);
       }
     } else if (running.size > n) {
-      const keep = new Set(rolling ? [rolling.old, rolling.fresh] : []);
-      const victims = [...running].filter(index => isReady(index) && !keep.has(index))
-        .sort((a, b) => Number(outdated.has(b)) - Number(outdated.has(a)) || b - a)
+      // Fewer are wanted: a pod already leaving goes now. The pod being replaced is stopped last; stopping it
+      // ends the replacement (its new pod, once started, is one more running pod and goes at the next step).
+      if (rolling?.phase === 'draining') {
+        const { old } = rolling;
+        rolling = null;
+        track(old, 'retire', () => models[old].retire(), { reason: 'outdated' });
+      }
+      const old = rolling?.old;
+      const victims = [...running].filter(isReady)
+        .sort((a, b) => Number(a === old) - Number(b === old) || Number(outdated.has(b)) - Number(outdated.has(a)) || b - a)
         .slice(0, running.size - n);
+      if (victims.includes(old)) rolling = null;
       for (const index of victims) { stopped.push(id(index)); track(index, 'stop', () => models[index].stop()); }
     }
     // A pod left unverified (a start that did not finish) and not started again is stopped.

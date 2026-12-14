@@ -249,3 +249,21 @@ test('a launch that cannot be checked is not treated as outdated', async () => {
   assert.deepEqual(models.map(m => m.status().phase), ['ready', 'off']);
   assert.throws(() => runpodModelsBackend({ models, drainMs: -1 }), /drainMs/);
 });
+
+test('stopping the pool in the middle of a replacement stops every pod', async () => {
+  for (const drainMs of [0, 60_000]) {
+    let now = 0;
+    const profile = { version: 'v1' };
+    const models = ['pa', 'pb', 'pc'].map(name => launchedModel(name, profile));
+    const pool = runpodModelsBackend({ models, keepStopped: 3, drainMs, clock: () => now });
+    await pool.scaleTo(1); await pool.settle();
+    profile.version = 'v2'; now += 600_000;
+    await pool.observe(); // r2 starts beside r1
+    if (drainMs) { await pool.settle(); assert.ok((await pool.observe()).replicas[0].leaving, 'r1 is leaving'); }
+    await pool.scaleTo(0); await pool.settle();
+    await pool.scaleTo(0); await pool.settle();
+    const seen = await pool.observe(); await pool.settle();
+    assert.equal(seen.ready + seen.starting, 0, `drainMs ${drainMs}: ${JSON.stringify(models.map(m => m.status().phase))}`);
+    assert.deepEqual(await pool.endpoints(), []);
+  }
+});
