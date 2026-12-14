@@ -198,6 +198,13 @@ hand-in becomes exactly one pull request, CI decides whether it merges or waits 
 team that did not build an issue gold-checks it before it closes, and several fleets on one
 repository never build the same piece twice. See [ISSUE_INTAKE.md](ISSUE_INTAKE.md).
 
+**One process runs a cloud fleet.** `flujo-factory/fleet-operator` (or `factory operator run`)
+owns a cloud-lite fleet: it starts a machine that stopped on its own and reports one that keeps
+stopping, rolls a new bundle, reasoning effort or model endpoint through every machine with one
+call (m0 last, each proved to run the new settings), grows the fleet or parks machines, runs
+the issue intake, and writes one status and a feed that `factory-herdr fleet` shows. See
+[FLEET_OPERATOR.md](FLEET_OPERATOR.md).
+
 **Handing in text.** An agent without a folder of its own hands in with
 `factory_submit_workspace {taskId, submissionId, summary, files: [{path, content}]}` instead of
 `paths`.

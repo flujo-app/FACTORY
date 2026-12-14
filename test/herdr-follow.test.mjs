@@ -616,3 +616,19 @@ test('herdr follow: factory-herdr fleet --observe cloud takes the flujo-cloud fo
   assert.match(out, /could not reach the fleet/);
   assert.doesNotMatch(out, /Select the absolute installed flujo-cloud directory/);
 });
+
+test('herdr follow: the fleet operator\'s feed shows in the fleet pane, each line once', async () => {
+  const dir = fleetFolder('factory-herdr-operator-', { agents: [{ id: 'm0-a0', machine: 'm0', role: 'orchestrator', nativeRuntime: { turnStatus: 'completed' } }] });
+  mkdirSync(join(dir, 'operator'));
+  writeFileSync(join(dir, 'operator', 'feed.jsonl'), [{ at: '2026-12-13T10:00:00Z', type: 'operator.machine_restarted', text: 'm2 had stopped (stopped; last exit code 137); started again.' },
+    { at: '2026-12-13T10:01:00Z', type: 'operator.job_done', text: 'Rollout (reasoning effort xhigh): done (3 updated, 3 confirmed, 0 stopped).' }].map(line => JSON.stringify(line) + '\n').join(''));
+  const herdr = standInHerdr(), screen = collect();
+  await followFleet({ directory: dir, env: inside, out: screen.out, once: true, spawnImpl: herdr.spawnImpl });
+  const shown = screen.lines.filter(line => line.includes('operator: '));
+  assert.equal(shown.length, 2);
+  assert.match(shown[0], /operator: m2 had stopped .* started again\./);
+  assert.match(shown[1], /operator: Rollout \(reasoning effort xhigh\): done/);
+  const again = collect();
+  await followFleet({ directory: dir, env: inside, out: again.out, once: true, spawnImpl: herdr.spawnImpl });
+  assert.equal(again.lines.filter(line => line.includes('operator: ')).length, 0);
+});

@@ -510,6 +510,49 @@ export class FactoryCloudLiteFleet {
     // records the stable id, then reuses that stored binding on retries.
     return this.request('/operator/command', { id, recipient: agent, action, message, expectedThreadId, expectedTurnId });
   }
+  /**
+   * The journal's own machines as the provider sees them now: name, index (m<i>), Fly state, the plan and bundle in
+   * their metadata, and the last exit Fly recorded (code, OOM). Machines of other runs in the same app are left out.
+   */
+  async machineStates() {
+    if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
+    const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']) || '[]');
+    return this.state.machines.map((machine, index) => {
+      const seen = inventory.find(value => value.id === machine.id && value.config?.metadata?.['factory.run'] === this.state.plan.runId);
+      const exit = (seen?.events ?? []).filter(event => event?.type === 'exit').sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0))[0];
+      const exitEvent = exit?.request?.exit_event;
+      return { id: machine.id, name: machine.name, index, state: seen?.state ?? 'missing',
+        plan: seen?.config?.metadata?.['factory.plan'] ?? null, bundle: seen?.config?.metadata?.['factory.bundle'] ?? null,
+        lastExit: exit ? { at: exit.timestamp ? new Date(exit.timestamp).toISOString() : null, code: exitEvent?.exit_code ?? null, oom: exitEvent?.oom_killed ?? false } : null };
+    });
+  }
+  /**
+   * Start one of the journal's machines that stopped (or was created and never started) on its own, with the settings
+   * it already has. Unlike start(), nothing is journaled: a later stop() or start() of the whole fleet is unchanged.
+   * Returns the state read back, or `{ started: false, state }` for a machine that is running or on its way.
+   */
+  async startMachine(machineId) {
+    const machine = this.state.machines.find(value => value.id === machineId);
+    if (!machine) throw new TypeError('Select one of the fleet journal\'s own machines.');
+    if (this.closed() || this.state.shutdownIntent) throw new Error('This fleet is being stopped or is retired: its machines are not started again.');
+    const original = await this.#ownedMachine(machine, 'Starting a machine');
+    if (!['stopped', 'created', 'suspended', 'failed'].includes(original.state)) return { machineId, started: false, state: original.state };
+    await this.fly(['machine', 'start', machine.id, '--app', this.state.plan.app]);
+    const readback = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json'])).find(value => value.id === machine.id);
+    this.event('machine.started', { machineId, name: machine.name, from: original.state, state: readback?.state });
+    return { machineId, started: true, state: readback?.state };
+  }
+  /** Stop one worker machine (never m0, which holds the board); its volume, sessions and settings stay. */
+  async stopMachine(machineId) {
+    const index = this.state.machines.findIndex(value => value.id === machineId);
+    if (index < 0) throw new TypeError('Select one of the fleet journal\'s own machines.');
+    if (index === 0) throw new Error('m0 holds the board; it stops only with the whole fleet.');
+    const machine = this.state.machines[index], original = await this.#ownedMachine(machine, 'Stopping a machine');
+    if (['stopped', 'stopping', 'created', 'suspended'].includes(original.state)) return { machineId, stopped: false, state: original.state };
+    await this.fly(['machine', 'stop', machine.id, '--app', this.state.plan.app]);
+    this.event('machine.stopped', { machineId, name: machine.name });
+    return { machineId, stopped: true };
+  }
   /** Replace only the runtime bundle on the original, journal-owned Machines. */
   async updateRuntime({ bundlePath, machineIds } = {}) {
     if (!isAbsolute(bundlePath ?? '')) throw new TypeError('Select an absolute SDK tarball path.');

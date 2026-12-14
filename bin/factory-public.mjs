@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 
 const [command, database, ...rest] = process.argv.slice(2);
-const usage = 'Usage: factory <create|agent|task|claim|status|pause|resume|template-list|template-read|template-create|template-update|template-delete|template-build|workflow> <database-path> [JSON | @file | -]\nWorkflow input: {"tool":"factory_workflow", "arguments":{"action":"list"}}; also factory_artifact, factory_knowledge, factory_workflow_templates, factory_workflow_events, factory_verification.\nBest-of-k attempts (experimental): factory swarm <info|strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck|judge-prompt|judge-request|judge-score|judge-combine> [JSON | @file | -]\nModel router (experimental): factory router --config <file | @file | ->\nDisposable job machines (experimental): factory fly-jobs <ensure-app|list|sweep|stop-all|meter> --app <name> --app-pattern <regex> [options]\n';
+const usage = 'Usage: factory <create|agent|task|claim|status|pause|resume|template-list|template-read|template-create|template-update|template-delete|template-build|workflow> <database-path> [JSON | @file | -]\nWorkflow input: {"tool":"factory_workflow", "arguments":{"action":"list"}}; also factory_artifact, factory_knowledge, factory_workflow_templates, factory_workflow_events, factory_verification.\nBest-of-k attempts (experimental): factory swarm <info|strip|fingerprint|leak-check|select|seal|seal-verify|next|stuck|judge-prompt|judge-request|judge-score|judge-combine> [JSON | @file | -]\nModel router (experimental): factory router --config <file | @file | ->\nDisposable job machines (experimental): factory fly-jobs <ensure-app|list|sweep|stop-all|meter> --app <name> --app-pattern <regex> [options]\nFleet operator: factory operator <run|status|rollout|resize|clear|pause-intake|resume-intake> ... (factory operator --help)\n';
 if (command === 'router') {
   // Loads only the router modules; runs until SIGINT or SIGTERM.
   const { runRouterCli } = await import('../src/router-cli.mjs');
@@ -11,6 +11,10 @@ if (command === 'router') {
   // Loads only the job machine modules; every command names its app and a pattern the app must match.
   const { runFlyJobsCli } = await import('../src/fly-jobs-cli.mjs');
   process.exitCode = await runFlyJobsCli(process.argv.slice(3));
+} else if (command === 'operator') {
+  // Loads only the fleet operator: runs a cloud-lite fleet, or files a request for the operator that runs it.
+  const { runOperatorCli } = await import('../src/fleet-operator/cli.mjs');
+  process.exitCode = await runOperatorCli(process.argv.slice(3));
 } else if (command === 'swarm') {
   // Loads only the swarm modules, not the database or workflow code.
   const { runSwarmCli } = await import('../src/swarm-cli.mjs');

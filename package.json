@@ -41,6 +41,7 @@
     "README.md",
     "PUBLIC_SDK.md",
     "ISSUE_INTAKE.md",
+    "FLEET_OPERATOR.md",
     "WORKFLOWS.md",
     "LICENSE"
   ],
@@ -57,6 +58,10 @@
     "./issue-intake": {
       "types": "./src/issue-intake/index.d.mts",
       "default": "./src/issue-intake/index.mjs"
+    },
+    "./fleet-operator": {
+      "types": "./src/fleet-operator/index.d.mts",
+      "default": "./src/fleet-operator/index.mjs"
     },
     "./observatory": {
       "types": "./src/observatory-client.d.mts",

@@ -258,6 +258,8 @@ export async function followFleet({ directory, env = process.env, out = process.
   const saved = (() => { try { return JSON.parse(readFileSync(cursorFile, 'utf8')); } catch { return {}; } })();
   const reporters = new Map(), jobs = new Map(Object.entries(saved.jobs ?? {}));
   let traceCursor = { offset: Number.isSafeInteger(saved.offset) ? saved.offset : 0 }, warned = false, changed = false, lastError = null;
+  // The fleet operator's feed (operator/feed.jsonl, FLEET_OPERATOR.md): restarts, rollouts, parked machines, in this pane.
+  let operatorCursor = { offset: Number.isSafeInteger(saved.operatorOffset) ? saved.operatorOffset : 0 };
   const log = (agentId, line, at) => appendFileSync(join(logs, `${agentId}.log`), `${time(at)}  ${line}\n`, { mode: 0o600 });
   for (;;) {
     const journal = fleetJournal(directory);
@@ -302,7 +304,15 @@ export async function followFleet({ directory, env = process.env, out = process.
       }
       read ||= grown.lines.length > 0;
     }
-    if (read || changed) writeFileSync(cursorFile, JSON.stringify({ offset: traceCursor.offset, jobs: Object.fromEntries(jobs) }), { mode: 0o600 });
+    for (let more = true; more;) {
+      const grown = grow(join(directory, 'operator', 'feed.jsonl'), operatorCursor, chunkBytes); operatorCursor = grown.cursor; more = grown.more;
+      for (const line of grown.lines) {
+        let note; try { note = JSON.parse(line); } catch { continue; }
+        if (note?.text) out.write(`${time(note.at ?? clock())}  operator: ${clip(note.text, 300)}\n`);
+      }
+      read ||= grown.lines.length > 0;
+    }
+    if (read || changed) writeFileSync(cursorFile, JSON.stringify({ offset: traceCursor.offset, operatorOffset: operatorCursor.offset, jobs: Object.fromEntries(jobs) }), { mode: 0o600 });
     changed = false;
     if (once || signal?.aborted) break;
     await sleep(intervalMs, signal);
