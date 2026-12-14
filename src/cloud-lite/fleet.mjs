@@ -981,12 +981,18 @@ export class FactoryCloudLiteFleet {
     const complete = this.state.machines.every(machine => receipts.some(receipt => receipt.machineId === machine.id));
     if (complete) this.state.artifactsCollectedAt = new Date().toISOString(); this.save(); return { directory: artifacts, complete, collected: receipts.length, expected: this.state.machines.length };
   }
-  async stop() {
+  /**
+   * Stop every machine of the fleet (m0 last); volumes, sessions and the board stay, and start() brings them back.
+   * `cycle` names this stop (letters, digits, dashes) when the caller stops one fleet more than once without start():
+   * the fleet operator's pause does, so a pause after machines were started one by one still stops them.
+   */
+  async stop({ cycle: name } = {}) {
+    if (name !== undefined && !/^[a-z0-9-]{3,64}$/.test(name)) throw new TypeError('A stop cycle is 3 to 64 lower-case letters, digits or dashes.');
     // no new connection from here on, and the one that is open goes with the machines (also when a stop fails)
     this.closing = true;
     // One journal entry per machine and start, so a fleet that was started again can be stopped again;
     // repeating a stop without a start in between still sends nothing.
-    const cycle = this.state.startAttempt ? `.${this.state.startAttempt}` : '';
+    const cycle = name ? `.${name}` : this.state.startAttempt ? `.${this.state.startAttempt}` : '';
     try {
       for (const machine of [...this.state.machines].reverse()) await this.stage(`${machine.id}.stop${cycle}`, async () => {
         await this.fly(['machine', 'stop', machine.id, '--app', this.state.plan.app]); return { stopped: true, machineId: machine.id };

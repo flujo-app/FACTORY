@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readFleetView, createFleetPresentationServer, runOperatorCli } from '../src/fleet-operator/index.mjs';
 import { tempDir } from './support/temp-dir.mjs';
@@ -150,4 +150,39 @@ test('factory operator view prints the view; present refuses a folder without a 
   controller.abort();
   assert.equal(await running, 0);
   assert.deepEqual(JSON.parse(out).fleets, ['velita-a']);
+});
+
+test('a paused fleet shows as paused with its reason; controls say what can change now and why not (#159, #160)', () => {
+  const directory = fleetFolder({ machines: ['stopped', 'stopped'] });
+  const file = join(directory, 'operator', 'status.json');
+  const base = JSON.parse(readFileSync(file, 'utf8'));
+  const write = extra => writeFileSync(file, JSON.stringify({ ...base, ...extra }));
+  write({ paused: { since: '2026-12-14T07:02:00.000Z', why: 'RunPod credit is used up', by: 'money guard', stopped: true, resuming: false },
+    intake: { ...base.intake, label: 'swarm', pieces: [{ taskId: 'velita-1', issue: 41, status: 'working', team: 0 }, { taskId: 'velita-3', issue: 43, status: 'handed-back', team: 1 }] },
+    priority: [43] });
+  let view = readFleetView(directory, { fleetId: 'velita-a', now: NOW });
+  assert.equal(view.state, 'paused');
+  assert.deepEqual(view.paused, { since: '2026-12-14T07:02:00.000Z', why: 'RunPod credit is used up', by: 'money guard', stopped: true, resuming: false });
+  assert.equal(view.controls.resume.available, true);
+  assert.match(view.controls.pause.why, /Already paused .* RunPod credit/);
+  assert.match(view.controls.resize.why, /paused: resume it first/);
+  assert.deepEqual(view.controls['cancel-task'].taskIds, ['velita-1']);
+  assert.deepEqual(view.controls['retry-task'].taskIds, ['velita-1', 'velita-3']);
+  assert.deepEqual(view.controls['set-priority'].issues, [43]);
+  assert.equal(view.controls.addWork.label, 'swarm');
+  assert.deepEqual([view.board.tasks[0].issue, view.board.tasks[0].piece], [41, 'working']);
+  assert.equal(view.controls.clear.available, false);
+  // An operator that stopped writing is "not reporting", paused or not.
+  write({ at: new Date(NOW - 30 * 60_000).toISOString(), paused: { since: 'x', why: 'y', stopped: true } });
+  view = readFleetView(directory, { fleetId: 'velita-a', now: NOW });
+  assert.equal(view.state, 'not-reporting');
+  assert.match(view.controls.resume.why ?? '', /not reporting/);
+  // Running: a job in progress holds back the next rollout or resize, with the reason.
+  write({ job: { kind: 'rollout', status: 'running' }, machines: [{ name: 'm0', state: 'started' }, { name: 'm1', state: 'stopped', failing: { reason: 'x' } }] });
+  view = readFleetView(directory, { fleetId: 'velita-a', now: NOW });
+  assert.equal(view.state, 'working');
+  assert.deepEqual([view.controls.rollout.available, view.controls.rollout.why], [false, 'A rollout is running; a change filed now runs after it.']);
+  assert.deepEqual(view.controls.clear, { available: true, machines: ['m1'] });
+  assert.equal(view.controls.resume.available, false);
+  assert.equal(view.controls['pause-intake'].available, true);
 });

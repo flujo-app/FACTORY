@@ -15,11 +15,20 @@ export const OPERATOR_USAGE = `Usage: factory operator <command> ...
   resize <fleet folder> --machines <n>  grows the fleet, or parks its highest machines (m0 always stays).
   clear <fleet folder> --machine <mN>   a machine reported as failing is started again when it stops.
   pause-intake | resume-intake <fleet folder>
+  pause <fleet folder> --why <reason>  stops every machine (after a running job); requests and light rounds go on.
+  resume <fleet folder>               starts the machines of a paused fleet again.
+  set-goal <fleet folder> --text <goal>  the fleet's goal from now on; every team lead is told.
+  set-priority <fleet folder> --issues <n>[,<n>...]  the issues the intake hands out first ("--issues none" clears it).
+  cancel-task <fleet folder> --task <task id>   cancels a piece of the intake (it waits for a person).
+  retry-task <fleet folder> --task <task id> [--fresh-team]  sends a piece round again, with a fresh team if asked.
   view <fleet folder> [--id <name>]  what a screen shows of the fleet (machines, agents, board, messages, feed) as JSON.
-  present --fleet <name>=<fleet folder> [--fleet ...] [--token-file <file>] [--port 4344]
-                                      serves those views read-only on 127.0.0.1 for FLUJO's Waves view (bearer token
-                                      from the file or FACTORY_VIEWER_TOKEN; GET /v1/fleets, /v1/fleets/<name>).
-Requests go to the operator that runs the fleet; it takes them in its next round.
+  present --fleet <name>=<fleet folder> [--fleet ...] [--token-file <file>] [--control-token-file <file>] [--port 4344]
+                                      serves those views on 127.0.0.1 for FLUJO's Waves view (bearer token from the
+                                      file or FACTORY_VIEWER_TOKEN; GET /v1/fleets, /v1/fleets/<name>). With a control
+                                      token file (its own token) also POST /v1/fleets/<name>/requests and
+                                      GET /v1/fleets/<name>/requests/<id>: see FLEET_OPERATOR.md.
+Every request may say who sends it (--by <name>, shown in the feed). Requests go to the operator that runs the
+fleet; it takes them in its next round.
 `;
 
 function options(args) {
@@ -77,8 +86,16 @@ export async function runOperatorCli(argv, { out = process.stdout, err = process
       request = { kind: 'rollout', bundlePath, changes };
     } else if (command === 'resize') request = { kind: 'resize', machines: Number(values.machines) };
     else if (command === 'clear') request = { kind: 'clear', machine: values.machine };
-    else if (command === 'pause-intake' || command === 'resume-intake') request = { kind: command };
+    else if (['pause-intake', 'resume-intake', 'resume'].includes(command)) request = { kind: command };
+    else if (command === 'pause') request = { kind: 'pause', why: values.why };
+    else if (command === 'set-goal') request = { kind: 'set-goal', text: values.text };
+    else if (command === 'set-priority') {
+      const list = typeof values.issues === 'string' ? values.issues : '';
+      request = { kind: 'set-priority', issues: list === 'none' ? [] : list.split(',').map(value => value.trim().replace(/^#/, '')).filter(Boolean).map(Number) };
+    } else if (command === 'cancel-task') request = { kind: 'cancel-task', taskId: values.task };
+    else if (command === 'retry-task') request = { kind: 'retry-task', taskId: values.task, freshTeam: values['fresh-team'] === true };
     else throw new Error(OPERATOR_USAGE.trim());
+    if (typeof values.by === 'string') request.by = values.by;
     const id = requestFleetOperator(directory, request);
     out.write(`Request ${id} filed; the operator takes it in its next round (factory operator status ${rest[0]}).\n`);
     return 0;
@@ -96,14 +113,16 @@ async function present(args, { out, signal }) {
     if (name === '--fleet' && typeof value === 'string' && value.includes('=')) {
       const [id, folder] = value.split(/=(.*)/s, 2);
       fleets.push({ id, directory: resolve(folder) });
-    } else if (['--token-file', '--port'].includes(name) && typeof value === 'string') settings[name.slice(2)] = value;
+    } else if (['--token-file', '--control-token-file', '--port'].includes(name) && typeof value === 'string') settings[name.slice(2)] = value;
     else throw new Error(OPERATOR_USAGE.trim());
   }
   for (const fleet of fleets) if (!existsSync(join(fleet.directory, 'fleet.json'))) throw new Error(`No fleet.json in ${fleet.directory} (fleet ${fleet.id}).`);
   const token = await loadViewerToken({ tokenFile: settings['token-file'] && resolve(settings['token-file']) });
-  const server = await startFleetPresentationServer({ fleets, token, port: settings.port === undefined ? 4344 : Number(settings.port) });
+  // The control token comes only from its own private file (checked like the viewer token's file).
+  const controlToken = settings['control-token-file'] ? await loadViewerToken({ tokenFile: resolve(settings['control-token-file']) }) : undefined;
+  const server = await startFleetPresentationServer({ fleets, token, controlToken, port: settings.port === undefined ? 4344 : Number(settings.port) });
   const address = server.address();
-  out.write(`${JSON.stringify({ listening: { host: address.address, port: address.port }, fleets: fleets.map(fleet => fleet.id), scope: 'cloud-lite-fleets', capabilities: { fleets: true, commands: false } })}\n`);
+  out.write(`${JSON.stringify({ listening: { host: address.address, port: address.port }, fleets: fleets.map(fleet => fleet.id), scope: 'cloud-lite-fleets', capabilities: { fleets: true, commands: Boolean(controlToken) } })}\n`);
   await new Promise(done => {
     const stop = () => { server.close(done); server.closeIdleConnections(); };
     process.once('SIGINT', stop); process.once('SIGTERM', stop);
@@ -115,6 +134,9 @@ async function present(args, { out, signal }) {
 /** The status in a few plain lines. */
 export function plainStatus(status) {
   const f = status.fleet, lines = [`Fleet ${f.app} (run ${f.runId}): ${f.machines} machines × ${f.agentsPerMachine} agents, ${f.model}, reasoning effort ${f.reasoningEffort}. Status at ${status.at}.`];
+  if (status.paused) lines.push(`PAUSED since ${status.paused.since}${status.paused.by ? ` by ${status.paused.by}` : ''}: ${status.paused.why}${status.paused.stopped ? ' (machines stopped)' : ' (machines stopping)'}${status.paused.resuming ? '; resuming' : ''}.`);
+  if (status.goal) lines.push(`Goal (set ${status.goal.setAt}${status.goal.by ? ` by ${status.goal.by}` : ''}, told to ${status.goal.told} lead(s)): ${status.goal.text.slice(0, 200)}`);
+  if (status.priority?.length) lines.push(`Priority: ${status.priority.map(n => `#${n}`).join(', ')} first.`);
   if (status.agents) lines.push(`Agents: ${status.agents.total} on the board, ${status.agents.working} working, ${status.agents.broken} broken, ${status.agents.starting} starting.`);
   for (const machine of status.machines) {
     const notes = [machine.bundle !== 'current' && `bundle ${machine.bundle}`, machine.restarts && `${machine.restarts} restart(s)`,

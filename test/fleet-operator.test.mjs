@@ -4,7 +4,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { validateCloudLitePlan, secret, hash } from '../src/cloud-lite/protocol.mjs';
 import { FactoryCloudLiteFleet, RUNTIME_SETTINGS_COMMAND } from '../src/cloud-lite/fleet.mjs';
-import { createFleetOperator, requestFleetOperator, readFleetOperatorStatus, runOperatorCli, validateOperatorRequest } from '../src/fleet-operator/index.mjs';
+import { createFleetOperator, requestFleetOperator, readFleetOperatorStatus, readFleetOperatorRequest, runOperatorCli, validateOperatorRequest, readFleetView, createFleetPresentationServer } from '../src/fleet-operator/index.mjs';
 import { teamsOf } from '../src/issue-intake/index.mjs';
 import { tempDir } from './support/temp-dir.mjs';
 
@@ -298,4 +298,296 @@ test('requests are checked before they are filed, and the CLI files them and sho
   assert.match(out.at(-1), /m2 {3}started/);
   assert.equal(readFleetOperatorStatus(fleet.directory).fleet.endpoints[0], 'https://model-b.example.test/v1');
   operator.release();
+});
+
+/* ---------------- controls (FACTORY#160) ---------------- */
+const feedOf = fleet => readFileSync(join(fleet.directory, 'operator', 'feed.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+/** Messages sent to agents through the board (fleet.command), recorded. */
+function recordCommands(fleet) {
+  const sent = [], read = fleet.request;
+  fleet.request = async (path, body) => {
+    if (path === '/operator/command') { sent.push(body); return { ok: true }; }
+    return read(path, body);
+  };
+  return sent;
+}
+
+test('pause stops the machines after the running job, keeps light rounds that report paused, and resume starts them again (#159)', async () => {
+  const setup = await deployed(), { fly, fleet } = setup;
+  let clock = Date.parse('2026-12-14T13:00:00Z');
+  const intake = fakeIntake();
+  const operator = operatorFor(setup, { intake, now: () => clock });
+  operator.acquire();
+  await operator.tick();
+  const rounds = intake.rounds.length;
+  // A money stop from the app, filed like any request.
+  const pauseId = requestFleetOperator(fleet.directory, { kind: 'pause', why: 'GPU credit is used up', by: 'money guard' });
+  let status = await operator.tick();
+  assert.equal(status.state, 'paused');
+  assert.deepEqual([status.paused.why, status.paused.by, status.paused.stopped], ['GPU credit is used up', 'money guard', true]);
+  assert.ok(fly.state.machines.every(machine => machine.state === 'stopped'), 'every machine is stopped');
+  assert.equal(status.intake.paused, 'fleet paused');
+  assert.equal(intake.rounds.length, rounds, 'no intake round while paused');
+  // Light rounds go on: the status keeps its time, machines stay stopped (not restarted), requests are still taken.
+  clock += 60_000;
+  const rollout = requestFleetOperator(fleet.directory, { kind: 'rollout', changes: { reasoningEffort: 'xhigh' }, by: 'mario' });
+  status = await operator.tick();
+  assert.equal(status.at, new Date(clock).toISOString());
+  assert.equal(status.state, 'paused');
+  assert.deepEqual(fly.state.starts, [], 'the health check leaves a paused fleet alone');
+  assert.equal(status.jobs.find(job => job.id === rollout).status, 'pending', 'jobs wait for the resume');
+  assert.equal(operator.settle(), null);
+  assert.match(status.requests.find(entry => entry.id === rollout).text, /runs once the fleet is resumed/);
+  assert.equal(status.requests.find(entry => entry.id === pauseId).status, 'done');
+  // The screen shows Paused with the reason, not "Not reporting".
+  const view = readFleetView(fleet.directory, { fleetId: 'velita-a', now: clock });
+  assert.equal(view.state, 'paused');
+  assert.deepEqual([view.paused.why, view.paused.by, view.paused.stopped], ['GPU credit is used up', 'money guard', true]);
+  assert.equal(view.controls.pause.available, false); assert.equal(view.controls.resume.available, true);
+  assert.equal(view.controls.rollout.available, false); assert.match(view.controls.rollout.why, /paused/);
+  // Resume: the machines start, the waiting rollout runs, the intake goes on.
+  const { id: resumeId, ...resumed } = await operator.resume({ by: 'mario' });
+  assert.equal(resumed.status, 'running');
+  status = await operator.tick();
+  await operator.settle();
+  assert.equal(status.state, 'running'); assert.equal(status.paused, null);
+  assert.ok(fly.state.machines.every(machine => machine.state === 'started'));
+  assert.equal(readFleetOperatorRequest(fleet.directory, resumeId).status, 'done');
+  status = operator.writeStatus();
+  assert.equal(status.history[0].id, rollout); assert.equal(status.history[0].status, 'done', status.history[0].lastError);
+  assert.equal(readFleetOperatorRequest(fleet.directory, rollout).status, 'done');
+  await operator.tick();
+  assert.ok(intake.rounds.length > rounds, 'the intake runs again');
+  const types = feedOf(fleet).map(line => line.type);
+  for (const type of ['operator.paused', 'operator.machines_stopped', 'operator.resume_requested', 'operator.resumed']) assert.ok(types.includes(type), type);
+  assert.equal(feedOf(fleet).find(line => line.type === 'operator.paused').by, 'money guard');
+  // A second pause after a resume stops the machines again (its own stop cycle).
+  await operator.pause({ why: 'night', by: 'mario' });
+  await operator.tick();
+  assert.ok(fly.state.machines.every(machine => machine.state === 'stopped'));
+  // Resume without a pause changes nothing.
+  await operator.resume();
+  await operator.tick();
+  const plain = await operator.resume();
+  assert.equal(plain.status, 'done'); assert.equal(readFleetOperatorRequest(fleet.directory, plain.id).text, 'The fleet was not paused.');
+  operator.release();
+});
+
+test('a pause filed while a rollout runs waits for it; parked machines stop again after the resume', async () => {
+  const setup = await deployed(), { fly, fleet } = setup;
+  const intake = fakeIntake();
+  const operator = operatorFor(setup, { intake });
+  operator.acquire();
+  await operator.resize({ machines: 2 });
+  await operator.tick(); await operator.tick();
+  assert.equal(fly.state.machines[2].state, 'stopped', 'm2 is parked');
+  // During the rollout's first machine check, a pause is filed and a round runs: the machines are not stopped under it.
+  let checked = false;
+  fly.state.onExec = async () => {
+    if (checked) return; checked = true;
+    requestFleetOperator(fleet.directory, { kind: 'pause', why: 'maintenance' });
+    const status = await operator.tick();
+    assert.equal(status.paused.stopped, false);
+  };
+  const job = await operator.rollout({ reasoningEffort: 'xhigh' });
+  assert.equal(job.status, 'done', job.lastError);
+  fly.state.onExec = null;
+  let status = await operator.tick();
+  assert.equal(status.paused.stopped, true);
+  assert.ok(fly.state.machines.every(machine => machine.state === 'stopped'));
+  await operator.resume();
+  await operator.tick();
+  // fleet.start() started every machine, the parked one too: it drains and stops again.
+  status = await operator.tick();
+  assert.equal(fly.state.machines[2].state, 'stopped');
+  assert.ok(status.machines[2].parked);
+  assert.deepEqual([fly.state.machines[0].state, fly.state.machines[1].state], ['started', 'started']);
+  operator.release();
+});
+
+test('set-goal tells every lead once; set-priority puts its issues first in the intake queue', async () => {
+  const setup = await deployed(), { fleet } = setup;
+  const sent = recordCommands(fleet);
+  const intake = fakeIntake();
+  intake.order = queue => [...queue].sort((a, b) => a.issue - b.issue);
+  intake.tick = async ({ observation }) => { intake.rounds.push({ observation: Boolean(observation) }); return { queue: intake.order([{ issue: 5 }, { issue: 9 }, { issue: 2 }, { issue: 7 }]), events: [] }; };
+  intake.cfg = { label: 'swarm' };
+  const operator = operatorFor(setup, { intake });
+  operator.acquire();
+  const goal = await operator.setGoal({ text: 'Make the first minute say wow', by: 'mario' });
+  assert.equal(goal.status, 'done');
+  let status = await operator.tick();
+  assert.deepEqual(sent.map(body => body.recipient), ['m0-a0', 'm1-a0', 'm2-a0']);
+  assert.ok(sent.every(body => body.action === 'message' && body.message.includes('Make the first minute say wow') && body.message.includes('mario')));
+  assert.deepEqual([status.goal.text, status.goal.by, status.goal.told], ['Make the first minute say wow', 'mario', 3]);
+  await operator.tick();
+  assert.equal(sent.length, 3, 'told once');
+  assert.equal(readFleetView(fleet.directory, { fleetId: 'a' }).fleet.goal, 'Make the first minute say wow');
+  assert.equal(fleet.state.plan.goal, 'Work on operator jobs', 'the run keeps its plan (its identity)');
+  // Priority: 9 then 7 first, the rest in the app's own order.
+  assert.deepEqual(intake.order([{ issue: 5 }, { issue: 9 }, { issue: 2 }, { issue: 7 }]).map(piece => piece.issue), [2, 5, 7, 9]);
+  await operator.setPriority({ issues: [9, 7], by: 'mario' });
+  assert.deepEqual(intake.order([{ issue: 5 }, { issue: 9 }, { issue: 2 }, { issue: 7 }]).map(piece => piece.issue), [9, 7, 2, 5]);
+  status = await operator.tick();
+  assert.deepEqual(status.priority, [9, 7]);
+  const view = readFleetView(fleet.directory, { fleetId: 'a' });
+  assert.deepEqual(view.intake.priority, [9, 7]);
+  assert.deepEqual(view.controls.addWork.label, 'swarm');
+  // Saved in the fleet folder: a new operator keeps it.
+  operator.release();
+  const next = operatorFor(setup, { intake });
+  assert.deepEqual(next.state.priority, [9, 7]);
+  next.acquire();
+  await next.setPriority({ issues: [] });
+  assert.deepEqual(next.state.priority, []);
+  next.release();
+  assert.throws(() => validateOperatorRequest({ kind: 'set-priority', issues: [3, 3] }), /different issue numbers/);
+  assert.throws(() => validateOperatorRequest({ kind: 'set-priority', issues: ['3'] }), /issue numbers/);
+  assert.throws(() => validateOperatorRequest({ kind: 'set-goal', text: '  ' }), /goal is text/);
+});
+
+test('cancel-task and retry-task are carried out by the intake; without an intake they are refused', async () => {
+  const setup = await deployed(), { fleet } = setup;
+  const intake = fakeIntake(), done = [];
+  intake.cancelTask = async (taskId, { by }) => { if (taskId === 'velita-404') throw new Error('velita-404 is not a piece this intake handed out.'); done.push(['cancel', taskId, by]); return `${taskId} is cancelled.`; };
+  intake.retryTask = async (taskId, { freshTeam, by }) => { done.push(['retry', taskId, freshTeam, by]); return `${taskId} goes round again.`; };
+  const operator = operatorFor(setup, { intake });
+  operator.acquire();
+  const cancel = requestFleetOperator(fleet.directory, { kind: 'cancel-task', taskId: 'velita-12', by: 'mario' });
+  const retry = requestFleetOperator(fleet.directory, { kind: 'retry-task', taskId: 'velita-13-a2', freshTeam: true, by: 'mario' });
+  const missing = requestFleetOperator(fleet.directory, { kind: 'cancel-task', taskId: 'velita-404' });
+  await operator.tick();
+  assert.deepEqual(done, [['cancel', 'velita-12', 'mario'], ['retry', 'velita-13-a2', true, 'mario']]);
+  assert.deepEqual([cancel, retry, missing].map(id => readFleetOperatorRequest(fleet.directory, id).status), ['done', 'done', 'refused']);
+  assert.match(readFleetOperatorRequest(fleet.directory, missing).text, /not a piece/);
+  const feed = feedOf(fleet);
+  assert.equal(feed.find(line => line.type === 'operator.task_cancelled').by, 'mario');
+  assert.equal(feed.find(line => line.type === 'operator.task_retried').taskId, 'velita-13-a2');
+  // Busy intake: the action waits for the next round.
+  intake.busy = true;
+  const later = requestFleetOperator(fleet.directory, { kind: 'retry-task', taskId: 'velita-14' });
+  await operator.tick();
+  assert.equal(readFleetOperatorRequest(fleet.directory, later).status, 'queued');
+  intake.busy = false;
+  await operator.tick();
+  assert.equal(readFleetOperatorRequest(fleet.directory, later).status, 'done');
+  operator.release();
+  // No intake: refused with the reason.
+  const bare = operatorFor(setup);
+  bare.acquire();
+  const refused = await bare.tick().then(() => requestFleetOperator(fleet.directory, { kind: 'cancel-task', taskId: 'velita-12' }));
+  await bare.tick();
+  assert.equal(readFleetOperatorRequest(fleet.directory, refused).status, 'refused');
+  assert.match(readFleetOperatorRequest(fleet.directory, refused).text, /no issue intake/);
+  assert.throws(() => validateOperatorRequest({ kind: 'cancel-task', taskId: 12 }), /Name the board task/);
+  assert.throws(() => validateOperatorRequest({ kind: 'retry-task', taskId: 'velita-1', freshTeam: 'yes' }), /true or false/);
+  assert.throws(() => validateOperatorRequest({ kind: 'pause' }), /says why/);
+  assert.throws(() => validateOperatorRequest({ kind: 'resume', by: 'a\nb' }), /one line/);
+  bare.release();
+});
+
+test('the control door: own token, only the listed kinds, every field checked, progress per request, by in the feed', async t => {
+  const setup = await deployed(), { fleet } = setup;
+  const VIEWER = 'fleetview0123456789abcdefABCDEF_-fleetview', CONTROL = 'control0123456789abcdefABCDEF_-control-door';
+  assert.throws(() => createFleetPresentationServer({ token: VIEWER, controlToken: VIEWER, fleets: [{ id: 'a', directory: fleet.directory }] }), /own token/);
+  const server = createFleetPresentationServer({ token: VIEWER, controlToken: CONTROL, fleets: [{ id: 'velita-a', directory: fleet.directory }] });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (body, token = CONTROL, headers = { 'Content-Type': 'application/json' }) => fetch(`${base}/v1/fleets/velita-a/requests`,
+    { method: 'POST', headers: { Authorization: `Bearer ${token}`, ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
+  const get = (path, token = VIEWER) => fetch(base + path, { headers: { Authorization: `Bearer ${token}` } });
+  const codeOf = async response => [response.status, (await response.json()).error?.code];
+
+  assert.deepEqual((await (await get('/v1/fleets')).json()).capabilities.commands, true);
+  assert.deepEqual(await codeOf(await post({ kind: 'resume', by: 'mario' }, VIEWER)), [403, 'CONTROL_TOKEN_REQUIRED']);
+  assert.deepEqual(await codeOf(await post({ kind: 'resume', by: 'mario' }, 'x'.repeat(40))), [401, 'UNAUTHORIZED']);
+  assert.deepEqual(await codeOf(await post({ kind: 'reboot', by: 'mario' })), [400, 'UNKNOWN_KIND']);
+  assert.deepEqual(await codeOf(await post({ kind: 'resume' })), [400, 'MISSING_FIELD']);
+  assert.deepEqual(await codeOf(await post({ kind: 'resume', by: 'mario', machines: 3 })), [400, 'UNKNOWN_FIELD']);
+  assert.deepEqual(await codeOf(await post({ kind: 'pause', by: 'mario' })), [400, 'MISSING_FIELD']);
+  assert.deepEqual(await codeOf(await post({ kind: 'resize', by: 'mario', machines: '4' })), [400, 'INVALID_FIELD']);
+  assert.deepEqual(await codeOf(await post({ kind: 'rollout', by: 'mario', bundlePath: '/tmp/x.tgz' })), [400, 'UNKNOWN_FIELD'], 'no bundle over the door');
+  assert.deepEqual(await codeOf(await post({ kind: 'rollout', by: 'mario', reasoningEffort: 'medium' })), [400, 'INVALID_FIELD'], 'not an effort this model lists');
+  assert.deepEqual(await codeOf(await post({ kind: 'rollout', by: 'mario', endpoints: ['http://plain.example/v1'] })), [400, 'INVALID_FIELD']);
+  assert.deepEqual(await codeOf(await post({ kind: 'rollout', by: 'mario' })), [400, 'MISSING_FIELD']);
+  assert.deepEqual(await codeOf(await post({ kind: 'clear', by: 'mario', machine: { m: 3 } })), [400, 'INVALID_FIELD']);
+  assert.deepEqual(await codeOf(await post({ kind: 'set-priority', by: 'mario', issues: 'all' })), [400, 'INVALID_FIELD']);
+  assert.deepEqual(await codeOf(await post({ kind: 'cancel-task', by: 'mario', taskId: '../x' })), [400, 'INVALID_FIELD']);
+  assert.deepEqual(await codeOf(await post('{not json')), [400, 'INVALID_JSON']);
+  assert.deepEqual(await codeOf(await post([1, 2])), [400, 'INVALID_REQUEST']);
+  assert.deepEqual(await codeOf(await post({ kind: 'resume', by: 'mario' }, CONTROL, { 'Content-Type': 'text/plain' })), [415, 'JSON_REQUIRED']);
+  assert.deepEqual(await codeOf(await post({ kind: 'set-goal', by: 'mario', text: 'x'.repeat(20_000) })), [413, 'BODY_TOO_LARGE']);
+  assert.deepEqual(await codeOf(await fetch(`${base}/v1/fleets/velita-a`, { method: 'POST', headers: { Authorization: `Bearer ${CONTROL}` } })), [405, 'METHOD_NOT_ALLOWED']);
+  assert.deepEqual(await codeOf(await fetch(`${base}/v1/fleets/velita-a/requests`, { method: 'DELETE', headers: { Authorization: `Bearer ${CONTROL}` } })), [405, 'METHOD_NOT_ALLOWED']);
+  assert.equal(existsSync(join(fleet.directory, 'operator', 'requests')) ? readdirSync(join(fleet.directory, 'operator', 'requests')).length : 0, 0, 'nothing refused was filed');
+
+  // Every kind the door takes, filed and carried out by the running operator.
+  const intake = fakeIntake();
+  intake.cancelTask = async taskId => `${taskId} is cancelled.`; intake.retryTask = async taskId => `${taskId} goes round again.`;
+  intake.order = queue => queue; intake.cfg = { label: 'swarm' };
+  recordCommands(fleet);
+  const operator = operatorFor(setup, { intake });
+  operator.acquire();
+  await operator.tick();
+  const bodies = [
+    { kind: 'pause-intake' }, { kind: 'resume-intake' }, { kind: 'set-goal', text: 'Ship the voice first' }, { kind: 'set-priority', issues: [12, 7] },
+    { kind: 'cancel-task', taskId: 'velita-12' }, { kind: 'retry-task', taskId: 'velita-7', freshTeam: true }, { kind: 'clear', machine: 'm2' },
+    { kind: 'rollout', reasoningEffort: 'xhigh', endpoints: ['https://model-b.example.test/v1'] }, { kind: 'resize', machines: 3 },
+    { kind: 'pause', why: 'checking the bill' }, { kind: 'resume' },
+  ];
+  const ids = [];
+  for (const body of bodies) {
+    const response = await post({ ...body, by: 'mario' });
+    const answer = await response.json();
+    assert.equal(response.status, 202, `${body.kind}: ${JSON.stringify(answer)}`);
+    assert.deepEqual([answer.request.kind, answer.request.status, answer.request.by], [body.kind, 'waiting', 'mario']);
+    ids.push(answer.request.id);
+    // Rounds in between: a pause filed with the others would be undone at once by the resume after it.
+    await operator.tick(); await operator.settle(); await operator.tick();
+  }
+  for (const [index, id] of ids.entries()) {
+    const answer = await (await get(`/v1/fleets/velita-a/requests/${id}`)).json();
+    assert.equal(answer.request.status, 'done', `${bodies[index].kind}: ${answer.request.text}`);
+  }
+  assert.deepEqual(fleet.state.plan.modelProvider.baseUrls, ['https://model-b.example.test/v1']);
+  assert.equal(fleet.state.plan.reasoningEffort, 'xhigh');
+  // Every request is in the feed with who sent it.
+  const feed = feedOf(fleet).filter(line => line.request && ids.includes(line.request));
+  for (const id of ids) assert.ok(feed.some(line => line.request === id && line.by === 'mario'), `feed line for ${bodies[ids.indexOf(id)].kind}`);
+  const view = (await (await get('/v1/fleets/velita-a')).json()).fleet;
+  assert.ok(view.feed.some(line => line.by === 'mario'));
+  assert.equal(view.fleet.goal, 'Ship the voice first');
+  // Sent twice with one requestId: the first one stands.
+  const first = await post({ kind: 'set-goal', text: 'Once', by: 'mario', requestId: 'flujo-goal-1' });
+  assert.equal(first.status, 202);
+  const again = await post({ kind: 'set-goal', text: 'Twice', by: 'mario', requestId: 'flujo-goal-1' });
+  assert.equal(again.status, 200);
+  assert.equal(readdirSync(join(fleet.directory, 'operator', 'requests')).length, 1);
+  await operator.tick();
+  assert.equal(operator.state.goal.text, 'Once');
+  assert.deepEqual(await codeOf(await get('/v1/fleets/velita-a/requests/nothing-here')), [404, 'REQUEST_NOT_FOUND']);
+  assert.deepEqual(await codeOf(await get('/v1/fleets/velita-a/requests/NOPE')), [404, 'REQUEST_NOT_FOUND']);
+  operator.release();
+});
+
+test('the CLI files the new requests', async () => {
+  const setup = await deployed(), { fleet } = setup;
+  const out = [], err = [];
+  const io = { out: { write: text => out.push(text) }, err: { write: text => err.push(text) } };
+  assert.equal(await runOperatorCli(['pause', fleet.directory, '--why', 'night', '--by', 'mario'], io), 0, err.join(''));
+  assert.equal(await runOperatorCli(['pause', fleet.directory], io), 1);
+  assert.match(err.at(-1), /says why/);
+  assert.equal(await runOperatorCli(['resume', fleet.directory], io), 0);
+  assert.equal(await runOperatorCli(['set-goal', fleet.directory, '--text', 'Voice first'], io), 0);
+  assert.equal(await runOperatorCli(['set-priority', fleet.directory, '--issues', '#12,7'], io), 0);
+  assert.equal(await runOperatorCli(['set-priority', fleet.directory, '--issues', 'none'], io), 0);
+  assert.equal(await runOperatorCli(['cancel-task', fleet.directory, '--task', 'velita-12'], io), 0);
+  assert.equal(await runOperatorCli(['retry-task', fleet.directory, '--task', 'velita-12', '--fresh-team'], io), 0);
+  const filed = readdirSync(join(fleet.directory, 'operator', 'requests')).map(name => JSON.parse(readFileSync(join(fleet.directory, 'operator', 'requests', name), 'utf8')));
+  const byKind = kind => filed.filter(request => request.kind === kind);
+  assert.deepEqual([byKind('pause')[0].why, byKind('pause')[0].by], ['night', 'mario']);
+  assert.deepEqual(byKind('set-priority').map(request => request.issues).sort((a, b) => a.length - b.length), [[], [12, 7]]);
+  assert.equal(byKind('retry-task')[0].freshTeam, true);
+  assert.equal(byKind('set-goal')[0].text, 'Voice first');
 });

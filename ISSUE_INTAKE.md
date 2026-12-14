@@ -40,6 +40,11 @@ it no longer needs a conductor of its own for this.
    always means "take it again": a handed-back piece or a handed-back gold check gets a fresh
    team, with `maxTeams` counting from zero again. Taking the label off (or closing the issue)
    while a piece is built stops it and pauses its board task.
+10. **A person can step in.** `cancelTask(taskId, { by })` stops a piece (its board task is paused, an
+   open PR of it closes) and leaves it waiting for a person, like a handed-back piece.
+   `retryTask(taskId, { freshTeam, by })` sends a piece round again as a new try (`-aN`), with the
+   label put back; with `freshTeam` the teams that tried it are avoided. The fleet operator's
+   `cancel-task` and `retry-task` requests call these ([FLEET_OPERATOR.md](FLEET_OPERATOR.md)).
 
 The intake keeps its own records in one JSON file and starts where it stopped after a restart.
 
@@ -108,7 +113,7 @@ labels and returns the queue, so the app can decide to start the machines.
 | `maxChangedLines` | `800` | Larger changes go back to the team. |
 | `tasksPerTeam` | `4` | Pieces a team holds at once. |
 | `shard`, `claims` | none | Several fleets on one repository. |
-| `priority` or `order` | by issue number | Issues listed in `priority` go first; `order(queue)` replaces the order. |
+| `priority` or `order` | by issue number | Issues listed in `priority` go first; `order(queue)` replaces the order. Under the fleet operator, its `set-priority` list goes before both. |
 | `texts` | plain defaults | `app`, `finalReview`, `checks`, `held`, `rules` and the rest of the brief. |
 
 ### What stays with the app

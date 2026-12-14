@@ -96,6 +96,10 @@ export const comments = {
   anotherTeam: (task, why, tried, maxTeams) => `${what(task)}: ${why}\n\nA fresh team takes it now (try ${tried + 1} of ${maxTeams}).`,
   finalReview: (task, why, tried, texts) => `${what(task)}: ${tried} team(s) could not finish it. Last time: ${why}\n\nIt waits for ${texts.finalReview}.`,
   handedBack: (task, why) => `Handing ${task.item ? `\`${task.item}\`` : 'this issue'} back: ${why}`,
+  cancelled: (task, who, label) => `${what(task)}: cancelled${who} from the fleet's controls (task \`${task.taskId}\`). It waits for a person; putting the \`${label}\` label back hands it over again.`,
+  cancelledPr: (task, who) => `Closed: the piece (task \`${task.taskId}\`) was cancelled${who} from the fleet's controls.`,
+  retried: (task, who, fresh) => `${what(task)}: sent round again${who} from the fleet's controls${fresh ? '; a team that has not tried it takes it' : ''}.`,
+  retriedPr: (task, who) => `Closed: the piece (task \`${task.taskId}\`) was sent round again${who} from the fleet's controls; a new try opens its own pull request.`,
   evidence: (task, reviewer, evidence, rationale) => `${task.kind === 'verify' ? 'Gold check' : `The fleet checked ${task.item ? `\`${task.item}\`` : 'this issue'} point by point`} on current main (team ${task.team}, task \`${task.taskId}\`); its reviewer (${reviewer}) accepted the evidence:\n\n${evidence}\n\n**Reviewer:** ${String(rationale ?? '').slice(0, 1500)}`,
   gold: texts => `Closed as gold; ${texts.finalReview} checks it again.`,
 };
