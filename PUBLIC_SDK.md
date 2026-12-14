@@ -880,7 +880,9 @@ To run the model yourself, `ModalSelfHostedModel` (CLI `factory-selfhost`) deplo
 bundled vLLM profile on your Modal account and returns this description from `endpoint()`,
 with its key from `key()`; see [selfhost/README.md](selfhost/README.md).
 `RunPodSelfHostedModel` does the same on RunPod GPU pods, with the same description and key
-([selfhost/runpod/README.md](selfhost/runpod/README.md)).
+([selfhost/runpod/README.md](selfhost/runpod/README.md)). A pod keeps the server command it was made with;
+`launchDrift({ profile, overrides })` says in plain words what a new deploy would run differently (or
+`null`), and the pools backend `runpodModelsBackend` uses it to replace outdated pods one at a time.
 
 Lite workers can run on a self-hosted, OpenAI-compatible model instead of the
 subscription login. Codex reaches it through the Responses API

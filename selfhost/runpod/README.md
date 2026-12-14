@@ -39,12 +39,18 @@ factory-selfhost deploy --cloud runpod --dir ./private/qwen4-r1 --profile qwen4a
   The vision encoder takes about 2 GiB of the GPU's memory, so the shared conversation cache holds about
   186,000 tokens less. A pod keeps the server command it was created with: a pod made before this (text only)
   serves text only until it is retired and deployed again; restarting a stopped one keeps its old command.
+  `model.launchDrift({ profile, overrides })` says what differs (or `null`), and the pools backend
+  `runpodModelsBackend` moves a pool onto the new command by itself, one pod at a time (below).
 - A gated model's pod gets `HF_TOKEN` from your environment when it is created. The token is never
   written to FACTORY's notes; without it the deploy is refused before anything is rented.
 - An account limit (for example 8 GPUs at once on RunPod's free usage tier) is a clear refusal
   (`409`, with RunPod's code); nothing is left running.
 - To scale one pod at a time, keep one folder per pod and drive them with the pools backend
-  `runpodModelsBackend` ([POOLS.md](../../POOLS.md)).
+  `runpodModelsBackend` ([POOLS.md](../../POOLS.md)). When the profile changes, it retires stopped pods
+  with the old command instead of starting them again, and replaces running ones one at a time: the new
+  pod starts beside the old one, takes over once it is ready, and only then is the old one retired, so
+  the pool never has fewer ready pods than before. A running program picks this up after it loads the
+  new FACTORY (restart it); `replaceOutdated: false` switches it off.
 
 ## Before you start
 
