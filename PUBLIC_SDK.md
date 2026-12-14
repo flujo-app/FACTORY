@@ -594,6 +594,40 @@ await fleet.updatePlan({ reasoningEffort: 'xhigh' }, {
   also repairs an update that FACTORY counted as done without this proof (#144). Once every
   Machine is proven, the same call changes nothing.
 
+#### Adding machines to a running fleet
+
+A running fleet grows without a new run: `grow` raises the plan's `machines` and keeps every other
+setting, `agentsPerMachine` included.
+
+```js
+await fleet.grow({ machines: 12 }, {
+  bundlePath: '/absolute/private/flujo-factory.tgz',
+  providerKey: await model.key(), deployKey: readOnlyDeployKey,
+});
+// { machines: 12, agents: 84, added: 3, addedMachines: [...], updated: 1, confirmed: 4, digest, bundleSha256 }
+```
+
+- **Checked first.** Only `machines`, as a whole number: any other field is refused, and so is a
+  smaller number. A fleet never shrinks; stop the machines it no longer needs instead.
+- **Same fleet.** The run, its Machines and volumes, the board with its tasks and messages, every
+  credential and each agent's session stay. The number of machines is not part of a fleet's identity
+  (`planIdentity`), so the board on m0 takes the larger plan as the same fleet: it raises its cell
+  ceiling and enrolls the new agents. A board refuses a plan with fewer machines than it has.
+- **What happens.** Each new agent gets its own board credential (the existing ones stay as they are),
+  the boot settings with every credential are staged again, and the new Machines and their volumes are
+  created as the journaled stages `m<i>.volume` and `m<i>.machine-create`, with the fleet's image and
+  the bundle at `bundlePath`. Each new Machine is then checked to run with the new settings (as in
+  `updatePlan`, it is updated again if Fly gave it an older secret), and m0 is updated last with them, so
+  its board knows the new agents. Until then the new Machines' runtimes wait for the board. The other
+  Machines keep running untouched; a turn in progress on m0 ends when it restarts and resumes after.
+- **Keys and bundle.** Give the same keys as to `deploy`. `bundlePath` is what the new Machines and
+  m0 run: a release with this change, since an older board refuses a larger plan. A plan with evidence
+  collection needs `evidenceTokens` for the new Machines too.
+- **Again.** A grow that stopped part way is finished by the same call: stages that succeeded are not
+  repeated and credentials are minted once. Until it is finished, another size or another bundle is
+  refused, and so are `updatePlan` and `deploy`. Once it is done, the same call changes nothing and
+  returns `{ unchanged: true }`. Afterwards, `deploy` takes the grown plan (keep your plan file in step).
+
 The coordinator lives on the first machine and retains the one authoritative
 FactoryControl database on its volume. Orchestrators can message other
 orchestrators and their own machine's agents; subagents can message only their
@@ -895,7 +929,7 @@ await fleet.command('m0-a1', { id: 'job-1', action: 'message', message: 'First j
   same `model` (a shared pool, more replicas, a new address or key) with `fleet.updatePlan({ modelProvider })`;
   see [Changing a running fleet's reasoning effort or model endpoint](#changing-a-running-fleets-reasoning-effort-or-model-endpoint).
   The board keeps its tasks, because the endpoint is not part of a fleet's identity (`planIdentity`);
-  any other plan change, including another `model`, is still refused.
+  any other plan change, including another `model`, is still refused, except more machines (`fleet.grow`).
 - **`efforts`** (optional) lists the reasoning efforts the served model accepts, when it accepts only
   some; `ModalSelfHostedModel` and `RunPodSelfHostedModel` fill it in from the profile. A plan whose
   `reasoningEffort` is not in the list is refused (FLUJO workers send no effort, so theirs is not checked).

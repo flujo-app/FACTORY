@@ -76,13 +76,15 @@ export const PLAN_UPDATES = Object.freeze(['reasoningEffort', 'modelProvider']);
 const canonical = value => Array.isArray(value) ? value.map(canonical)
   : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
 /**
- * What makes a fleet the same fleet across restarts. Two settings are not part of it: a model provider's endpoint
+ * What makes a fleet the same fleet across restarts. Three settings are not part of it: a model provider's endpoint
  * (a fleet may move to another endpoint serving the same model: a shared pool, more replicas, a new address), so only
- * the served model's name counts, and the reasoning effort, which each turn sends anew. Key order does not count.
+ * the served model's name counts; the reasoning effort, which each turn sends anew; and the number of machines, since
+ * a running fleet can grow (FactoryCloudLiteFleet.grow). A fleet never shrinks: whoever compares identities also
+ * refuses fewer machines. Key order does not count.
  */
 export function planIdentity(plan) {
   if (!plan || typeof plan !== 'object') return plan;
-  const { reasoningEffort, ...identity } = plan;
+  const { reasoningEffort, machines, ...identity } = plan;
   if (identity.modelProvider) identity.modelProvider = { model: identity.modelProvider.model };
   return canonical(identity);
 }

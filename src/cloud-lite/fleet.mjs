@@ -257,12 +257,23 @@ export class FactoryCloudLiteFleet {
       if (localHosts.some(host => host !== reachableAs)) throw new TypeError(`Inside a container, localhost is the container itself; reach ${what} on this computer as http://${reachableAs}:<port>.`);
     }
   }
+  /** A grow that stopped part way is finished before anything else changes the plan or the machines. */
+  #requireNoGrow() {
+    const pending = this.state?.grow;
+    if (pending && !pending.completedAt) throw new Error(`This fleet is growing to ${pending.machines} machines; call grow({ machines: ${pending.machines} }) again to finish that first.`);
+  }
   async prepare(input) {
     if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
+    this.#requireNoGrow();
     const plan = validateCloudLitePlan(input);
     this.#requireReachable(plan);
     if (this.state) {
-      if (JSON.stringify(this.state.plan) !== JSON.stringify(plan)) throw new Error('Existing fleet binding differs.');
+      if (JSON.stringify(this.state.plan) !== JSON.stringify(plan)) {
+        if (plan.machines > this.state.plan.machines && JSON.stringify({ ...this.state.plan, machines: plan.machines }) === JSON.stringify(plan)) {
+          throw new Error(`Existing fleet binding differs: it has ${this.state.plan.machines} machines. Add machines to the running fleet with grow({ machines: ${plan.machines} }).`);
+        }
+        throw new Error('Existing fleet binding differs.');
+      }
     } else {
       const credentials = Object.fromEntries(agentInventory(plan).map(a => [a.id, secret()]));
       writeFileSync(join(this.directory, 'credentials.json'), JSON.stringify({ credentials, operatorToken: secret() }), { mode: 0o600, flag: 'wx' });
@@ -320,50 +331,58 @@ export class FactoryCloudLiteFleet {
       await this.fly(['secrets', 'import', '--app', plan.app, '--stage'], { input: `FACTORY_CLOUD_BOOTSTRAP_B64=${config}\n` });
       return { staged: true };
     });
-    for (let index = 0; index < plan.machines; index++) {
-      const name = `factory-${plan.runId}-m${index}`;
-      const volume = await this.stage(`m${index}.volume`, async () => {
-        const raw = await this.fly(['volumes', 'create', `factory_m${index}`, '--app', plan.app, '--region', plan.region, '--size', String(plan.diskGb), '--scheduled-snapshots=false', '--yes', '--json']);
-        const parsed = JSON.parse(raw); return { id: parsed.id ?? parsed.ID };
-      });
-      const upstream = await this.upstream();
-      const base = upstream.buildMachineConfig({ image, volumeId: volume.id, owner: plan.runId }, { idle: false, memoryMb: plan.memoryMb });
-      const config = { ...base, ...machineConfig(plan, { image, volumeId: volume.id, index, environment: {
-        FACTORY_MACHINE_INDEX: String(index), ...(index ? { FACTORY_BOARD_MACHINE_ID: this.state.machines[0]?.id } : {}),
-      } }) };
-      config.init = { exec: bundlePath ? ['/bin/bash', '/opt/factory-bootstrap.sh'] : ['node', '/opt/factory/bin/factory-cloud-runtime.mjs'] };
-      const configPath = join(this.directory, `m${index}.machine.json`); writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
-      const old = this.state.operations[`m${index}.machine`];
-      if (old?.state === 'unknown' && old.error?.includes('unknown flag: --json')) {
-        const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', plan.app, '--json']));
-        if (inventory.some(x => x.name === name || x.Name === name)) throw new Error('A machine exists despite the CLI validation refusal; retain the original outcome.');
-        this.state.operations[`m${index}.machine`] = { ...old, state: 'not_applied', reconciliation: 'Closed CLI argument refusal plus exact-name provider absence.' }; this.save();
-      }
-      // Fly's Machines API refuses a request body over 1 MB with a bare 400; refuse it here, before anything is journaled.
-      const requestBytes = Buffer.byteLength(JSON.stringify({ name, region: plan.region, config }))
-        + (bundlePath ? Math.ceil(statSync(bundlePath).size / 3) * 4 + Math.ceil(statSync(bootstrapPath).size / 3) * 4 + 200 : 0);
-      if (requestBytes > this.machineRequestLimit && !this.state.operations[`m${index}.machine-create`]) {
-        throw new Error('The machine request is over the Machines API limit of 1 MB; pack the SDK bundle with packFactorySdk(file, { worker: true }).');
-      }
-      const machine = await this.stage(`m${index}.machine-create`, async () => {
-        if (bundlePath) config.files = [
-          { guest_path: '/tmp/factory-sdk.tgz', raw_value: readFileSync(bundlePath).toString('base64') },
-          { guest_path: '/opt/factory-bootstrap.sh', raw_value: readFileSync(bootstrapPath).toString('base64') },
-        ];
-
-        // This is flujo-cloud's existing Machines API helper. No positional CLI
-        // image resolver, image build, registry login or push occurs here.
-        await upstream.createMachine({ app: plan.app, name, region: plan.region, config });
-        const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', plan.app, '--json']));
-        const matching = inventory.filter(x => x.name === name || x.Name === name);
-        if (matching.length !== 1) throw new Error('Exactly one original machine must be observed after creation.');
-        const value = matching[0]; const id = value.id ?? value.ID;
-        if (typeof id !== 'string' || !/^[a-zA-Z0-9-]+$/.test(id)) throw new Error('Provider machine identity was not confirmed.');
-        return { id, name, volumeId: volume.id, config: { cpuKind: plan.cpuKind, cpus: plan.cpus, memoryMb: plan.memoryMb, diskGb: plan.diskGb } };
-      });
-      if (!this.state.machines.some(x => x.id === machine.id)) { this.state.machines.push(machine); this.save(); }
-    }
+    for (let index = 0; index < plan.machines; index++) await this.#createMachine(index, { image, bundlePath, bootstrapPath });
     this.state.status = 'provisioned'; this.save(); return this.snapshot();
+  }
+  /**
+   * Create machine m<index> of the journal's plan with its own volume, as the journaled stages `m<index>.volume` and
+   * `m<index>.machine-create`: a stage that succeeded is not repeated, so a call that stopped part way continues here.
+   */
+  async #createMachine(index, { image, bundlePath, bootstrapPath, metadata = {} }) {
+    const plan = this.state.plan;
+    const name = `factory-${plan.runId}-m${index}`;
+    const volume = await this.stage(`m${index}.volume`, async () => {
+      const raw = await this.fly(['volumes', 'create', `factory_m${index}`, '--app', plan.app, '--region', plan.region, '--size', String(plan.diskGb), '--scheduled-snapshots=false', '--yes', '--json']);
+      const parsed = JSON.parse(raw); return { id: parsed.id ?? parsed.ID };
+    });
+    const upstream = await this.upstream();
+    const base = upstream.buildMachineConfig({ image, volumeId: volume.id, owner: plan.runId }, { idle: false, memoryMb: plan.memoryMb });
+    const config = { ...base, ...machineConfig(plan, { image, volumeId: volume.id, index, environment: {
+      FACTORY_MACHINE_INDEX: String(index), ...(index ? { FACTORY_BOARD_MACHINE_ID: this.state.machines[0]?.id } : {}),
+    } }) };
+    Object.assign(config.metadata, metadata);
+    config.init = { exec: bundlePath ? ['/bin/bash', '/opt/factory-bootstrap.sh'] : ['node', '/opt/factory/bin/factory-cloud-runtime.mjs'] };
+    const configPath = join(this.directory, `m${index}.machine.json`); writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+    const old = this.state.operations[`m${index}.machine`];
+    if (old?.state === 'unknown' && old.error?.includes('unknown flag: --json')) {
+      const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', plan.app, '--json']));
+      if (inventory.some(x => x.name === name || x.Name === name)) throw new Error('A machine exists despite the CLI validation refusal; retain the original outcome.');
+      this.state.operations[`m${index}.machine`] = { ...old, state: 'not_applied', reconciliation: 'Closed CLI argument refusal plus exact-name provider absence.' }; this.save();
+    }
+    // Fly's Machines API refuses a request body over 1 MB with a bare 400; refuse it here, before anything is journaled.
+    const requestBytes = Buffer.byteLength(JSON.stringify({ name, region: plan.region, config }))
+      + (bundlePath ? Math.ceil(statSync(bundlePath).size / 3) * 4 + Math.ceil(statSync(bootstrapPath).size / 3) * 4 + 200 : 0);
+    if (requestBytes > this.machineRequestLimit && !this.state.operations[`m${index}.machine-create`]) {
+      throw new Error('The machine request is over the Machines API limit of 1 MB; pack the SDK bundle with packFactorySdk(file, { worker: true }).');
+    }
+    const machine = await this.stage(`m${index}.machine-create`, async () => {
+      if (bundlePath) config.files = [
+        { guest_path: '/tmp/factory-sdk.tgz', raw_value: readFileSync(bundlePath).toString('base64') },
+        { guest_path: '/opt/factory-bootstrap.sh', raw_value: readFileSync(bootstrapPath).toString('base64') },
+      ];
+
+      // This is flujo-cloud's existing Machines API helper. No positional CLI
+      // image resolver, image build, registry login or push occurs here.
+      await upstream.createMachine({ app: plan.app, name, region: plan.region, config });
+      const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', plan.app, '--json']));
+      const matching = inventory.filter(x => x.name === name || x.Name === name);
+      if (matching.length !== 1) throw new Error('Exactly one original machine must be observed after creation.');
+      const value = matching[0]; const id = value.id ?? value.ID;
+      if (typeof id !== 'string' || !/^[a-zA-Z0-9-]+$/.test(id)) throw new Error('Provider machine identity was not confirmed.');
+      return { id, name, volumeId: volume.id, config: { cpuKind: plan.cpuKind, cpus: plan.cpus, memoryMb: plan.memoryMb, diskGb: plan.diskGb } };
+    });
+    if (!this.state.machines.some(x => x.id === machine.id)) { this.state.machines.push(machine); this.save(); }
+    return machine;
   }
   async request(path, body) {
     if (!this.connection) {
@@ -580,6 +599,7 @@ export class FactoryCloudLiteFleet {
     if (!changes || typeof changes !== 'object' || Array.isArray(changes) || !Object.keys(changes).length) throw new TypeError(`Name the settings to change: ${PLAN_UPDATES.join(' or ')}.`);
     const others = Object.keys(changes).filter(name => !PLAN_UPDATES.includes(name));
     if (others.length) throw new TypeError(`A running fleet can change only its ${PLAN_UPDATES.join(' and ')}; ${others.join(', ')} needs a new run.`);
+    this.#requireNoGrow();
     if (!this.state?.plan || this.state.machines?.length !== this.state.plan.machines) throw new Error('Deploy the whole fleet before changing its plan.');
     if (this.state.status === 'retired' || this.state.shutdownIntent) throw new Error('This fleet is shut down for good; its plan no longer changes.');
     if (!isAbsolute(bundlePath ?? '')) throw new TypeError('Select the absolute SDK tarball path: the bundle the machines run, or a newer one.');
@@ -612,45 +632,13 @@ export class FactoryCloudLiteFleet {
     await this.fly(['secrets', 'import', '--app', plan.app, '--stage'], { input: `FACTORY_CLOUD_BOOTSTRAP_B64=${settings}\n` });
     this.state.plan = plan; this.state.planUpdate.stagedAt = new Date().toISOString(); this.save();
     this.event('plan.staged', { digest });
-    const seconds = Math.round(timeoutMs / 1000);
     // Worker machines first and the board's machine last: the board keeps serving the others while they restart.
     let updated = 0;
     for (const machine of [...this.state.machines.slice(1), this.state.machines[0]]) {
       if (done[machine.id]) continue;
-      let original = await this.#ownedMachine(machine, 'A plan update');
-      const running = RUNNING.has(original.state);
-      // A running machine that already has this plan and bundle is only checked; a stopped one cannot be, so it is
-      // updated again (it stays stopped) to be sure it starts with these settings.
-      let load = !running || original.config?.metadata?.['factory.plan'] !== digest || original.config.metadata['factory.bundle'] !== bundleDigest;
-      let counted = false;
-      for (let attempt = 1; ; attempt++) {
-        if (load) {
-          // A new marker on every attempt makes each one a real change of the machine, so Fly loads the secrets again.
-          const metadata = { 'factory.plan': digest, 'factory.settings': `${settingsSha256.slice(0, 16)}.${Date.now().toString(36)}` };
-          let observed = await this.#replaceMachine(machine, original, { digest: bundleDigest, bundlePath, bootstrapPath, metadata, skipStart: !running });
-          if (!counted) { updated++; counted = true; }
-          this.event('plan.machine_updated', { machineId: machine.id, digest, running, attempt });
-          // One machine at a time: the next one waits until this one runs again.
-          const deadline = Date.now() + timeoutMs;
-          while (running && observed?.state !== 'started') {
-            if (Date.now() >= deadline) throw new Error(`Machine ${machine.name} has its new settings but did not run again within ${seconds} seconds. Look at it, then call updatePlan again with the same settings to update the other machines.`);
-            await new Promise(resolve => setTimeout(resolve, pollMs));
-            observed = JSON.parse(await this.fly(['machine', 'list', '--app', plan.app, '--json'])).find(value => value.id === machine.id);
-          }
-        }
-        if (!running) { done[machine.id] = 'stopped'; break; }
-        const seen = await this.#runtimeSettings(machine, Date.now() + timeoutMs, pollMs);
-        if (seen.settingsSha256 === settingsSha256) {
-          done[machine.id] = 'running';
-          this.event('plan.machine_confirmed', { machineId: machine.id, reasoningEffort: seen.reasoningEffort });
-          break;
-        }
-        this.event('plan.machine_settings_old', { machineId: machine.id, attempt, reasoningEffort: seen.reasoningEffort });
-        if (attempt >= SETTINGS_ATTEMPTS) {
-          throw new Error(`Machine ${machine.name} still starts with older settings (reasoning effort ${seen.reasoningEffort ?? 'unknown'}) after ${attempt} updates: Fly keeps giving it an older version of the app secret. Run \`flyctl secrets list --app ${plan.app}\` and look at the machine, then call updatePlan again with the same settings.`);
-        }
-        load = true; original = await this.#ownedMachine(machine, 'A plan update');
-      }
+      const outcome = await this.#loadSettings(machine, { digest, bundleDigest, bundlePath, bootstrapPath, settingsSha256, timeoutMs, pollMs, again: 'updatePlan' });
+      if (outcome.updated) updated++;
+      done[machine.id] = outcome.state;
       this.state.planUpdate.done = done; this.save();
     }
     this.state.runtimeBundles = { ...this.state.runtimeBundles, ...Object.fromEntries(this.state.machines.map(machine => [machine.id, bundleDigest])) };
@@ -661,10 +649,168 @@ export class FactoryCloudLiteFleet {
     return { updated, confirmed, stopped, digest, bundleSha256: bundleDigest, reasoningEffort: plan.reasoningEffort };
   }
   /**
+   * Load the staged settings into one of the journal's machines and prove that its runtime started with them. A running
+   * machine whose metadata already shows this plan and bundle is only checked; any other is updated with the bundle at
+   * `bundlePath` (a stopped one stays stopped and cannot be checked). A machine that boots with an older version of the
+   * app secret is updated again, up to three times. `again` names the call that finishes the work when this stops.
+   * Returns whether the machine is now 'running' (proven) or 'stopped', and whether it was updated.
+   */
+  async #loadSettings(machine, { digest, bundleDigest, bundlePath, bootstrapPath, settingsSha256, timeoutMs, pollMs, again }) {
+    const seconds = Math.round(timeoutMs / 1000), app = this.state.plan.app;
+    let original = await this.#ownedMachine(machine, 'A plan update');
+    const running = RUNNING.has(original.state);
+    let load = !running || original.config?.metadata?.['factory.plan'] !== digest || original.config.metadata['factory.bundle'] !== bundleDigest;
+    let updated = false;
+    for (let attempt = 1; ; attempt++) {
+      if (load) {
+        // A new marker on every attempt makes each one a real change of the machine, so Fly loads the secrets again.
+        const metadata = { 'factory.plan': digest, 'factory.settings': `${settingsSha256.slice(0, 16)}.${Date.now().toString(36)}` };
+        let observed = await this.#replaceMachine(machine, original, { digest: bundleDigest, bundlePath, bootstrapPath, metadata, skipStart: !running });
+        updated = true;
+        this.event('plan.machine_updated', { machineId: machine.id, digest, running, attempt });
+        // One machine at a time: the next one waits until this one runs again.
+        const deadline = Date.now() + timeoutMs;
+        while (running && observed?.state !== 'started') {
+          if (Date.now() >= deadline) throw new Error(`Machine ${machine.name} has its new settings but did not run again within ${seconds} seconds. Look at it, then call ${again} again with the same settings to update the other machines.`);
+          await new Promise(resolve => setTimeout(resolve, pollMs));
+          observed = JSON.parse(await this.fly(['machine', 'list', '--app', app, '--json'])).find(value => value.id === machine.id);
+        }
+      }
+      if (!running) return { state: 'stopped', updated };
+      const seen = await this.#runtimeSettings(machine, Date.now() + timeoutMs, pollMs, again);
+      if (seen.settingsSha256 === settingsSha256) {
+        this.event('plan.machine_confirmed', { machineId: machine.id, reasoningEffort: seen.reasoningEffort });
+        return { state: 'running', updated };
+      }
+      this.event('plan.machine_settings_old', { machineId: machine.id, attempt, reasoningEffort: seen.reasoningEffort });
+      if (attempt >= SETTINGS_ATTEMPTS) {
+        throw new Error(`Machine ${machine.name} still starts with older settings (reasoning effort ${seen.reasoningEffort ?? 'unknown'}) after ${attempt} updates: Fly keeps giving it an older version of the app secret. Run \`flyctl secrets list --app ${app}\` and look at the machine, then call ${again} again with the same settings.`);
+      }
+      load = true; original = await this.#ownedMachine(machine, 'A plan update');
+    }
+  }
+  /**
+   * Add machines to a running fleet without a new run: raise the plan's `machines` to `machines`, keeping every other
+   * setting (`agentsPerMachine` too). The run, its machines, volumes, board, tasks, credentials and the agents' sessions
+   * stay. The new agents get their own board credentials; the boot settings with all of them are staged again; the new
+   * machines and their volumes are created as the journaled stages `m<i>.volume` / `m<i>.machine-create`, with the
+   * image the fleet runs and the SDK bundle at `bundlePath`; then each new machine is checked to run with the new
+   * settings, and the board's machine (m0) is updated last with them, so its board enrolls the new agents. The other
+   * machines keep running untouched.
+   *
+   * The bundle must hold a board that takes a larger fleet (this FACTORY or newer): m0 runs it from this update on.
+   * A fleet never shrinks (stop the machines it no longer needs instead). Calling again with the same number finishes
+   * a grow that stopped part way; once it is done, it changes nothing and returns `{ unchanged: true }`.
+   */
+  async grow(size, { bundlePath, githubToken, deployKey, providerKey, mcpSecrets, evidenceTokens, timeoutMs = 300000, pollMs = 5000 } = {}) {
+    if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
+    if (!size || typeof size !== 'object' || Array.isArray(size)) throw new TypeError('Select how many machines the fleet should have: grow({ machines }).');
+    const others = Object.keys(size).filter(name => name !== 'machines');
+    if (others.length) throw new TypeError(`A fleet grows only in machines; ${others.join(', ')} stays as it is (agentsPerMachine is fixed for a run, other settings change with updatePlan or a new run).`);
+    const { machines } = size;
+    if (!Number.isSafeInteger(machines) || machines < 1) throw new TypeError('Select how many machines the fleet should have: a positive whole number.');
+    if (!this.state?.plan) throw new Error('Deploy the fleet before growing it.');
+    if (this.state.status === 'retired' || this.state.shutdownIntent) throw new Error('This fleet is shut down for good; it no longer grows.');
+    const current = this.state.plan, pending = this.state.grow && !this.state.grow.completedAt ? this.state.grow : null;
+    if (machines < current.machines) throw new Error(`This fleet has ${current.machines} machines and does not shrink to ${machines}; stop the machines it no longer needs instead.`);
+    if (pending && pending.machines !== machines) throw new Error(`This fleet is growing to ${pending.machines} machines; call grow({ machines: ${pending.machines} }) again to finish that first.`);
+    if (!pending && machines === current.machines && this.state.machines?.length === machines) {
+      return { unchanged: true, machines, agents: machines * current.agentsPerMachine, added: 0 };
+    }
+    if (!pending && this.state.machines?.length !== current.machines) throw new Error('Deploy the whole fleet before growing it.');
+    if (!this.state.image) throw new Error('The fleet journal has no worker image; deploy the fleet before growing it.');
+    if (!isAbsolute(bundlePath ?? '')) throw new TypeError('Select the absolute SDK tarball path the new machines and the board machine run.');
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || !Number.isSafeInteger(pollMs) || pollMs < 1) throw new TypeError('Select a timeout of at least 1000 ms and a positive poll interval.');
+    const plan = validateCloudLitePlan({ ...current, machines });
+    this.#requireReachable(plan);
+    requireFleetKeys(plan, this.auth, { githubToken, deployKey, providerKey });
+    mcpSecrets = validateMcpSecrets(plan.mcpServers, mcpSecrets);
+    const from = pending?.from ?? current.machines;
+    // Archive credentials: the ones the fleet has, plus one per new machine, distinct and bound to this run.
+    const evidencePath = join(this.directory, 'evidence-credentials.json');
+    let evidence;
+    if (plan.collection) {
+      const kept = existsSync(evidencePath) ? JSON.parse(readFileSync(evidencePath, 'utf8')) : {};
+      for (const [machineId, token] of Object.entries(evidenceTokens ?? {})) {
+        if (kept[machineId] !== undefined && kept[machineId] !== token) throw new Error('Retain original archive credentials on recovery.');
+      }
+      evidence = { ...kept, ...evidenceTokens };
+      const wanted = Array.from({ length: machines }, (_, index) => `m${index}`);
+      if (wanted.some(id => typeof evidence[id] !== 'string' || evidence[id].length < 32)) throw new Error('Configure one archive credential per machine, the new ones too.');
+      if (new Set(wanted.map(id => evidence[id])).size !== machines) throw new Error('Archive credentials must be distinct per machine.');
+      for (const id of wanted.filter(id => kept[id] === undefined)) {
+        const identity = await createEvidenceClient({ url: plan.collection.url, token: evidence[id] }).identity();
+        if (identity.runId !== plan.runId || identity.machineId !== id) throw new Error('Archive credential is bound to a different run/machine.');
+      }
+    }
+    const bundleDigest = hash(readFileSync(bundlePath)), digest = hash(plan);
+    if (!pending) {
+      this.state.grow = { from, machines, digest, bundleSha256: bundleDigest, startedAt: new Date().toISOString(), done: {} }; this.save();
+      this.event('fleet.grow_started', { from, machines, digest });
+    } else if (pending.bundleSha256 !== bundleDigest) {
+      throw new Error('This fleet is growing with another SDK bundle; call grow again with that same bundle to finish first.');
+    }
+    // Board credentials: the existing ones stay, each new agent gets its own.
+    const credentialsPath = join(this.directory, 'credentials.json');
+    const stored = JSON.parse(readFileSync(credentialsPath, 'utf8'));
+    const minted = agentInventory(plan).filter(agent => !stored.credentials[agent.id]);
+    if (minted.length) {
+      const next = { ...stored, credentials: { ...stored.credentials, ...Object.fromEntries(minted.map(agent => [agent.id, secret()])) } };
+      const temporary = `${credentialsPath}.${secret()}.next`;
+      const fd = openSync(temporary, 'wx', 0o600);
+      try { writeFileSync(fd, JSON.stringify(next)); fsyncSync(fd); } finally { closeSync(fd); }
+      replaceFile(temporary, credentialsPath);
+    }
+    if (evidence && hash(evidence) !== hash(existsSync(evidencePath) ? JSON.parse(readFileSync(evidencePath, 'utf8')) : {})) {
+      const temporary = `${evidencePath}.${secret()}.next`;
+      const fd = openSync(temporary, 'wx', 0o600);
+      try { writeFileSync(fd, JSON.stringify(evidence)); fsyncSync(fd); } finally { closeSync(fd); }
+      replaceFile(temporary, evidencePath);
+    }
+    const { credentials, operatorToken } = JSON.parse(readFileSync(credentialsPath, 'utf8'));
+    const initialAuth = plan.modelProvider ? {} : this.auth.read();
+    const settings = bootSettings({ plan, credentials, operatorToken, initialAuth, githubToken, evidenceTokens: evidence, deployKey, providerKey, mcpSecrets });
+    this.knownSecrets = [...(this.knownSecrets ?? []), githubToken, initialAuth.accessToken, operatorToken, deployKey, providerKey, ...Object.values(mcpSecrets),
+      ...Object.values(credentials), ...Object.values(evidence ?? {}), settings];
+    const settingsSha256 = hash(settings);
+    if (this.state.grow.settingsSha256 !== settingsSha256) { this.state.grow.settingsSha256 = settingsSha256; this.state.grow.done = {}; }
+    const done = this.state.grow.done;
+    // Staging the same settings again changes nothing, so a repeated call stages them again rather than trusting an earlier outcome.
+    await this.fly(['secrets', 'import', '--app', plan.app, '--stage'], { input: `FACTORY_CLOUD_BOOTSTRAP_B64=${settings}\n` });
+    this.state.plan = plan; this.state.grow.stagedAt = new Date().toISOString(); this.save();
+    this.event('fleet.grow_staged', { machines, digest });
+    const bootstrapPath = join(this.directory, `bootstrap-${bundleDigest}.sh`);
+    writeFileSync(bootstrapPath, cloudLiteBootstrap(bundleDigest, { workerProgram: plan.workerProgram }), { mode: 0o600 });
+    // New machines first: their runtimes wait for the board until m0 knows their agents.
+    const added = [];
+    for (let index = from; index < machines; index++) {
+      // flyctl may remember an older secrets version (see #syncSecrets); a new machine gets the latest one.
+      if (!this.state.operations[`m${index}.machine-create`]) await this.#syncSecrets();
+      const machine = await this.#createMachine(index, { image: this.state.image, bundlePath, bootstrapPath,
+        metadata: { 'factory.bundle': bundleDigest, 'factory.plan': digest } });
+      added.push(machine);
+    }
+    const load = { digest, bundleDigest, bundlePath, bootstrapPath, settingsSha256, timeoutMs, pollMs, again: 'grow' };
+    let updated = 0;
+    for (const machine of [...added, this.state.machines[0]]) {
+      if (done[machine.id]) continue;
+      const outcome = await this.#loadSettings(machine, load);
+      if (outcome.updated) updated++;
+      done[machine.id] = outcome.state; this.state.grow.done = done; this.save();
+    }
+    this.state.runtimeBundles = { ...this.state.runtimeBundles, ...Object.fromEntries([...added, this.state.machines[0]].map(machine => [machine.id, bundleDigest])) };
+    if (this.state.machines.every(machine => this.state.runtimeBundles[machine.id] === bundleDigest)) this.state.bundleSha256 = bundleDigest;
+    this.state.grow.completedAt = new Date().toISOString(); this.save();
+    const result = { machines, agents: machines * plan.agentsPerMachine, added: added.length, addedMachines: added.map(machine => machine.name),
+      updated, confirmed: Object.values(done).filter(value => value === 'running').length, digest, bundleSha256: bundleDigest };
+    this.event('fleet.grown', result);
+    return result;
+  }
+  /**
    * The settings the runtime on a running machine started with, read with `machine exec` until the runtime runs (its
    * set-up may still be going after a new bundle) or `deadline` passes.
    */
-  async #runtimeSettings(machine, deadline, pollMs) {
+  async #runtimeSettings(machine, deadline, pollMs, again = 'updatePlan') {
     let problem = 'its runtime did not start';
     for (;;) {
       try {
@@ -681,7 +827,7 @@ export class FactoryCloudLiteFleet {
         if (/without boot settings/.test(error.message)) throw error;
         problem = 'the settings check did not get through';
       }
-      if (Date.now() >= deadline) throw new Error(`Machine ${machine.name} runs again, but ${problem} in time, so its new settings are not confirmed. Look at it (/data/factory/bootstrap.log), then call updatePlan again with the same settings.`);
+      if (Date.now() >= deadline) throw new Error(`Machine ${machine.name} runs again, but ${problem} in time, so its new settings are not confirmed. Look at it (/data/factory/bootstrap.log), then call ${again} again with the same settings.`);
       await new Promise(resolve => setTimeout(resolve, pollMs));
     }
   }
