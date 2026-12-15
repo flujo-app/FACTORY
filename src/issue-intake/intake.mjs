@@ -24,7 +24,7 @@ export const INTAKE_DEFAULTS = Object.freeze({
   verify: false, direct: false, maxTeams: 1, maxRejections: 2, maxCiFailures: 2, maxChangedLines: 800,
   requireTests: DEFAULT_TEST_PATTERN, heldPaths: [], handInFiles: undefined, tasksPerTeam: 4, issueLimit: 500,
   bigIssueChars: 0, parts: false, partDefaults: null, maxTaskMinutes: 0, maxIdleTurns: 0, priority: [],
-  ciTimeoutMinutes: 90, heldCheckMinutes: 10, itemPattern: CHECKLIST_ITEM, events: 100, archive: 300,
+  ciTimeoutMinutes: 90, ciGraceSeconds: 30, heldCheckMinutes: 10, itemPattern: CHECKLIST_ITEM, events: 100, archive: 300,
 });
 
 /** The teams of an observed fleet: machine mN is team N, its a0 the lead, a1.. the builders, the last agent the reviewer. */
@@ -395,7 +395,7 @@ export class IssueIntake {
     return this.maybeMerge(task, peers);
   }
   async maybeMerge(task) {
-    const checks = await this.github.checks(task.sha);
+    const checks = await this.github.checks(task.sha, { openedAt: task.openedAt, now: this.clock(), minWaitMs: (this.cfg.ciGraceSeconds ?? 30) * 1000 });
     if (checks.wait) return;
     if (!checks.ok) { await this.github.closePr(task.pr).catch(() => {}); return this.failPiece(task, checks.reason ?? 'GitHub CI failed.'); }
     const pr = await this.github.viewPr(task.pr);

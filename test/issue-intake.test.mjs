@@ -512,3 +512,23 @@ test('retry-task closes an open PR of the piece and starts a new try; finished p
   assert.equal(intake.records['23'].status, 'merged');
   await assert.rejects(intake.retryTask('velita-23'), /is finished \(merged\)/);
 });
+
+test('githubCli.checks waits when ciWorkflows are expected or the PR is inside the CI grace window', async () => {
+  let runs = [];
+  const run = async () => JSON.stringify({ workflow_runs: runs });
+  const ghWithWorkflows = githubCli({ repo: 'example/app', ciWorkflows: ['CI'], run });
+  const ghPlain = githubCli({ repo: 'example/app', run });
+  const openedAt = '2026-12-15T10:00:00.000Z';
+  const tEarly = Date.parse(openedAt) + 5_000;
+  const tLate = Date.parse(openedAt) + 60_000;
+
+  // Empty workflow_runs right after PR open must WAIT instead of reporting ok: true!
+  assert.deepEqual(await ghPlain.checks('abc123', { openedAt, now: tEarly, minWaitMs: 30_000 }), { ok: false, wait: true });
+  // Even after the grace window, if ciWorkflows is configured and none have appeared, keep waiting.
+  assert.deepEqual(await ghWithWorkflows.checks('abc123', { openedAt, now: tLate, minWaitMs: 30_000 }), { ok: false, wait: true });
+  // Without ciWorkflows, once the grace window has elapsed with zero runs, no CI is configured -> ok: true.
+  assert.deepEqual(await ghPlain.checks('abc123', { openedAt, now: tLate, minWaitMs: 30_000 }), { ok: true });
+  // When the expected CI workflow appears and succeeds -> ok: true.
+  runs = [{ name: 'CI', status: 'completed', conclusion: 'success', html_url: 'https://github.test/run/1' }];
+  assert.deepEqual(await ghWithWorkflows.checks('abc123', { openedAt, now: tEarly, minWaitMs: 30_000 }), { ok: true });
+});

@@ -41,11 +41,18 @@ function checkTask(taskId) {
   if (typeof taskId !== 'string' || !TASK_ID.test(taskId)) throw new TypeError('A task id is 1 to 128 letters, digits, dots, dashes or underscores.');
 }
 
-/** The single writer of task pins, in memory. Routers get only reader(). */
-export function createPinRegistry({ gpus } = {}) {
-  if (!Array.isArray(gpus) || !gpus.length || gpus.some(gpu => !plainObject(gpu) || typeof gpu.id !== 'string' || !GPU_ID.test(gpu.id))) throw new TypeError('Give at least one GPU, each with an id of 1 to 64 letters, digits, dots, dashes or underscores.');
+function checkGpuIds(gpus, allowEmpty = false) {
+  if (!Array.isArray(gpus) || (!allowEmpty && !gpus.length) || gpus.some(gpu => !plainObject(gpu) || typeof gpu.id !== 'string' || !GPU_ID.test(gpu.id))) {
+    throw new TypeError('Give at least one GPU, each with an id of 1 to 64 letters, digits, dots, dashes or underscores.');
+  }
   const ids = gpus.map(gpu => gpu.id);
   if (new Set(ids).size !== ids.length) throw new TypeError('GPU ids must be unique.');
+  return ids;
+}
+
+/** The single writer of task pins, in memory. Routers get only reader(). Supports dynamic GPU changes via setGpus(). */
+export function createPinRegistry({ gpus, allowEmpty = false } = {}) {
+  let ids = checkGpuIds(gpus, allowEmpty);
   const down = new Set(), pins = new Map();
   const known = gpuId => { if (!ids.includes(gpuId)) throw new TypeError('Unknown GPU id.'); };
   const firstHealthy = taskId => rendezvousRank(taskId, ids).find(id => !down.has(id)) ?? null;
@@ -73,13 +80,36 @@ export function createPinRegistry({ gpus } = {}) {
     },
     // The GPU takes new pins again; no task moves back.
     markUp(gpuId) { known(gpuId); down.delete(gpuId); },
+    // Update the live GPU set as a pool scales or rolls replicas: pins on staying GPUs keep their cache;
+    // pins on removed GPUs move to the next healthy GPU (or clear when the pool is at zero).
+    setGpus(nextGpus) {
+      const next = checkGpuIds(nextGpus, true);
+      const nextSet = new Set(next), prevSet = new Set(ids);
+      const added = next.filter(id => !prevSet.has(id));
+      const removed = ids.filter(id => !nextSet.has(id));
+      ids = next;
+      for (const id of [...down]) if (!nextSet.has(id)) down.delete(id);
+      const moved = [];
+      for (const [taskId, pinned] of [...pins]) {
+        if (nextSet.has(pinned)) continue;
+        const replacement = firstHealthy(taskId);
+        if (replacement) pins.set(taskId, replacement);
+        else pins.delete(taskId);
+        moved.push(taskId);
+      }
+      return { added, removed, moved: moved.sort() };
+    },
     snapshot() {
       return { gpus: ids.map(id => ({ id, up: !down.has(id) })), pins: Object.fromEntries([...pins].sort(([a], [b]) => (a < b ? -1 : 1))) };
     },
-    reader() {
+    reader({ autoPin = false } = {}) {
       return {
-        get: taskId => pins.get(taskId) ?? null,
-        report: (gpuId, ok) => (ok ? registry.markUp(gpuId) : registry.markDown(gpuId)),
+        get: taskId => {
+          if (pins.has(taskId)) return pins.get(taskId);
+          if (autoPin && TASK_ID.test(taskId) && firstHealthy(taskId)) return registry.pin(taskId);
+          return null;
+        },
+        report: (gpuId, ok) => { if (!ids.includes(gpuId)) return; return ok ? registry.markUp(gpuId) : registry.markDown(gpuId); },
       };
     },
   };
@@ -249,17 +279,21 @@ function upstreamBody(api, body) {
   return { ...body, stream: true };
 }
 
-function checkGpus(gpus) {
-  if (!Array.isArray(gpus) || !gpus.length) throw new TypeError('Give at least one GPU.');
+function checkGpus(gpus, { allowEmpty = false, reuse = null } = {}) {
+  if (!Array.isArray(gpus) || (!allowEmpty && !gpus.length)) throw new TypeError('Give at least one GPU.');
   const list = gpus.map(gpu => {
     if (!plainObject(gpu) || typeof gpu.id !== 'string' || !GPU_ID.test(gpu.id)) throw new TypeError('Each GPU needs an id of 1 to 64 letters, digits, dots, dashes or underscores.');
-    if (gpu.key !== undefined && (typeof gpu.key !== 'string' || !gpu.key || /[\r\n]/.test(gpu.key))) throw new TypeError('A GPU key must be a non-empty single-line string.');
+    if (gpu.key !== undefined && gpu.key !== null && (typeof gpu.key !== 'string' || !gpu.key || /[\r\n]/.test(gpu.key))) throw new TypeError('A GPU key must be a non-empty single-line string.');
+    const rawUrl = gpu.url ?? gpu.baseUrl;
     let url;
-    try { url = new URL(gpu.url); } catch { throw new TypeError('Each GPU needs a base URL ending in /v1.'); }
+    try { url = new URL(rawUrl); } catch { throw new TypeError('Each GPU needs a base URL ending in /v1.'); }
     const base = url.href.replace(/\/+$/, '');
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || !base.endsWith('/v1')) throw new TypeError('Each GPU needs an http or https base URL ending in /v1, without user, query or fragment.');
+    const key = gpu.key ?? null;
+    const prev = reuse?.get(gpu.id);
+    if (prev && prev.base === base && prev.key === key) return prev;
     const secure = url.protocol === 'https:';
-    return { id: gpu.id, base, key: gpu.key ?? null, send: secure ? httpsRequest : httpRequest, agent: new (secure ? HttpsAgent : HttpAgent)({ keepAlive: true }) };
+    return { id: gpu.id, base, key, send: secure ? httpsRequest : httpRequest, agent: new (secure ? HttpsAgent : HttpAgent)({ keepAlive: true }) };
   });
   if (new Set(list.map(gpu => gpu.id)).size !== list.length) throw new TypeError('GPU ids must be unique.');
   return list;
@@ -344,17 +378,51 @@ const sendError = (response, status, code, message) => sendJson(response, status
  * The exchange event holds the parsed client request and the answer collected from the upstream events, for streaming
  * and non-streaming clients alike (null when there is none). Without onExchange no upstream events are kept.
  */
-export async function startModelRouter({ gpus, registry, clientKeys, host = '127.0.0.1', port = 0, timeouts = {}, onUsage = () => {}, onExchange } = {}) {
-  const list = checkGpus(gpus);
+export async function startModelRouter({ gpus = [], allowEmpty = false, registry, clientKeys, host = '127.0.0.1', port = 0, timeouts = {},
+  slowLane = null, userOf = null, tierOf = null, onDemand = null, allowPlainRoutes = false, onUsage = () => {}, onExchange } = {}) {
+  if (slowLane !== null && slowLane !== undefined && (typeof slowLane.acquire !== 'function' || !plainObject(slowLane.tiers) || !Object.keys(slowLane.tiers).length)) {
+    throw new TypeError('slowLane must be a slow lane from createSlowLane().');
+  }
+  const emptyOk = allowEmpty === true || Boolean(slowLane);
+  let list = checkGpus(gpus, { allowEmpty: emptyOk });
   if (!plainObject(registry) || typeof registry.get !== 'function' || (registry.report !== undefined && typeof registry.report !== 'function')) throw new TypeError('Give a registry reader with get() and report().');
   if (!Array.isArray(clientKeys) || !clientKeys.length || clientKeys.some(key => typeof key !== 'string' || key.length < 32)) throw new TypeError('Give at least one client key of 32 or more characters.');
   if (typeof onUsage !== 'function') throw new TypeError('onUsage must be a function.');
   if (onExchange !== undefined && typeof onExchange !== 'function') throw new TypeError('onExchange must be a function.');
   const limits = checkTimeouts(timeouts);
   const byId = new Map(list.map(gpu => [gpu.id, gpu]));
+  const retiredAgents = new Set();
+  const inFlightByGpu = new Map();
+  let rrCursor = 0;
   const keyHashes = clientKeys.map(key => Buffer.from(sha256(key), 'hex'));
   const down = new Map(); // this router's own down list: gpuId -> when it failed
   const active = new Set();
+
+  const agentIdle = agent => Object.keys(agent.sockets ?? {}).length === 0 && Object.keys(agent.requests ?? {}).length === 0;
+  const sweepRetiredAgents = () => {
+    for (const agent of [...retiredAgents]) {
+      if (agentIdle(agent)) { agent.destroy(); retiredAgents.delete(agent); }
+    }
+  };
+
+  /** Update the live GPU targets without restarting the router or cutting in-flight streams. */
+  function setGpus(nextGpus) {
+    const next = checkGpus(nextGpus, { allowEmpty: true, reuse: byId });
+    const nextMap = new Map(next.map(gpu => [gpu.id, gpu]));
+    for (const [id, old] of byId) {
+      if (nextMap.get(id) !== old) {
+        old.agent.maxFreeSockets = 0;
+        if (agentIdle(old.agent)) old.agent.destroy();
+        else retiredAgents.add(old.agent);
+      }
+      if (!nextMap.has(id)) down.delete(id);
+    }
+    sweepRetiredAgents();
+    list = next;
+    byId.clear();
+    for (const [id, gpu] of nextMap) byId.set(id, gpu);
+    return { gpus: list.map(gpu => gpu.id) };
+  }
 
   const authorized = headers => {
     const bearer = /^Bearer\s+(.+)$/i.exec(headers.authorization ?? '')?.[1];
@@ -368,12 +436,26 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
   };
   const report = (gpuId, ok) => { try { const done = registry.report?.(gpuId, ok); if (done?.catch) done.catch(() => {}); } catch { /* The registry may be down. */ } };
   // The registry's pin first; when it is down or knows nothing, rendezvous hashing over GPUs not on the local down list.
-  const choose = async (taskId, tried) => {
-    let pinned = null;
-    try { pinned = await registry.get(taskId); } catch { pinned = null; }
-    if (typeof pinned === 'string' && byId.has(pinned) && !tried.has(pinned)) return { gpu: byId.get(pinned), pinned: true };
+  // Plain-route requests without an explicit task/session header balance across healthy GPUs by least in-flight.
+  const choose = async (taskId, tried, explicit = true) => {
+    if (explicit) {
+      let pinned = null;
+      try { pinned = await registry.get(taskId); } catch { pinned = null; }
+      if (typeof pinned === 'string' && byId.has(pinned) && !tried.has(pinned)) return { gpu: byId.get(pinned), pinned: true };
+    }
     const now = monotonic();
     const open = list.map(gpu => gpu.id).filter(id => !tried.has(id) && !(now - (down.get(id) ?? -Infinity) < limits.downMs));
+    if (!open.length) return null;
+    if (!explicit) {
+      let best = null, bestLoad = Infinity;
+      const start = rrCursor++ % open.length;
+      for (let i = 0; i < open.length; i++) {
+        const id = open[(start + i) % open.length];
+        const load = inFlightByGpu.get(id) ?? 0;
+        if (load < bestLoad) { best = id; bestLoad = load; }
+      }
+      return best ? { gpu: byId.get(best), pinned: false } : null;
+    }
     const id = rendezvousRank(taskId, open)[0];
     return id ? { gpu: byId.get(id), pinned: false } : null;
   };
@@ -392,10 +474,18 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
     if (!authorized(request.headers)) return sendError(response, 401, 'ROUTER_AUTH', 'Send a valid router key as a Bearer token or in x-api-key.');
     const cut = request.url.indexOf('?');
     const path = cut < 0 ? request.url : request.url.slice(0, cut), query = cut < 0 ? '' : request.url.slice(cut);
-    const match = /^\/t\/([^/]+)\/v1\/(chat\/completions|responses|messages|models)$/.exec(path);
-    const route = match && ROUTES[match[2]];
-    if (!route || route.method !== request.method || !TASK_ID.test(match[1])) return sendError(response, 404, 'ROUTER_NO_TASK', 'Use /t/<task>/v1/chat/completions, /responses, /messages or /models.');
-    const taskId = match[1], { api, method } = route;
+    const taskMatch = /^\/t\/([^/]+)\/v1\/(chat\/completions|responses|messages|models)$/.exec(path);
+    const plainMatch = !taskMatch && allowPlainRoutes ? /^\/v1\/(chat\/completions|responses|messages|models)$/.exec(path) : null;
+    const routeName = taskMatch ? taskMatch[2] : plainMatch ? plainMatch[1] : null;
+    const route = routeName && ROUTES[routeName];
+    const explicitHeaderTask = typeof request.headers['x-factory-task'] === 'string' && TASK_ID.test(request.headers['x-factory-task'])
+      ? request.headers['x-factory-task']
+      : typeof request.headers['x-session-id'] === 'string' && TASK_ID.test(request.headers['x-session-id'])
+        ? request.headers['x-session-id'] : null;
+    const explicitTask = Boolean(taskMatch || explicitHeaderTask);
+    const taskId = taskMatch ? taskMatch[1] : plainMatch ? (explicitHeaderTask ?? 'default') : null;
+    if (!route || route.method !== request.method || !taskId || !TASK_ID.test(taskId)) return sendError(response, 404, 'ROUTER_NO_TASK', 'Use /t/<task>/v1/chat/completions, /responses, /messages or /models.');
+    const { api, method } = route;
     let gone = false, current = null;
     response.on('close', () => { if (!response.writableFinished) { gone = true; current?.destroy(); } });
     const track = outgoing => { current = outgoing; active.add(outgoing); outgoing.on('close', () => active.delete(outgoing)); };
@@ -437,21 +527,52 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
     const clientStream = body?.stream === true;
     Object.assign(record, { model: typeof body?.model === 'string' ? body.model : null, clientStream });
 
+    // When backed by a slow lane, acquire a seat before picking a GPU. While a cold pool is scaling
+    // from zero (capacity = 0), requests wait cleanly in priority order instead of failing 503.
+    if (gone) return finish(0, 'ROUTER_CLIENT_CLOSED');
+    let ticket = null;
+    if (slowLane) {
+      const waitAbort = new AbortController();
+      const cancelWait = () => { if (!response.writableFinished) waitAbort.abort(); };
+      response.once('close', cancelWait);
+      const defaultTier = Object.keys(slowLane.tiers)[0];
+      const rawUser = userOf ? userOf(request, taskId) : (request.headers['x-factory-user'] || taskId);
+      const user = typeof rawUser === 'string' && rawUser ? rawUser : taskId;
+      const rawTier = tierOf ? tierOf(request, taskId, user) : request.headers['x-factory-tier'];
+      const tier = typeof rawTier === 'string' && Object.hasOwn(slowLane.tiers, rawTier) ? rawTier : defaultTier;
+      const acquiring = slowLane.acquire({ user, tier, signal: waitAbort.signal });
+      if (onDemand) { try { const woken = onDemand(slowLane.demand()); if (typeof woken?.catch === 'function') woken.catch(() => {}); } catch { /* best effort */ } }
+      try { ticket = await acquiring; }
+      catch {
+        response.removeListener('close', cancelWait);
+        return finish(0, 'ROUTER_CLIENT_CLOSED');
+      }
+      response.removeListener('close', cancelWait);
+      if (gone) { ticket.release(0); return finish(0, 'ROUTER_CLIENT_CLOSED'); }
+    }
+
+    let committedGpuId = null;
+    try {
     // Fail over only before the first byte, with at most one extra try.
     const tried = new Set();
     let upstream = null, gpu = null, problem = null, staleRetry = true;
     while (!upstream && tried.size < 2 && !gone) {
-      const choice = await choose(taskId, tried);
+      const choice = await choose(taskId, tried, explicitTask);
       if (!choice || gone) break;
       gpu = choice.gpu;
       tried.add(gpu.id);
       Object.assign(record, { gpuId: gpu.id, pinned: choice.pinned, tries: tried.size });
+      inFlightByGpu.set(gpu.id, (inFlightByGpu.get(gpu.id) ?? 0) + 1);
       try {
-        const answer = await openUpstream(gpu, { method, path: '/' + match[2] + query, headers: outgoingHeaders(request.headers, gpu, method, payload), payload, timeouts: limits, track });
+        const answer = await openUpstream(gpu, { method, path: '/' + routeName + query, headers: outgoingHeaders(request.headers, gpu, method, payload), payload, timeouts: limits, track });
         const status = answer.statusCode;
         if ((status >= 300 && status < 400) || status >= 500) { answer.destroy(); throw failure('ROUTER_UPSTREAM_FAILED', `GPU ${gpu.id} answered ${status}.`); }
         upstream = answer;
+        committedGpuId = gpu.id;
       } catch (error) {
+        const nextCount = (inFlightByGpu.get(gpu.id) ?? 1) - 1;
+        if (nextCount > 0) inFlightByGpu.set(gpu.id, nextCount);
+        else inFlightByGpu.delete(gpu.id);
         if (gone) break;
         // A kept-alive connection the GPU had just closed is not a down GPU: send once more on a fresh connection.
         if (staleRetry && current?.reusedSocket && ['ECONNRESET', 'EPIPE'].includes(error.code)) { staleRetry = false; tried.delete(gpu.id); continue; }
@@ -512,6 +633,18 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
     response.end();
     if (watcher) Object.assign(record, watcher.tokens());
     return finish(status);
+    } finally {
+      if (committedGpuId) {
+        const nextCount = (inFlightByGpu.get(committedGpuId) ?? 1) - 1;
+        if (nextCount > 0) inFlightByGpu.set(committedGpuId, nextCount);
+        else inFlightByGpu.delete(committedGpuId);
+      }
+      if (ticket) {
+        const usedTokens = (record.inputTokens ?? 0) + (record.outputTokens ?? 0);
+        const cost = api === 'models' ? 0 : (usedTokens > 0 ? usedTokens : (record.status >= 200 && record.status < 300 ? 1 : 0));
+        ticket.release(cost);
+      }
+    }
   }
 
   // Timeouts set on purpose: headersTimeout and requestTimeout only cover receiving the request, and
@@ -527,9 +660,13 @@ export async function startModelRouter({ gpus, registry, clientKeys, host = '127
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   return {
     url: `http://${host.includes(':') ? '[' + host + ']' : host}:${server.address().port}`,
+    setGpus,
+    gpus: () => list.map(gpu => ({ id: gpu.id, url: gpu.base })),
     close: () => new Promise((resolve, reject) => {
       server.close(error => {
         for (const gpu of list) gpu.agent.destroy();
+        for (const agent of retiredAgents) agent.destroy();
+        retiredAgents.clear();
         error ? reject(error) : resolve();
       });
       for (const outgoing of active) outgoing.destroy();

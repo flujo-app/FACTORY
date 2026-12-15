@@ -11,6 +11,7 @@ the product maps its plans to lanes (see "Plans and lanes").
 | `autoscale.mjs` | Decides how many burst replicas to run now: up at once, down after a quiet period, money ceiling, warm windows, never zero while work waits. |
 | `ladder.mjs` | Decides how many fixed machines (monthly servers, committed instances) to keep, from hourly history and prices; moves one machine at a time, with patience. |
 | `pool.mjs` | The backend interface (`observe`, `scaleTo`, `retire`) and `reconcile`, one control step. |
+| `operator.mjs` | `GpuPoolOperator` (`createGpuPoolOperator`): one autonomous front door combining any backend, `autoscalePolicy`/`reconcile`, `createSlowLane`, and the dynamic task-pinning HTTP model router (`startModelRouter`). Workers point once at `operator.modelProvider()` while GPUs scale from zero, add capacity, or roll outdated pods behind the scenes. |
 | `backends/modal-functions.mjs` | Modal: sets the warm floor (`min_containers`) and the ceiling (`max_containers`) of a deployed function; reads live runners and backlog. |
 | `backends/fly-machines.mjs` | Fly Machines REST API: starts parked machines first, creates new ones, parks or removes extras. Only machines labelled with the pool. |
 | `backends/runpod-models.mjs` | A self-hosted model on RunPod, one GPU pod at a time: one `RunPodSelfHostedModel` folder per replica, started in order in the background, stopped when not needed, a self-stopped idle pod counted as stopped; stopped pods beyond `keepStopped` are retired. `endpoints()` gives the ready pods' addresses and keys to the caller's front door. `deploy` may be a function, asked at every start (so the caller can change the GPU places to try), and `retireStopped(filter)` retires stopped replicas that should not come back on the same machine. `scaleTo(n)` counts running pods, whatever their slot. A pod keeps the vLLM command it was made with, so after a profile change (say image input turned on) each replica's launch is compared with what a new deploy would run (`launchDrift`, every `checkEveryMs`, default 10 minutes): a stopped outdated pod is retired, never started again; a ready one is replaced one at a time (a fresh pod starts in a free slot beside it, takes over once ready, and the old one leaves the front door and is retired after `drainMs`, default 2 minutes), so the ready count never drops. If the fresh pod cannot start (no GPU, the account's limit), the old one serves on and the next try waits `retryAfterMs`. It runs inside `observe()`, `scaleTo()` and `tidy()`; `observe()` marks outdated replicas (`outdated`, `replacing`, `leaving`), `onEvent` says each step in plain words (`message`), and `inputModalities()` is what every ready pod reads. `replaceOutdated: false` switches it off. |
@@ -41,9 +42,20 @@ The product decides, per plan: `rank` (order in the normal lane) and `heavyAt` (
 unit it charges). FACTORY never reads plan names or payments.
 
 ```js
-import { createSlowLane, autoscalePolicy, reconcile, modalFunctionsBackend } from 'flujo-factory/src/pools/index.mjs';
-const lane = createSlowLane({ capacity: 0, tiers: { free: { rank: 0, heavyAt: 2e6 }, plus: { rank: 1, heavyAt: 2e7 } } });
-const answer = await lane.run({ user, tier: 'plus' }, async () => ({ cost: tokensUsed, ...await callModel() }));
+import { createGpuPoolOperator, autoscalePolicy, runpodModelsBackend } from 'flujo-factory/pools';
+
+const pool = createGpuPoolOperator({
+  directory: '/var/lib/factory/gpu-pool',
+  burst: runpodModelsBackend({ name: 'qwen-pool', directory: '/var/lib/factory/gpu-pods', max: 4, deploy: () => ({ profile: 'qwen4', gpus: ['H200', 'H100'] }) }),
+  policy: autoscalePolicy({ seatsPerReplica: 4, burstMin: 0, burstMax: 4, scaleDownAfterS: 300 }),
+  tiers: { free: { rank: 0, heavyAt: 2e6 }, plus: { rank: 1, heavyAt: 2e7 } },
+});
+await pool.start();
+const provider = pool.modelProvider({ model: 'qwen4', slots: 8 });
+// Start the background autoscaling loop: requests queue while cold, trigger scale-up immediately,
+// route to ready GPUs with sticky KV-cache pinning, and scale back down after scaleDownAfterS.
+const controller = new AbortController();
+pool.run({ signal: controller.signal });
 ```
 
 ## Measured (live, 2026-12-12)

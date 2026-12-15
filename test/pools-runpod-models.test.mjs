@@ -267,3 +267,62 @@ test('stopping the pool in the middle of a replacement stops every pod', async (
     assert.deepEqual(await pool.endpoints(), []);
   }
 });
+
+test('reconcile stops a mid-replacement booting pod once ready instead of stalling on draining', async () => {
+  let now = 0;
+  const profile = { version: 'v1' };
+  const models = ['pa', 'pb', 'pc'].map(name => launchedModel(name, profile));
+  const pool = runpodModelsBackend({ models, keepStopped: 3, drainMs: 0, clock: () => now });
+  const policy = autoscalePolicy({ seatsPerReplica: 4, burstMin: 0, burstMax: 3, scaleDownAfterS: 60 });
+  let state = {};
+  ({ state } = await reconcile({ burst: pool, policy, demand: { demand: 1, queued: 0 }, state, now }));
+  await pool.settle();
+  profile.version = 'v2'; now += 600_000;
+  await pool.observe(); // r2 starts booting beside r1
+  ({ state } = await reconcile({ burst: pool, policy, demand: { demand: 0, queued: 0 }, state, now }));
+  now += 61_000;
+  // First scale-down stops r1 while r2 is still booting.
+  ({ state } = await reconcile({ burst: pool, policy, demand: { demand: 0, queued: 0 }, state, now }));
+  await pool.settle(); // r2 finishes booting and is now ready
+  now += 5_000;
+  // Next reconcile MUST call scaleTo(0) again and stop r2!
+  const finalStep = await reconcile({ burst: pool, policy, demand: { demand: 0, queued: 0 }, state, now });
+  await pool.settle();
+  assert.equal(finalStep.decision.burst, 0);
+  assert.ok(finalStep.decision.change < 0);
+  const seen = await pool.observe();
+  assert.equal(seen.ready + seen.starting, 0);
+});
+
+test('pods left in phase unknown are retired by scaleTo(0) and tidy()', async () => {
+  const models = ['pa', 'pb'].map(name => fakeModel(name));
+  const pool = runpodModelsBackend({ models, keepStopped: 2 });
+  await pool.scaleTo(2); await pool.settle();
+  models[0].uncertain();
+  models[1].uncertain();
+  await pool.scaleTo(0); await pool.settle();
+  assert.deepEqual(models.map(m => m.status().phase), ['retired', 'retired']);
+
+  // Also cleaned up by tidy() alone without a scaleTo() call.
+  const models2 = ['pc'].map(name => fakeModel(name));
+  const pool2 = runpodModelsBackend({ models: models2, keepStopped: 2 });
+  await pool2.scaleTo(1); await pool2.settle();
+  models2[0].uncertain();
+  await pool2.tidy(); await pool2.settle();
+  assert.equal(models2[0].status().phase, 'retired');
+});
+
+test('a slot-specific failure does not starve healthy free slots while account refusals back off the pool', async () => {
+  let now = 0;
+  const brokenSlot = fakeModel('pa');
+  brokenSlot.deploy = async () => { throw new Error('local pod volume mount failed on slot r1'); };
+  const healthySlot = fakeModel('pb');
+  const pool = runpodModelsBackend({ models: [brokenSlot, healthySlot], retryAfterMs: 60_000, clock: () => now });
+  await pool.scaleTo(1); await pool.settle();
+  assert.equal(brokenSlot.status().phase, 'off');
+  // r1 is in per-slot backoff, so scaleTo(1) MUST skip r1 and start healthy slot r2 immediately!
+  const next = await pool.scaleTo(1);
+  assert.deepEqual(next.started, ['r2']);
+  await pool.settle();
+  assert.equal(healthySlot.status().phase, 'ready');
+});

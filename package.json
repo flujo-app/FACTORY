@@ -42,6 +42,7 @@
     "PUBLIC_SDK.md",
     "ISSUE_INTAKE.md",
     "FLEET_OPERATOR.md",
+    "POOLS.md",
     "WORKFLOWS.md",
     "LICENSE"
   ],
@@ -62,6 +63,10 @@
     "./fleet-operator": {
       "types": "./src/fleet-operator/index.d.mts",
       "default": "./src/fleet-operator/index.mjs"
+    },
+    "./pools": {
+      "types": "./src/pools/index.d.mts",
+      "default": "./src/pools/index.mjs"
     },
     "./observatory": {
       "types": "./src/observatory-client.d.mts",

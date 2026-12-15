@@ -355,3 +355,57 @@ test('Modal backend sets the warm floor and the ceiling, and reads live counts',
   await pool.retire();
   assert.equal((await pool.observe()).ready, 0);
 });
+
+test('reconcile on a non-servesOnDemand backend keeps scaling down after a booting replica finishes', async () => {
+  let ready = 0, starting = 1;
+  const scaleCalls = [];
+  const burst = {
+    servesOnDemand: false,
+    async observe() { return { ready, starting, stopped: 0, failed: 0, replicas: [] }; },
+    async scaleTo(n) {
+      scaleCalls.push(n);
+      if (n === 0 && ready > 0) ready = 0; // booting replica cannot stop yet until ready
+      return { ready, started: [], stopped: [] };
+    },
+    async retire() { return { removed: [] }; },
+  };
+  const policy = autoscalePolicy({ seatsPerReplica: 4, burstMin: 0, burstMax: 2, scaleDownAfterS: 60 });
+  let state = {};
+  const step1 = await reconcile({ burst, policy, demand: { demand: 0, queued: 0 }, state, now: T0 });
+  assert.equal(step1.decision.reason, 'waiting-to-scale-down');
+  state = step1.state;
+  const step2 = await reconcile({ burst, policy, demand: { demand: 0, queued: 0 }, state, now: T0 + 61_000 });
+  assert.equal(step2.decision.burst, 0);
+  assert.equal(step2.decision.change, -1);
+  state = step2.state;
+  // Booting replica finishes starting and becomes ready: next reconcile MUST call scaleTo(0) again instead of stalling on draining!
+  starting = 0; ready = 1;
+  const step3 = await reconcile({ burst, policy, demand: { demand: 0, queued: 0 }, state, now: T0 + 65_000 });
+  assert.equal(step3.decision.burst, 0);
+  assert.equal(step3.decision.change, -1);
+  assert.deepEqual(scaleCalls, [0, 0]);
+  assert.equal(ready, 0);
+});
+
+test('slow lane wakes a slow request behind reserveForNormal on the real clock without external arrivals', async t => {
+  const lane = createSlowLane({
+    capacity: 2,
+    reserveForNormal: 2, // leaves 1 slot usable for slow when 0 running, holds 2nd slow behind reserve
+    maxSlowWaitS: 0.06,
+    halfLifeS: 60,
+    tiers: { plus: { rank: 1, heavyAt: 100 } },
+  });
+  t.after(() => lane.close());
+  lane.charge('heavy-a', 500);
+  lane.charge('heavy-b', 500);
+  const first = await lane.acquire({ user: 'heavy-a', tier: 'plus' });
+  assert.equal(first.lane, 'slow');
+  // 1 slot is free (inFlight=1 < capacity=2), but reserved for normal users -> heavy-b waits until maxSlowWaitS timer fires.
+  const start = Date.now();
+  const second = await lane.acquire({ user: 'heavy-b', tier: 'plus' });
+  const waited = Date.now() - start;
+  assert.equal(second.lane, 'aged');
+  assert.ok(waited >= 40 && waited < 1000, `expected real-clock wakeup near 60ms, got ${waited}ms`);
+  first.release(0);
+  second.release(0);
+});

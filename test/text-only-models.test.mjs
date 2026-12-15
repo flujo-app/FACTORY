@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { codexProviderConfig, codexProviderOverrides, flujoProviderModel, liteWorkerCommand, providerTextOnly } from '../src/public-sdk.mjs';
 import { inputRefusal, INPUT_REFUSALS, INPUT_REFUSAL_REASONS, REFUSED_THREAD_RETRY_MS } from '../src/cloud-lite/input-refusal.mjs';
-import { refusedThreadNote, refusedThreadWait, replaceRefusedThread, resumeRetainedThread } from '../src/cloud-lite/runtime.mjs';
+import { canWakeAfterTurn, refusedThreadNote, refusedThreadWait, replaceRefusedThread, resumeRetainedThread, TRANSIENT_MAX_RETRIES, TRANSIENT_RETRY_BASE_MS } from '../src/cloud-lite/runtime.mjs';
 import { claudeImageArguments, claudeSessionArguments, claudeSandboxPolicy, IMAGE_READ_RULES } from '../src/cloud-lite/claude-driver.mjs';
 import { CloudLiteBoard } from '../src/cloud-lite/board.mjs';
 import { validateCloudLitePlan, agentInventory, hash } from '../src/cloud-lite/protocol.mjs';
@@ -180,4 +180,24 @@ test('a board without stop rules shows a broken agent and moves none of its task
   assert.equal(board.workflow.getTask('plain').assignee, 'm0-a2');
   assert.deepEqual(board.workflow.releaseBroken('m0-a2', { reason: 'm0-a2 is broken' }), { agentId: 'm0-a2', released: [] });
   assert.throws(() => board.workflow.releaseBroken('m0-a2', {}), /reason says in short words/);
+});
+
+test('canWakeAfterTurn wakes transiently failed turns after backoff, and never wakes refused or stopped turns', () => {
+  const now = 100_000;
+  assert.deepEqual(canWakeAfterTurn({ status: 'completed', stopped: false }, { now, hasWork: true }), { wake: true, reason: 'work' });
+  assert.equal(canWakeAfterTurn({ status: 'inProgress', stopped: false }, { now, hasWork: true }).wake, false);
+  assert.equal(canWakeAfterTurn({ status: 'failed', refused: 'image_input', stopped: false, failures: 1, retryAfter: 0 }, { now, hasWork: true }).wake, false);
+  assert.equal(canWakeAfterTurn({ status: 'failed', stopped: true, failures: 1, retryAfter: 0 }, { now, hasWork: true }).wake, false);
+  // Transient failure waits until retryAfter, then retries automatically (even without new work) or wakes on new work.
+  assert.deepEqual(canWakeAfterTurn({ status: 'failed', stopped: false, failures: 1, retryAfter: now + TRANSIENT_RETRY_BASE_MS }, { now, hasWork: true }), { wake: false, reason: 'backoff' });
+  assert.deepEqual(canWakeAfterTurn({ status: 'failed', stopped: false, failures: 1, retryAfter: now }, { now, hasWork: true }), { wake: true, reason: 'work_after_failure' });
+  assert.deepEqual(canWakeAfterTurn({ status: 'failed', stopped: false, failures: 1, retryAfter: now }, { now, hasWork: false }), { wake: true, reason: 'transient_retry' });
+  // Stops automatic transient retries after TRANSIENT_MAX_RETRIES consecutive failures.
+  assert.equal(canWakeAfterTurn({ status: 'failed', stopped: false, failures: TRANSIENT_MAX_RETRIES + 1, retryAfter: 0 }, { now, hasWork: false }).wake, false);
+});
+
+test('fleetActivity reports unresolved and rejected workflow wakes honestly instead of claiming woken up', () => {
+  assert.equal(fleetActivity({ kind: 'workflow.wake.pending', body: { status: 'dispatched' } }), 'waiting to wake up for new work');
+  assert.match(fleetActivity({ kind: 'workflow.wake.pending', body: { status: 'unknown' } }), /unresolved/);
+  assert.match(fleetActivity({ kind: 'workflow.wake.pending', body: { status: 'rejected' } }), /rejected/);
 });

@@ -426,23 +426,36 @@ export class FactoryCloudLiteFleet {
   async disconnect() { if (this.connection) { const connection = this.connection; this.connection = null; await connection.stop(); } }
   /** Being stopped here, or retired: from then on no new connection to the coordinator is opened (start() opens it up again). */
   closed() { return !!this.closing || this.state?.status === 'retired'; }
-  async start({ attempt } = {}) {
+  async start({ attempt, exclude = [], includeParked = false } = {}) {
     if (!/^[a-z0-9-]{3,64}$/.test(attempt ?? '')) throw new TypeError('Select a stable recovery attempt identity.');
+    const skip = new Set(Array.isArray(exclude) ? exclude : []);
+    if (!includeParked) {
+      try {
+        const opState = JSON.parse(readFileSync(join(this.directory, 'operator', 'state.json'), 'utf8'));
+        for (const machine of this.state.machines ?? []) {
+          const short = /-(m\d+)$/.exec(machine.name ?? '')?.[1] ?? machine.name;
+          if (opState?.machines?.[short]?.parked) skip.add(machine.id);
+        }
+      } catch { /* no operator state */ }
+    }
     this.closing = false;
     // A stop that follows this start is a new stop, with its own journal entries (see stop()).
     if (this.state.startAttempt !== attempt) { this.state.startAttempt = attempt; this.save(); }
-    for (const machine of this.state.machines) await this.stage(`${machine.id}.start.${attempt}`, async () => {
-      const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']));
-      const original = inventory.find(value => value.id === machine.id);
-      if (!original || original.name !== machine.name || original.config?.metadata?.['factory.run'] !== this.state.plan.runId) throw new Error('Start requires the original owned Machine identity.');
-      if (original.state !== 'started') {
-        // 'created': updated while stopped (updatePlan), and not started since.
-        if (!['stopped', 'created'].includes(original.state)) throw new Error('Original Machine is transitioning; observe it before starting.');
-        await this.fly(['machine', 'start', machine.id, '--app', this.state.plan.app]);
-      }
-      const readback = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json'])).find(value => value.id === machine.id);
-      return { machineId: machine.id, state: readback?.state };
-    });
+    for (const machine of this.state.machines) {
+      if (skip.has(machine.id)) continue;
+      await this.stage(`${machine.id}.start.${attempt}`, async () => {
+        const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']));
+        const original = inventory.find(value => value.id === machine.id);
+        if (!original || original.name !== machine.name || original.config?.metadata?.['factory.run'] !== this.state.plan.runId) throw new Error('Start requires the original owned Machine identity.');
+        if (original.state !== 'started') {
+          // 'created': updated while stopped (updatePlan), and not started since.
+          if (!['stopped', 'created'].includes(original.state)) throw new Error('Original Machine is transitioning; observe it before starting.');
+          await this.fly(['machine', 'start', machine.id, '--app', this.state.plan.app]);
+        }
+        const readback = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json'])).find(value => value.id === machine.id);
+        return { machineId: machine.id, state: readback?.state };
+      });
+    }
     // A sealed fleet stays stopped in the journal: its sessions cannot resume work.
     if (this.state.status === 'stopped' && !this.state.shutdownIntent) { this.state.status = 'provisioned'; this.save(); }
     return this.snapshot();

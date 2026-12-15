@@ -22,6 +22,24 @@ const turnStatuses = new Set(['inProgress','completed','interrupted','failed']);
 
 function nativeThreadStatus(value) { return threadStatuses.has(value) ? value : 'unknown'; }
 function nativeTurnStatus(value) { return turnStatuses.has(value) ? value : 'unknown'; }
+export const TRANSIENT_RETRY_BASE_MS = 15000;
+export const TRANSIENT_RETRY_MAX_MS = 120000;
+export const TRANSIENT_MAX_RETRIES = 5;
+/**
+ * Whether an idle thread should wake in the monitor loop. Completed threads wake on new work;
+ * threads that failed transiently (e.g. cold GPU 502/503, network timeout, rate limit — not an
+ * input refusal and not stopped) back off and wake again instead of staying wedged forever.
+ */
+export function canWakeAfterTurn(state, { now = Date.now(), hasWork = false, maxRetries = TRANSIENT_MAX_RETRIES } = {}) {
+  if (!state || state.stopped) return { wake: false, reason: null };
+  if (state.status === 'completed') return hasWork ? { wake: true, reason: 'work' } : { wake: false, reason: null };
+  if (state.status === 'failed' && !state.refused) {
+    if (now < (state.retryAfter ?? 0)) return { wake: false, reason: 'backoff' };
+    if (hasWork) return { wake: true, reason: 'work_after_failure' };
+    if ((state.failures ?? 1) <= maxRetries) return { wake: true, reason: 'transient_retry' };
+  }
+  return { wake: false, reason: null };
+}
 export function nativeStopTurn(turns, terminalTurns, threadId) {
   const id = turns.get(threadId) ?? terminalTurns.get(threadId)?.id;
   if (!id) return null;
@@ -282,7 +300,7 @@ export async function runCloudLiteMachine(config) {
     traces.set(agent.id, new CloudLiteTrace({ file: `/data/factory/${agent.id}.jsonl`, url: boardUrl, token: agent.token, remoteSequence: position.sequence,
       secrets: [githubToken, initialAuth.accessToken, operatorToken, ...extraSecrets, ...Object.values(credentials),...Object.values(evidenceTokens??{})] }));
   }
-  const rootTrace = traces.get(rootId); const threadAgents = new Map(); const states = new Map(); const turns = new Map(); const terminalTurns = new Map(); const inboxVersions = new Map(); const workflowVersions = new Map(); const consumedVersions = new Map(); const stoppedThreads = new Set(); const stoppingThreads = new Set(); const revokedStopCommands = new Set(); const pendingStopCommands = new Map(); const stopControllers = new Map(); const stopTasks = new Map(); const retiredThreads = new Map(); let onRefusedThread = () => {}; let stopping = false; let stopPromise; let timer; let monitoring; let liveAuth = bootstrap.auth;
+  const rootTrace = traces.get(rootId); const threadAgents = new Map(); const states = new Map(); const turns = new Map(); const terminalTurns = new Map(); const transientFailures = new Map(); const inboxVersions = new Map(); const workflowVersions = new Map(); const consumedVersions = new Map(); const stoppedThreads = new Set(); const stoppingThreads = new Set(); const revokedStopCommands = new Set(); const pendingStopCommands = new Map(); const stopControllers = new Map(); const stopTasks = new Map(); const retiredThreads = new Map(); let onRefusedThread = () => {}; let stopping = false; let stopPromise; let timer; let monitoring; let liveAuth = bootstrap.auth;
   const refreshAuth = async () => {
     const auth = await request('/auth', { refresh: true, previousTokenHash: hash(liveAuth.accessToken) });
     if (auth.chatgptAccountId !== initialAuth.chatgptAccountId) throw new Error('Subscription identity changed.');
@@ -315,10 +333,17 @@ export async function runCloudLiteMachine(config) {
       if (!isCurrentNativeTurn(turns, threadId, turnId)) return;
       const status = nativeTurnStatus(turn.status);
       terminalTurns.set(threadId, { id: turnId, status });
-      states.set(threadId, { status: stoppedThreads.has(threadId) ? 'stopped' : status, completed: Date.now(), inboxVersion: inboxVersions.get(threadId) ?? 0,
-        ...(plan.workflow ? consumedVersions.get(threadId) ?? { inboxVersion: 0, workflowVersion: 0 } : {}) });
       // A thread the model refused for what it carries (an image, too much context) would be refused on every later turn.
       const refused = status === 'failed' ? inputRefusal(turn.error) : null;
+      const now = Date.now();
+      const effectiveStatus = stoppedThreads.has(threadId) ? 'stopped' : status;
+      if (effectiveStatus === 'completed') transientFailures.delete(threadId);
+      const failures = effectiveStatus === 'failed' && !refused ? (transientFailures.get(threadId) ?? 0) + 1 : 0;
+      if (failures) transientFailures.set(threadId, failures);
+      const retryAfter = failures ? now + Math.min(TRANSIENT_RETRY_MAX_MS, TRANSIENT_RETRY_BASE_MS * 2 ** (failures - 1)) : 0;
+      states.set(threadId, { status: effectiveStatus, completed: now, inboxVersion: inboxVersions.get(threadId) ?? 0,
+        ...(plan.workflow ? consumedVersions.get(threadId) ?? { inboxVersion: 0, workflowVersion: 0 } : {}),
+        ...(refused ? { refused } : {}), ...(failures ? { failures, retryAfter } : {}) });
       if (threadId) {
         const errorCode = turn.error?.code;
         traces.get(agent).record('native.turn.completed', { threadId, turn: { ...(turnId ? { id: turnId } : {}), status,
@@ -385,7 +410,7 @@ export async function runCloudLiteMachine(config) {
       // The board must see the refused turn on the old thread before the agent's session changes.
       try { await trace.flush(); } catch (error) { rootTrace.record('trace.delivery_pending', { agent: agentId, message: error.message }); }
       result = await replaceRefusedThread({ rpc, sessionFile: setup.sessionFile, agentId, threadId, cause, record: (kind, body) => trace.record(kind, body), params: startParams(setup) });
-      for (const map of [states, turns, terminalTurns, stopControllers, workflowWakes, inboxVersions, workflowVersions, consumedVersions, pendingStopCommands]) map.delete(threadId);
+      for (const map of [states, turns, terminalTurns, transientFailures, stopControllers, workflowWakes, inboxVersions, workflowVersions, consumedVersions, pendingStopCommands]) map.delete(threadId);
       stoppedThreads.delete(threadId); stoppingThreads.delete(threadId);
       const fresh = result.thread.id;
       await enrol(setup.agent, fresh);
@@ -544,15 +569,21 @@ export async function runCloudLiteMachine(config) {
     }else launchCollector();
     for (const [threadId, state] of states) {
       const agentId = threadAgents.get(threadId);
+      if (operatorSupervised || stopping || evidenceSealing || stoppingThreads.has(threadId) || replacing.has(agentId)) continue;
       const newMail = (inboxVersions.get(threadId) ?? 0) > state.inboxVersion;
       const newWorkflowEvent = plan.workflow && (workflowVersions.get(threadId) ?? 0) > (state.workflowVersion ?? 0);
       const pendingWorkflowWake = plan.workflow && ['unknown','rejected'].includes(workflowWakes.get(threadId)?.intent?.status);
       const leaderFollowup = !plan.workflow && agentId === rootId && Date.now() - state.completed >= 120000;
-      if (operatorSupervised || stopping || evidenceSealing || stoppingThreads.has(threadId) || state.status !== 'completed' || !newMail && !leaderFollowup && !newWorkflowEvent && !pendingWorkflowWake) continue;
+      const hasWork = Boolean(newMail || leaderFollowup || newWorkflowEvent || pendingWorkflowWake);
+      const decision = canWakeAfterTurn(state, { now: Date.now(), hasWork });
+      if (!decision.wake) continue;
       try {
+        const retryTag = decision.reason === 'transient_retry' || decision.reason === 'work_after_failure' ? `:retry-${state.failures}` : '';
         if(plan.workflow){
-          const wake=await workflowWakes.get(threadId).wake({trigger:`${inboxVersions.get(threadId)??0}:${workflowVersions.get(threadId)??0}`,
-            input:'New FACTORY work is available. Read incremental workflow events and inbox, take the next assigned action, and finish the turn when waiting. Preserve original candidate and delivery identities.'});
+          const wake=await workflowWakes.get(threadId).wake({trigger:`${inboxVersions.get(threadId)??0}:${workflowVersions.get(threadId)??0}${retryTag}`,
+            input: decision.reason === 'transient_retry'
+              ? 'Your previous turn ended with a transient error. Check incremental workflow events and inbox, continue your assigned work without duplicating completed steps, and finish the turn when waiting.'
+              : 'New FACTORY work is available. Read incremental workflow events and inbox, take the next assigned action, and finish the turn when waiting. Preserve original candidate and delivery identities.'});
           if(wake.status==='delivered'&&states.get(threadId)===state)states.delete(threadId);
         }else{states.delete(threadId);await rpc.request('turn/start', { threadId, input: [{ type: 'text', text: 'Continue the active goal. Check the FACTORY inbox and current claims, report useful progress and evidence, and take the next available action. Coordinate with your orchestrator and avoid duplicate work.' }], effort: plan.reasoningEffort });}
       }

@@ -15,6 +15,20 @@ export interface OperatorSettings {
   feedLines?: number; staleLockMinutes?: number;
 }
 export interface OperatorKeys { providerKey?: string; deployKey?: string; githubToken?: string; mcpSecrets?: Record<string, string>; evidenceTokens?: Record<string, string> }
+export interface OperatorAutoscaleOptions {
+  /** Minimum active (non-parked) machines; m0 always stays (default 1). */
+  minMachines?: number;
+  /** Maximum active machines autoscale may grow or unpark to. */
+  maxMachines: number;
+  /** Active + queued tasks per machine (default 2). */
+  tasksPerMachine?: number;
+  /** Target fill ratio (0..1, default 1). */
+  targetFill?: number;
+  /** Seconds of lower demand before parking idle worker machines (default 600). */
+  scaleDownAfterS?: number;
+  /** Optional seconds of zero active+queued work before auto-pausing the fleet (0 disables, default 0). */
+  idlePauseAfterS?: number;
+}
 export interface OperatorOptions extends OperatorSettings {
   /** A FactoryCloudLiteFleet: the fleet this operator owns. */
   fleet: any;
@@ -26,6 +40,10 @@ export interface OperatorOptions extends OperatorSettings {
   intake?: IssueIntake | Record<string, unknown> | null;
   /** The app's copy of the plan, rewritten after a rollout or resize. */
   planFile?: string | null;
+  /** Optional autonomous worker-machine scaling (and idle auto-pause/auto-resume). */
+  autoscale?: OperatorAutoscaleOptions | null;
+  /** Optional GpuPoolOperator supervised alongside the fleet and reported in status/view. */
+  gpuPool?: { status(): Record<string, any> | null; tick?(): Promise<any>; readonly runningLoop?: boolean } | null;
   log?: (line: string) => void;
   now?: () => number;
 }
@@ -53,6 +71,8 @@ export interface OperatorStatus {
   job: (OperatorJob & { inFlight: string | null }) | null;
   jobs: OperatorJob[]; history: OperatorJob[];
   intake: { paused: false | string; queue: number | null; active: number; byStatus: Record<string, number>; events: string[] } | null;
+  autoscale: (Required<OperatorAutoscaleOptions> & { lastTarget: number | null; belowSince: string | null; idleSince: string | null }) | null;
+  gpuPool: Record<string, any> | null;
   problems: string[];
 }
 export const OPERATOR_DEFAULTS: Readonly<Required<OperatorSettings>>;
