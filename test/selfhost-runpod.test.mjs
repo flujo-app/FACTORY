@@ -49,6 +49,7 @@ function fixture({ busyGpus = [], busyPlaces = [], freeAfterTries = Infinity, ca
         const { action: kind } = JSON.parse(options.body);
         if (kind === 'stop') { pod.status = 'EXITED'; return reply(200, { id, status: pod.status }); }
         if (kind === 'start') {
+          if (typeof refuseStart === 'number') return reply(refuseStart, { detail: `refused start (${refuseStart})` });
           if (refuseStart) return reply(400, { detail: 'The GPU of this machine is taken.' });
           pod.status = 'RUNNING'; return reply(200, { id, status: pod.status });
         }
@@ -400,4 +401,19 @@ test('launchDrift: a pod made before image input was on is outdated; a current o
   assert.match(await f.runpod.launchDrift({ profile: 'qwen4abl' }), /image input is on now/);
   await f.runpod.retire();
   assert.equal(await f.runpod.launchDrift({ profile: 'qwen4abl' }), null);
+});
+
+test('starting a stopped pod that fails with 401, 402, 403 or 409 preserves the pod instead of deleting its weights volume', async () => {
+  for (const status of [401, 402, 403, 409]) {
+    const f = fixture({ refuseStart: status });
+    await f.runpod.deploy();
+    await f.runpod.stop();
+    assert.equal(f.pods.size, 1);
+    const deletesBefore = f.api.filter(call => call.method === 'DELETE').length;
+    await assert.rejects(f.runpod.deploy(), error => error.outcome === 'not_applied');
+    const deletesAfter = f.api.filter(call => call.method === 'DELETE').length;
+    assert.equal(deletesAfter, deletesBefore, `status ${status} must not DELETE the stopped pod`);
+    assert.equal(f.pods.size, 1, `status ${status} keeps the stopped pod and its downloaded weights`);
+    assert.equal(f.runpod.status().phase, 'stopped');
+  }
 });

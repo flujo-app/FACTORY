@@ -191,7 +191,9 @@ export function fleetActivity(event) {
     'native.turn.completed': `finished its turn${body.turn?.status && body.turn.status !== 'completed' ? ` (${body.turn.status})` : ''}`,
     'native.thread.started': 'started its session', 'native.thread.resumed': 'resumed its session',
     'agent.enrolled': `joined the fleet on ${body.machine ?? 'its machine'}`, 'machine.ready': 'its machine is ready',
-    'workflow.wake.pending': 'woken up: the board has something new for it', 'supervisor.command': 'got a message from the supervisor',
+    'workflow.wake.pending': body.status === 'unknown' ? 'wake outcome is unresolved; needs reconciliation or a message'
+      : body.status === 'rejected' ? 'wake was rejected; retrying when idle' : 'waiting to wake up for new work',
+    'supervisor.command': 'got a message from the supervisor',
     'agent.session_unavailable': body.cause === 'image_input' ? 'the model refused its session for holding an image; it starts a fresh one'
       : body.cause === 'context_too_long' ? 'the model refused its session for being too long; it starts a fresh one' : 'its session is not available',
     'agent.session_replacement_waiting': 'its session was refused again; a fresh one follows in a few minutes',

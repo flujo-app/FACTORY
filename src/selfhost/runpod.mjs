@@ -4,10 +4,11 @@
 // image; selfhost/runpod/boot.py starts vLLM in it and stops the pod when it is idle. Only
 // RunPod's REST API is called, with the caller's account key; that key never enters a pod.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateModelProvider } from '../model-provider.mjs';
+import { replaceFile } from '../cloud-lite/replace-file.mjs';
 import { SELFHOST_MODAL_DIR, SELFHOSTED_KEY_ENV, fileCredentialStore, lastJsonLine, notApplied, pause, probeSelfHostedModel,
   readBoundedJson, runCommand, uncertain } from './modal.mjs';
 
@@ -122,8 +123,9 @@ export class RunPodSelfHostedModel {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const next = { ...record, updatedAt: new Date(this.clock()).toISOString() };
     const temporary = `${this.path}.${randomUUID()}.tmp`;
-    writeFileSync(temporary, JSON.stringify(next), { mode: 0o600 });
-    renameSync(temporary, this.path);
+    const fd = openSync(temporary, 'wx', 0o600);
+    try { writeFileSync(fd, JSON.stringify(next)); fsyncSync(fd); } finally { closeSync(fd); }
+    replaceFile(temporary, this.path);
     this.record = next;
     return next;
   }
@@ -369,6 +371,10 @@ export class RunPodSelfHostedModel {
       if (pod.status === 'EXITED' || pod.status === 'ERROR') {
         const started = await this.#api('POST', `/pods/${existing.id}/action`, { body: { action: 'start' }, signal });
         if (started.status === 200) return;
+        // Account, balance, or concurrency refusals are not a lost host: keep the stopped pod and its downloaded weights.
+        if (started.status === 402) throw notApplied('The RunPod balance is too low to start the pod.');
+        if (started.status === 401 || started.status === 403) throw notApplied(`RunPod refused the API key${short(started.data?.detail) ? ` (${short(started.data.detail)})` : ''}.`);
+        if (started.status === 409) throw notApplied(`RunPod refused the pod at an account limit (${short(started.data?.code) || 'no code given'}): ${short(started.data?.detail) || 'no reason given'}.`);
         // Its machine's GPU went to someone else meanwhile: a new pod replaces it (the weights download again).
         await this.#deletePod(existing.id, signal);
       }

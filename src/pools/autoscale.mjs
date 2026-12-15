@@ -92,7 +92,7 @@ export function warmFloor(policy, nowMs) {
 export function decide(policyInput, observation, state = {}, nowMs) {
   const policy = policyInput?.seatsPerReplica !== undefined && Object.isFrozen(policyInput) ? policyInput : autoscalePolicy(policyInput);
   if (!Number.isFinite(nowMs)) throw new TypeError('decide needs the current time in milliseconds.');
-  const o = { queued: 0, slowDemand: 0, slowQueued: 0, baselineReady: policy.baseline, burstReady: 0, burstStarting: 0, ...observation };
+  const o = { queued: 0, slowDemand: 0, slowQueued: 0, baselineReady: policy.baseline, burstReady: 0, burstStarting: 0, autoDrain: true, ...observation };
   for (const key of ['demand', 'queued', 'slowDemand', 'slowQueued', 'baselineReady', 'burstReady', 'burstStarting']) {
     if (!(typeof o[key] === 'number' && Number.isFinite(o[key]) && o[key] >= 0)) throw new TypeError(`observation.${key} must be a number of at least 0.`);
   }
@@ -121,10 +121,17 @@ export function decide(policyInput, observation, state = {}, nowMs) {
   }
   const next = { belowSince: null, lastTarget: target };
   if (target < current) {
-    // Already asked for this size or lower: the backend is draining (Modal keeps idle containers for
-    // its own short window). Nothing to wait for and nothing new to apply.
+    // Already asked for this size or lower:
+    // - On an auto-draining backend (Modal, which keeps idle containers for its own scaledown_window),
+    //   do not keep calling scaleTo(target) every tick.
+    // - On an actively managed backend (RunPod, Fly, SSH+Docker), the scale-down wait already passed,
+    //   so keep returning change = target - current until excess replicas (e.g. a pod that was still
+    //   booting or a stop that failed transiently) are actually stopped.
     if (Number.isFinite(state.lastTarget) && state.lastTarget <= target && state.belowSince == null) {
-      return { burst: target, change: 0, reason: 'draining', floors: { wanted, holding, warm, ceiling }, state: { belowSince: null, lastTarget: target } };
+      if (o.autoDrain) {
+        return { burst: target, change: 0, reason: 'draining', floors: { wanted, holding, warm, ceiling }, state: { belowSince: null, lastTarget: target } };
+      }
+      return { burst: target, change: target - current, reason, floors: { wanted, holding, warm, ceiling }, state: next };
     }
     // Scale down only after need stayed lower for scaleDownAfterS.
     const since = state.belowSince ?? nowMs;

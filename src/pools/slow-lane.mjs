@@ -47,14 +47,44 @@ export function createSlowLane(options) {
   const maxSlowWaitMs = finitePositive(options.maxSlowWaitS ?? DEFAULTS.maxSlowWaitS, 'maxSlowWaitS') * 1000;
   const reserveForNormal = options.reserveForNormal ?? DEFAULTS.reserveForNormal;
   if (!Number.isSafeInteger(reserveForNormal) || reserveForNormal < 0) throw new TypeError('reserveForNormal must be a whole number of at least 0.');
+  const realClock = options.now === undefined;
   const now = options.now ?? (() => Date.now());
 
   let capacity = 0;
   let sequence = 0;
+  let wakeTimer = null;
   const scores = new Map(); // user -> { value, at }
   const waiting = []; // { id, user, tier, arrivedAt, resolve, reject, cleanup }
   const running = new Map(); // id -> { user, tier, lane, startedAt }
   const totals = { admitted: 0, admittedSlow: 0, admittedAged: 0, completed: 0, cancelled: 0 };
+
+  function clearWake() {
+    if (wakeTimer !== null) { clearTimeout(wakeTimer); wakeTimer = null; }
+  }
+
+  /**
+   * When slots are free (inFlight < capacity) but every waiting request is slow and held back by
+   * `reserveForNormal`, schedule a single timer for the earliest moment any waiting request ages out
+   * (`maxSlowWaitS`) or its user's heavy-use score fades below `heavyAt`. Otherwise nothing would
+   * wake `pump()` while the pool stays quiet.
+   */
+  function scheduleWake(at) {
+    clearWake();
+    if (!realClock || !waiting.length || inFlight() >= capacity) return;
+    let soonest = Infinity;
+    for (const item of waiting) {
+      const ageAt = item.arrivedAt + maxSlowWaitMs;
+      if (ageAt < soonest) soonest = ageAt;
+      const score = scoreOf(item.user, at);
+      if (score >= item.tier.heavyAt) {
+        const fadeMs = Math.ceil(Math.log2(score / item.tier.heavyAt) * halfLifeMs) + 1;
+        if (Number.isFinite(fadeMs) && at + fadeMs < soonest) soonest = at + fadeMs;
+      }
+    }
+    if (!Number.isFinite(soonest)) return;
+    const delay = Math.min(2 ** 31 - 1, Math.max(1, Math.ceil(soonest - at)));
+    wakeTimer = setTimeout(() => { wakeTimer = null; pump(); }, delay);
+  }
 
   function setCapacity(n) {
     if (!Number.isSafeInteger(n) || n < 0) throw new TypeError('capacity must be a whole number of at least 0.');
@@ -131,6 +161,7 @@ export function createSlowLane(options) {
       item.cleanup();
       admit(item, choice.lane, at);
     }
+    scheduleWake(now());
   }
 
   function admit(item, lane, at) {
@@ -225,7 +256,7 @@ export function createSlowLane(options) {
   }
 
   if (options.capacity !== undefined) setCapacity(options.capacity);
-  return { acquire, run, charge, usage, setCapacity, demand, snapshot, prune, exportScores, restore, tiers };
+  return { acquire, run, charge, usage, setCapacity, demand, snapshot, prune, exportScores, restore, tick: pump, close: clearWake, tiers };
 }
 
 function compare(a, b) {

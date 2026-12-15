@@ -591,3 +591,125 @@ test('the CLI files the new requests', async () => {
   assert.equal(byKind('retry-task')[0].freshTeam, true);
   assert.equal(byKind('set-goal')[0].text, 'Voice first');
 });
+
+test('resize after an interrupted grow finishes the partial grow AND grows to a higher target; resume skips parked machines', async () => {
+  const setup = await deployed({ machines: 2 }), { fly, fleet } = setup;
+  const intake = fakeIntake();
+  const operator = operatorFor(setup, { intake });
+  operator.acquire();
+  // Simulate an interrupted grow to 3 machines (m2 not created yet) while user requests resize to 4!
+  fleet.state.grow = { from: 2, machines: 3, done: {} };
+  const grown = await operator.resize({ machines: 4 });
+  assert.equal(grown.status, 'done', grown.lastError);
+  assert.equal(fleet.state.plan.machines, 4);
+  assert.equal(fly.state.machines.length, 4);
+
+  // Park m2 and m3, then pause and resume the fleet: resume must NOT start parked machines m2 or m3!
+  await operator.resize({ machines: 2 });
+  await operator.tick(); await operator.tick();
+  assert.equal(fly.state.machines[2].state, 'stopped');
+  assert.equal(fly.state.machines[3].state, 'stopped');
+  await operator.pause({ why: 'maintenance', by: 'tester' });
+  await operator.tick();
+  assert.ok(fly.state.machines.every(m => m.state === 'stopped'));
+  fly.state.starts.length = 0;
+  await operator.resume({ by: 'tester' });
+  await operator.tick();
+  assert.deepEqual(fly.state.starts.sort(), [fly.state.machines[0].id, fly.state.machines[1].id].sort(), 'parked machines m2 and m3 were never started on resume');
+  assert.equal(fly.state.machines[2].state, 'stopped');
+  assert.equal(fly.state.machines[3].state, 'stopped');
+
+  // Direct fleet.stop() + fleet.start() also skips parked machines (#155).
+  await fleet.stop({ cycle: 'direct-stop-155' });
+  fly.state.starts.length = 0;
+  await fleet.start({ attempt: 'direct-start-155' });
+  assert.deepEqual(fly.state.starts.sort(), [fly.state.machines[0].id, fly.state.machines[1].id].sort(), 'direct fleet.start skips parked machines');
+  assert.equal(fly.state.machines[2].state, 'stopped');
+  assert.equal(fly.state.machines[3].state, 'stopped');
+
+  // A parked machine started by hand is noticed and stopped again by the operator, with a feed note (#155).
+  fly.state.machines[2].state = 'started';
+  await operator.tick();
+  assert.equal(fly.state.machines[2].state, 'stopped', 'manually started parked machine was stopped again');
+  assert.ok(feedOf(fleet).some(line => line.type === 'operator.machine_parked_running' && line.machine === 'm2'));
+  operator.release();
+});
+
+test('autoscale grows and parks machines with queue demand, auto-pauses when idle, auto-resumes on new issues, and exposes gpuPool status', async () => {
+  const setup = await deployed({ machines: 1 }), { fly, fleet } = setup;
+  let now = Date.UTC(2026, 11, 15, 12, 0, 0);
+  let queuedItems = [{ issue: 1 }, { issue: 2 }, { issue: 3 }, { issue: 4 }];
+  const intake = fakeIntake();
+  intake.tick = async ({ observation }) => {
+    intake.rounds.push({ observation: Boolean(observation) });
+    return { queue: queuedItems, events: [] };
+  };
+  let poolTicks = 0;
+  const fakeGpuPool = {
+    runningLoop: false,
+    async tick() { poolTicks += 1; },
+    status() {
+      return {
+        at: new Date(now).toISOString(),
+        observed: { burst: { ready: 1, starting: 0, stopped: 0, failed: 0 } },
+        endpoints: [{ id: 'r1', gpu: 'H200' }],
+        lane: { capacity: 4, inFlight: 1, queued: 0, slowQueued: 0 },
+        decision: { burst: 1, reason: 'demand' },
+        problems: [],
+      };
+    },
+  };
+  const operator = operatorFor(setup, {
+    intake,
+    now: () => now,
+    autoscale: { minMachines: 1, maxMachines: 3, tasksPerMachine: 2, scaleDownAfterS: 60, idlePauseAfterS: 120 },
+    gpuPool: fakeGpuPool,
+  });
+  operator.acquire();
+
+  // 1. 4 queued items with tasksPerMachine=2 -> autoscale grows from 1 to 2 machines automatically.
+  let status = await operator.tick();
+  await operator.settle();
+  assert.equal(poolTicks, 1, 'operator ticked attached gpuPool');
+  assert.equal(fleet.state.plan.machines, 2, 'autoscale grew to 2 machines');
+  assert.equal(status.gpuPool.endpoints[0].id, 'r1');
+  const view = readFleetView(fleet.directory, { fleetId: 'auto', now });
+  assert.equal(view.gpuPool.ready, 1);
+  assert.equal(view.gpuPool.endpoints, 1);
+  assert.equal(view.gpuPool.capacity, 4);
+
+  // 2. Queue clears -> waits scaleDownAfterS -> parks m1.
+  queuedItems = [];
+  await operator.tick();
+  assert.equal(fleet.state.machines.filter(m => !operator.state.machines[m.name.split('-').at(-1)]?.parked).length, 2, 'does not scale down immediately');
+  now += 61_000;
+  await operator.tick();
+  await operator.settle();
+  await operator.tick(); // drain & stop parked m1
+  assert.equal(fly.state.machines[1].state, 'stopped', 'm1 parked after scaleDownAfterS');
+
+  // 3. Stays completely idle for idlePauseAfterS -> auto-pauses fleet (by: autoscale) and stops m0.
+  await operator.tick(); // starts idle timer
+  now += 121_000;
+  status = await operator.tick();
+  assert.equal(status.paused.by, 'autoscale');
+  assert.equal(status.paused.stopped, true);
+  assert.equal(fly.state.machines[0].state, 'stopped');
+
+  // 4. New issue lands on GitHub while auto-paused -> GitHub-only intake peek wakes and auto-resumes m0 (skipping parked m1)!
+  queuedItems = [{ issue: 99 }];
+  fly.state.starts.length = 0;
+  now += 10_000;
+  status = await operator.tick();
+  assert.equal(status.paused, null, 'fleet auto-resumed when queued work arrived');
+  assert.deepEqual(fly.state.starts, [fly.state.machines[0].id], 'only m0 started; m1 stayed parked');
+
+  // 5. A human pause is NEVER overridden by autoscale even when queued work exists.
+  await operator.pause({ why: 'manual stop', by: 'moe' });
+  await operator.tick();
+  now += 10_000;
+  status = await operator.tick();
+  assert.equal(status.paused.by, 'moe', 'human pause stayed paused');
+  assert.equal(fly.state.machines[0].state, 'stopped');
+  operator.release();
+});

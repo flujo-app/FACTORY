@@ -80,6 +80,16 @@ assert.equal(typeof fleetOperator.createFleetOperator, 'function');
 assert.throws(() => fleetOperator.validateOperatorRequest({ kind: 'resize', machines: 0 }), /at least 1/);
 assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','src','fleet-operator','index.d.mts')),true);
 assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','FLEET_OPERATOR.md')),true);
+const pools = await import(pathToFileURL(require.resolve('flujo-factory/pools')));
+assert.equal(typeof pools.createGpuPoolOperator, 'function');
+assert.equal(typeof pools.createSlowLane, 'function');
+assert.equal(typeof pools.autoscalePolicy, 'function');
+assert.equal(typeof pools.reconcile, 'function');
+assert.equal(typeof pools.runpodModelsBackend, 'function');
+assert.equal(typeof pools.startModelRouter, 'function');
+assert.equal(typeof pools.createPinRegistry, 'function');
+assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','src','pools','index.d.mts')),true);
+assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','POOLS.md')),true);
 assert.equal(typeof observatory.createObservatoryClient, 'function');
 assert.equal(existsSync(join(consumer, 'node_modules', 'flujo-factory', 'src', 'observatory-client.d.mts')), true);
 

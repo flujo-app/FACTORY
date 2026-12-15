@@ -7,6 +7,7 @@ import { redact } from '../cloud-lite/protocol.mjs';
 import { createIssueIntake } from '../issue-intake/intake.mjs';
 import { fleetBoard } from '../issue-intake/adapters.mjs';
 import { ACTIVE, DONE, RELEASED } from '../issue-intake/rules.mjs';
+import { autoscalePolicy, decide } from '../pools/autoscale.mjs';
 
 /**
  * flujo-factory/fleet-operator (flujo-app/FACTORY#145): one long-running process that owns a cloud-lite fleet.
@@ -46,6 +47,29 @@ function writeJson(file, value) {
   replaceFile(temporary, file);
 }
 const readJson = (file, fallback = null) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return fallback; } };
+
+function validateAutoscale(input) {
+  if (input === null || input === undefined || input === false) return null;
+  if (typeof input !== 'object' || Array.isArray(input)) throw new TypeError('autoscale must be an object with { maxMachines, minMachines?, tasksPerMachine?, targetFill?, scaleDownAfterS?, idlePauseAfterS? }.');
+  const minMachines = input.minMachines ?? 1;
+  const maxMachines = input.maxMachines;
+  const tasksPerMachine = input.tasksPerMachine ?? 2;
+  const targetFill = input.targetFill ?? 1;
+  const scaleDownAfterS = input.scaleDownAfterS ?? 600;
+  const idlePauseAfterS = input.idlePauseAfterS ?? 0;
+  if (!Number.isSafeInteger(minMachines) || minMachines < 1) throw new TypeError('autoscale.minMachines must be a whole number of at least 1.');
+  if (!Number.isSafeInteger(maxMachines) || maxMachines < minMachines) throw new TypeError('autoscale.maxMachines must be a whole number of at least minMachines.');
+  if (!Number.isSafeInteger(idlePauseAfterS) || idlePauseAfterS < 0) throw new TypeError('autoscale.idlePauseAfterS must be a whole number of at least 0.');
+  const policy = autoscalePolicy({
+    seatsPerReplica: tasksPerMachine,
+    targetFill,
+    baseline: 0,
+    burstMin: minMachines,
+    burstMax: maxMachines,
+    scaleDownAfterS,
+  });
+  return Object.freeze({ minMachines, maxMachines, tasksPerMachine, targetFill, scaleDownAfterS, idlePauseAfterS, policy });
+}
 
 /** The operator's folder inside a fleet folder: its state, status, feed, lock and the requests waiting for it. */
 export const operatorDirectory = fleetDirectory => join(fleetDirectory, 'operator');
@@ -119,9 +143,12 @@ export class FleetOperator {
    * @param intake an IssueIntake, or its options without `board` (the operator gives it the fleet's board).
    * @param planFile optional: the app's copy of the plan, rewritten after a rollout or resize so deploy() still matches.
    */
-  constructor({ fleet, keys = () => ({}), bundlePath, intake = null, planFile = null, log = () => {}, now = () => Date.now(), ...settings } = {}) {
+  constructor({ fleet, keys = () => ({}), bundlePath, intake = null, planFile = null, autoscale = null, gpuPool = null, log = () => {}, now = () => Date.now(), ...settings } = {}) {
     if (!fleet?.directory || typeof fleet.machineStates !== 'function') throw new TypeError('A fleet operator needs a cloud-lite fleet (with its private folder).');
     if (bundlePath !== undefined && !isAbsolute(bundlePath)) throw new TypeError('bundlePath is the absolute path of the SDK tarball the fleet runs.');
+    if (gpuPool !== null && (typeof gpuPool !== 'object' || typeof gpuPool.status !== 'function')) throw new TypeError('gpuPool must be a GpuPoolOperator (with status() and optional tick()).');
+    this.autoscale = validateAutoscale(autoscale);
+    this.gpuPool = gpuPool;
     this.cfg = { ...OPERATOR_DEFAULTS, ...settings };
     for (const name of ['intervalMs', 'maxRestarts', 'restartWindowMinutes', 'retryMinutes', 'maxAttempts', 'drainMinutes', 'timeoutMs', 'pollMs', 'feedLines', 'staleLockMinutes']) {
       if (!Number.isFinite(this.cfg[name]) || this.cfg[name] < 0) throw new TypeError(`${name} must be a number of at least 0.`);
@@ -131,7 +158,7 @@ export class FleetOperator {
     mkdirSync(join(this.directory, 'requests'), { recursive: true, mode: 0o700 });
     this.paths = { state: join(this.directory, 'state.json'), status: join(this.directory, 'status.json'), feed: join(this.directory, 'feed.jsonl'), lock: join(this.directory, 'lock') };
     this.state = { schemaVersion: 1, bundlePath: bundlePath ?? null, machines: {}, jobs: [], history: [], intakePaused: false,
-      paused: null, resume: null, goal: null, priority: [], requests: [], taskActions: [], ...readJson(this.paths.state, {}) };
+      paused: null, resume: null, goal: null, priority: [], requests: [], taskActions: [], autoscale: {}, autoscaleIdleSince: null, ...readJson(this.paths.state, {}) };
     if (bundlePath && !this.state.bundlePath) this.state.bundlePath = bundlePath;
     // A job that was running when the process ended is finished by calling the same fleet call again.
     for (const job of this.state.jobs) if (job.status === 'running') job.status = 'pending';
@@ -329,11 +356,16 @@ export class FleetOperator {
     if (resume) {
       resume.tries = (resume.tries ?? 0) + 1;
       try {
-        if (!retired && (paused.stopped || this.fleet.state?.status === 'stopped')) await this.fleet.start({ attempt: `resume-${resume.request.slice(-40)}-${resume.tries}` });
-        // Parked machines were started with the rest: they stop again once their team has no work.
+        const parkedIds = (this.fleet.state?.machines ?? [])
+          .filter(machine => this.state.machines[shortName(machine.name)]?.parked)
+          .map(machine => machine.id);
+        if (!retired && (paused.stopped || this.fleet.state?.status === 'stopped')) {
+          await this.fleet.start({ attempt: `resume-${resume.request.slice(-40)}-${resume.tries}`, exclude: parkedIds });
+        }
+        // Parked machines were left stopped; clear restart counts on all machines.
         for (const record of Object.values(this.state.machines)) {
           record.restarts = [];
-          if (record.parked) record.parked = { ...record.parked, draining: true };
+          if (record.parked) record.parked = { ...record.parked, draining: false };
         }
         this.state.paused = null; this.state.resume = null;
         if (paused.request && !paused.stopped) this.#record({ id: paused.request }, 'done', `Resumed by request ${resume.request} before the machines stopped.`);
@@ -466,7 +498,12 @@ export class FleetOperator {
   }
   /** A parked machine stops once its team has no work left with the intake, or after drainMinutes. */
   async #drain(machine, record) {
-    if (!record.parked.draining) return;
+    if (!record.parked.draining) {
+      if (DOWN.has(machine.state) || machine.state === 'missing') return;
+      // A parked machine found running (e.g. started by hand outside the operator) drains and stops again.
+      record.parked = { ...record.parked, since: iso(this.clock()), draining: true };
+      this.note('operator.machine_parked_running', `${shortName(machine.name)} is parked but was running (${machine.state}); draining and stopping it again.`, { machine: shortName(machine.name), state: machine.state });
+    }
     const team = machine.index;
     const busy = Object.values(this.intake?.records ?? {}).filter(task => task.team === team && ACTIVE.includes(task.status)).length;
     const waited = this.clock() - Date.parse(record.parked.since) >= this.cfg.drainMinutes * 60000;
@@ -547,11 +584,17 @@ export class FleetOperator {
       outcome.started.push(name);
       this.note('operator.machine_unparked', `${name} works again.`, { machine: name });
     }
-    // A grow that stopped part way is finished to its own size first (the fleet refuses any other); then fewer park.
+    // A grow that stopped part way is finished to its own size first (the fleet refuses any other); then grow further
+    // if target is larger still, or park extras if target is smaller.
     const unfinished = this.fleet.state.grow && !this.fleet.state.grow.completedAt ? this.fleet.state.grow.machines : null;
-    if (target > plan.machines || unfinished) {
+    if (unfinished) {
       if (!this.state.bundlePath) throw new Error('No SDK bundle: give the operator the bundlePath the fleet runs.');
-      outcome.grow = await this.fleet.grow({ machines: unfinished ?? target },
+      outcome.grow = await this.fleet.grow({ machines: unfinished },
+        { bundlePath: this.state.bundlePath, ...await this.#keys(), timeoutMs: this.cfg.timeoutMs, pollMs: this.cfg.pollMs });
+    }
+    if (target > this.fleet.state.plan.machines) {
+      if (!this.state.bundlePath) throw new Error('No SDK bundle: give the operator the bundlePath the fleet runs.');
+      outcome.grow = await this.fleet.grow({ machines: target },
         { bundlePath: this.state.bundlePath, ...await this.#keys(), timeoutMs: this.cfg.timeoutMs, pollMs: this.cfg.pollMs });
     }
     for (const machine of this.fleet.state.machines.slice(Math.max(1, target))) {
@@ -569,8 +612,52 @@ export class FleetOperator {
     writeJson(this.planFile, this.fleet.state.plan);
   }
 
+  /* ---------------- autonomous machine scaling ---------------- */
+  /** Scale worker machines up/down with work demand, and optionally auto-pause when completely idle. */
+  async #autoscaleRound(machines, observation, intake) {
+    if (!this.autoscale || this.state.paused || this.running || this.state.jobs.length > 0 || !Array.isArray(machines)) return;
+    if (intake === null && observation === null) return; // no fresh work signal this round
+    const now = this.clock();
+    const activeIntake = Object.values(this.intake?.records ?? {}).filter(task => ACTIVE.includes(task.status)).length;
+    const queuedIntake = intake?.queue?.length ?? 0;
+    const openBoard = (observation?.workflows ?? []).filter(task => !['accepted', 'delivered'].includes(task.status)).length;
+    const demand = Math.max(activeIntake, openBoard);
+    const queued = queuedIntake;
+    const fleetMachines = this.fleet.state?.machines ?? machines;
+    const activeMachines = Math.max(1, fleetMachines.filter(machine => !this.#parked(shortName(machine.name))).length);
+
+    if (this.autoscale.idlePauseAfterS > 0 && demand === 0 && queued === 0 && activeMachines <= this.autoscale.minMachines) {
+      this.state.autoscaleIdleSince ??= now;
+      if (now - this.state.autoscaleIdleSince >= this.autoscale.idlePauseAfterS * 1000) {
+        this.state.autoscaleIdleSince = null;
+        this.#accept({ id: `autoscale-pause-${now.toString(36)}-${randomBytes(3).toString('hex')}`, kind: 'pause', by: 'autoscale', why: 'Idle: no active or queued work.' });
+        this.#save();
+        await this.#pauseRound();
+        return;
+      }
+    } else {
+      this.state.autoscaleIdleSince = null;
+    }
+
+    const decision = decide(this.autoscale.policy, { demand, queued, burstReady: activeMachines, burstStarting: 0, autoDrain: false }, this.state.autoscale ?? {}, now);
+    this.state.autoscale = decision.state;
+    let desired = decision.burst;
+    const provisioned = this.fleet.state?.plan?.machines ?? fleetMachines.length;
+    if (desired > provisioned && !this.state.bundlePath) {
+      desired = Math.max(activeMachines, provisioned);
+      this.#problem(`Autoscale wants ${decision.burst} machines, but bundlePath is not set so the fleet cannot grow beyond ${desired}.`);
+    }
+    if (desired !== activeMachines) {
+      this.#accept({ id: `autoscale-resize-${now.toString(36)}-${randomBytes(3).toString('hex')}`, kind: 'resize', machines: desired, by: 'autoscale' });
+      this.#save();
+      this.#drive()?.catch?.(() => {});
+    } else {
+      this.#save();
+    }
+  }
+
   /* ---------------- the round ---------------- */
-  /** One round: requests, the next job, machine health, the board, the intake, then the status. */
+  /** One round: requests, the next job, GPU pool, machine health, the board, the intake, autoscale, then the status. */
   async tick() {
     this.ticks++; this.problems = [];
     this.#takeRequests();
@@ -579,6 +666,10 @@ export class FleetOperator {
     const job = this.#drive();
     job?.catch?.(() => {});
     await this.#taskActions();
+    if (this.gpuPool && typeof this.gpuPool.tick === 'function' && !this.gpuPool.runningLoop) {
+      try { await this.gpuPool.tick(); }
+      catch (error) { this.#problem(`GPU pool round failed: ${errorText(error, this.secrets)}`); }
+    }
     let machines = null, observation = null, intake = null;
     try { machines = await this.fleet.machineStates(); await this.#health(machines); }
     catch (error) { this.#problem(`Could not read the machines: ${errorText(error, this.secrets)}`); }
@@ -589,12 +680,26 @@ export class FleetOperator {
     }
     if (observation && !this.state.paused) await this.#tellGoal(observation);
     // Intake waits only while a job restarts m0 or the fleet is paused; GitHub-side work goes on while the board cannot be read.
-    if (this.intake && !this.m0Away && !this.state.intakePaused && !this.state.paused) {
-      try { intake = await this.intake.tick({ observation }); }
-      catch (error) { this.#problem(`Intake round failed: ${errorText(error, this.secrets)}`); }
+    // When paused by autoscale, keep watching GitHub (observation: null) so new queued work wakes the fleet automatically.
+    if (this.intake && !this.m0Away && !this.state.intakePaused) {
+      if (!this.state.paused) {
+        try { intake = await this.intake.tick({ observation }); }
+        catch (error) { this.#problem(`Intake round failed: ${errorText(error, this.secrets)}`); }
+      } else if (this.autoscale && this.state.paused.by === 'autoscale' && !this.state.resume) {
+        try {
+          intake = await this.intake.tick({ observation: null });
+          if ((intake?.queue?.length ?? 0) > 0) {
+            this.#accept({ id: `autoscale-resume-${this.clock().toString(36)}-${randomBytes(3).toString('hex')}`, kind: 'resume', by: 'autoscale' });
+            this.#save();
+            await this.#pauseRound();
+            try { machines = await this.fleet.machineStates(); } catch { /* keep previous observation */ }
+          }
+        } catch (error) { this.#problem(`Intake round failed: ${errorText(error, this.secrets)}`); }
+      }
     }
     this.lastIntake = intake ?? this.lastIntake;
     if (observation) this.lastObservation = { at: iso(this.clock()), observation };
+    await this.#autoscaleRound(machines, observation, intake);
     return this.writeStatus(machines);
   }
   /** Run rounds until the signal aborts. One process per fleet: the lock is taken first and given back at the end. */
@@ -660,6 +765,15 @@ export class FleetOperator {
         // The pieces a person can cancel or send round again from the fleet's controls.
         pieces: records.filter(task => !DONE.includes(task.status) && !(RELEASED.includes(task.status) && !task.retriedBy)).slice(0, 200)
           .map(task => ({ taskId: task.taskId, issue: task.issue, status: task.status, team: task.team ?? null })) } : null,
+      autoscale: this.autoscale ? {
+        minMachines: this.autoscale.minMachines, maxMachines: this.autoscale.maxMachines,
+        tasksPerMachine: this.autoscale.tasksPerMachine, targetFill: this.autoscale.targetFill,
+        scaleDownAfterS: this.autoscale.scaleDownAfterS, idlePauseAfterS: this.autoscale.idlePauseAfterS,
+        lastTarget: this.state.autoscale?.lastTarget ?? null,
+        belowSince: this.state.autoscale?.belowSince ? iso(this.state.autoscale.belowSince) : null,
+        idleSince: this.state.autoscaleIdleSince ? iso(this.state.autoscaleIdleSince) : null,
+      } : null,
+      gpuPool: this.gpuPool ? (this.gpuPool.status() ?? null) : null,
       problems: this.problems,
     };
     writeJson(this.paths.status, status);

@@ -46,10 +46,20 @@ export function githubCli({ repo, run = (args, options) => runCommand('gh', args
     labels: (number, { add = [], remove = [] }) => run(['issue', 'edit', String(number), '-R', repo, ...add.flatMap(l => ['--add-label', l]), ...remove.flatMap(l => ['--remove-label', l])]),
     closeIssue: (number, comment) => run(['issue', 'close', String(number), '-R', repo, '--reason', 'completed', '--comment', comment]),
     setStatus: (sha, state, description) => run(['api', `repos/${repo}/statuses/${sha}`, '-f', `state=${state}`, '-f', `context=${statusContext}`, '-f', `description=${String(description).slice(0, 139)}`]),
-    /** GitHub Actions on a commit: wait while one runs; a failed job that ran steps fails it (a job that never started does not). */
-    async checks(sha) {
+    /** GitHub Actions on a commit: wait while one runs (or while expected runs have not registered yet); a failed job that ran steps fails it. */
+    async checks(sha, { openedAt, now = Date.now(), minWaitMs = 30000 } = {}) {
       const runs = ((await json(['api', `repos/${repo}/actions/runs?head_sha=${sha}&per_page=50`]))?.workflow_runs ?? [])
         .filter(r => !ciWorkflows || ciWorkflows.includes(r.name));
+      if (!runs.length) {
+        if (Array.isArray(ciWorkflows) && ciWorkflows.length) return { ok: false, wait: true };
+        const opened = openedAt ? Date.parse(openedAt) : NaN;
+        if (Number.isFinite(opened) && minWaitMs > 0 && now - opened < minWaitMs) return { ok: false, wait: true };
+        return { ok: true };
+      }
+      if (Array.isArray(ciWorkflows) && ciWorkflows.length) {
+        const seen = new Set(runs.map(r => r.name));
+        if (ciWorkflows.some(name => !seen.has(name))) return { ok: false, wait: true };
+      }
       for (const r of runs) {
         if (r.status !== 'completed') return { ok: false, wait: true };
         if (['success', 'skipped', 'neutral'].includes(r.conclusion)) continue;

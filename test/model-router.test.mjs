@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { collectStream, createPinRegistry, rendezvousRank, startModelRouter } from '../src/model-router.mjs';
+import { createSlowLane } from '../src/pools/slow-lane.mjs';
 import { CLIENT_KEY, FAKE_TOOL_INPUT, GPU_KEY, call, fakeText, refusedUrl, runFourTurnCases, startFakeUpstream } from './support/fake-upstream.mjs';
 
 const sha = text => createHash('sha256').update(text).digest('hex');
@@ -526,4 +527,77 @@ test('an exchange callback that throws or rejects never breaks a request, and a 
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(seen, [200, 200, 200, 200]);
   for (const onExchange of [null, 'log', {}]) await assert.rejects(startModelRouter({ gpus, registry: registry.reader(), clientKeys: [CLIENT_KEY], onExchange }), TypeError);
+});
+
+test('pin registry supports dynamic setGpus and autoPin without moving staying tasks', () => {
+  const registry = createPinRegistry({ gpus: [], allowEmpty: true });
+  const reader = registry.reader({ autoPin: true });
+  assert.equal(reader.get('t1'), null, 'empty registry returns null');
+  assert.deepEqual(registry.setGpus([{ id: 'r1' }]), { added: ['r1'], removed: [], moved: [] });
+  assert.equal(reader.get('t1'), 'r1', 'autoPin pins first healthy GPU');
+  assert.deepEqual(registry.setGpus([{ id: 'r1' }, { id: 'r2' }]), { added: ['r2'], removed: [], moved: [] });
+  assert.equal(reader.get('t1'), 'r1', 'staying task keeps its warm KV-cache GPU');
+  const moved = registry.setGpus([{ id: 'r2' }]);
+  assert.deepEqual(moved, { added: [], removed: ['r1'], moved: ['t1'] });
+  assert.equal(reader.get('t1'), 'r2', 'removed GPU re-pins cleanly onto the replacement');
+  assert.doesNotThrow(() => reader.report('r1', false), 'stale GPU failure report after scale-down is ignored');
+  assert.deepEqual(registry.setGpus([]), { added: [], removed: ['r2'], moved: ['t1'] });
+  assert.equal(reader.get('t1'), null);
+});
+
+test('model router queues on a cold slowLane, wakes when setGpus + capacity arrive, charges tokens and supports plain routes', async t => {
+  const fakeA = await startFakeUpstream({ key: GPU_KEY, delayMs: 25, tickMs: 5 });
+  const fakeB = await startFakeUpstream({ key: GPU_KEY, delayMs: 25, tickMs: 5 });
+  t.after(() => fakeA.close());
+  t.after(() => fakeB.close());
+
+  const lane = createSlowLane({ capacity: 0, tiers: { worker: { rank: 1, heavyAt: 50 } }, reserveForNormal: 0 });
+  t.after(() => lane.close());
+  const registry = createPinRegistry({ gpus: [], allowEmpty: true });
+  const demandEvents = [];
+  const router = await startModelRouter({
+    gpus: [],
+    allowEmpty: true,
+    registry: registry.reader({ autoPin: true }),
+    clientKeys: [CLIENT_KEY],
+    slowLane: lane,
+    allowPlainRoutes: true,
+    onDemand: demand => demandEvents.push(demand),
+  });
+  t.after(() => router.close());
+
+  // 1. Cold start: two requests arrive while 0 GPUs exist; both queue instead of returning 503.
+  const first = call(`${router.url}/t/task-cold/v1/chat/completions`, { headers: { ...auth, 'x-factory-user': 'u1' }, body: chatBody() });
+  const second = call(`${router.url}/v1/chat/completions`, { headers: { ...auth, 'x-factory-user': 'u2' }, body: chatBody() });
+  // Wait for both to enter the queue.
+  for (let i = 0; i < 50 && lane.demand().queued < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(lane.demand().queued, 2);
+  assert.ok(demandEvents.length >= 2, 'onDemand notified on queued requests');
+
+  // 2. Cold client disconnect cancels its queued ticket cleanly without starving remaining waiters.
+  const abortController = new AbortController();
+  const aborted = fetch(`${router.url}/t/task-abort/v1/chat/completions`, {
+    method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify(chatBody()), signal: abortController.signal,
+  }).catch(() => null);
+  for (let i = 0; i < 50 && lane.demand().queued < 3; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  abortController.abort();
+  await aborted;
+  for (let i = 0; i < 50 && lane.demand().queued > 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(lane.demand().queued, 2, 'disconnected client was evicted from the slow lane');
+
+  // 3. Scale up to two GPUs: update registry + router BEFORE opening slow-lane capacity.
+  const targets = [{ id: 'gpu-a', baseUrl: fakeA.url, key: GPU_KEY }, { id: 'gpu-b', baseUrl: fakeB.url, key: GPU_KEY }];
+  registry.setGpus(targets);
+  router.setGpus(targets);
+  lane.setCapacity(4);
+
+  const [r1, r2] = await Promise.all([first, second]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  assert.ok(lane.usage('u1', 'worker').score > 0, 'token usage charged to slow lane');
+  assert.ok(lane.usage('u2', 'worker').score > 0, 'plain-route request also charged');
+
+  // 4. Plain routes without task headers spread across both GPUs.
+  await Promise.all(Array.from({ length: 4 }, () => call(`${router.url}/v1/chat/completions`, { headers: auth, body: chatBody() })));
+  assert.ok(fakeA.requests.length > 0 && fakeB.requests.length > 0, 'anonymous plain routes balance across GPUs');
 });

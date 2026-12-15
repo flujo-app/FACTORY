@@ -3,10 +3,11 @@
 // Modal profile, verifies the served model, and stops or retires exactly the owned resources.
 import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateModelProvider } from '../model-provider.mjs';
+import { replaceFile } from '../cloud-lite/replace-file.mjs';
 
 export const SELFHOST_MODAL_DIR = fileURLToPath(new URL('../../selfhost/modal/', import.meta.url));
 export const SELFHOSTED_KEY_ENV = 'FACTORY_SELFHOSTED_MODEL_KEY';
@@ -195,8 +196,9 @@ export class ModalSelfHostedModel {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     const next = { ...record, updatedAt: new Date(this.clock()).toISOString() };
     const temporary = `${this.path}.${randomUUID()}.tmp`;
-    writeFileSync(temporary, JSON.stringify(next), { mode: 0o600 });
-    renameSync(temporary, this.path);
+    const fd = openSync(temporary, 'wx', 0o600);
+    try { writeFileSync(fd, JSON.stringify(next)); fsyncSync(fd); } finally { closeSync(fd); }
+    replaceFile(temporary, this.path);
     this.record = next;
     return next;
   }

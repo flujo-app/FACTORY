@@ -42,6 +42,7 @@ export async function reconcile({ burst, baseline = null, policy, demand, state 
     baselineReady: base ? base.ready : (policy.baseline ?? 0),
     burstReady: seen.ready,
     burstStarting: seen.starting,
+    autoDrain: Boolean(burst.servesOnDemand),
   }, state, now);
   let applied = null;
   if (decision.change !== 0) applied = await burst.scaleTo(decision.burst);

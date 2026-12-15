@@ -57,6 +57,7 @@ export function runpodModelsBackend(options) {
   const pending = new Map(); // index -> promise of a running start, stop or retire
   const pendingKind = new Map();
   const failedAt = new Map(); // index -> when its last start failed
+  let accountBackoffUntil = 0; // provider-wide refusal (no GPU free, account limit, balance, auth)
   const lastError = new Map();
   const outdated = new Map(); // index -> what differs, in plain words
   const checked = new Map(); // index -> { at, wanted } of its last launch check
@@ -65,14 +66,16 @@ export function runpodModelsBackend(options) {
   let rollFailedAt = null;
   let checking = null;
 
+  const ACCOUNT_REFUSAL = /no .+ gpu is free|account limit|balance is too low|refused the api key/i;
   const id = index => `r${index + 1}`;
-  const phaseOf = model => (model.busy ? 'deploying' : model.status().phase ?? 'off');
+  const phaseOf = (model, index) => (pendingKind.get(index) === 'start' || model.busy ? 'deploying' : model.status().phase ?? 'off');
   const isReady = index => !pending.has(index) && !models[index].busy && models[index].status().phase === 'ready';
   const leaving = index => rolling?.phase === 'draining' && rolling.old === index;
   const inBackoff = index => failedAt.has(index) && clock() - failedAt.get(index) < retryAfterMs;
+  const inAccountBackoff = () => clock() < accountBackoffUntil;
   const replica = (model, index) => {
     const status = model.status();
-    const phase = phaseOf(model);
+    const phase = phaseOf(model, index);
     return { id: id(index), state: STATE[phase] ?? 'failed', where: status.gpu ?? null, placement: status.placement ?? null, phase,
       ...(lastError.has(index) ? { lastError: lastError.get(index) } : {}),
       ...(outdated.has(index) ? { outdated: outdated.get(index) } : {}),
@@ -88,13 +91,17 @@ export function runpodModelsBackend(options) {
         await work();
         lastError.delete(index);
         failedAt.delete(index);
+        if (kind === 'start') accountBackoffUntil = 0;
         if (kind === 'start' || kind === 'retire') { outdated.delete(index); checked.delete(index); checkError.delete(index); }
         onEvent({ replica: id(index), kind, ok: true, ...(reason ? { reason } : {}) });
         return true;
       } catch (error) {
         const message = String(error?.message ?? error).slice(0, 300);
         lastError.set(index, message);
-        if (kind === 'start') failedAt.set(index, clock());
+        if (kind === 'start') {
+          failedAt.set(index, clock());
+          if (ACCOUNT_REFUSAL.test(message)) accountBackoffUntil = clock() + retryAfterMs;
+        }
         onEvent({ replica: id(index), kind, ok: false, error: message, ...(reason ? { reason } : {}) });
         return false;
       } finally { pending.delete(index); pendingKind.delete(index); }
@@ -213,12 +220,12 @@ export function runpodModelsBackend(options) {
     for (const [index] of models.entries()) if (isReady(index) || pendingKind.get(index) === 'start') running.add(index);
     if (rolling?.phase === 'starting') running.delete(rolling.fresh);
     if (rolling?.phase === 'draining') running.delete(rolling.old);
-    if (running.size < n) {
+    if (running.size < n && !inAccountBackoff()) {
       let need = n - running.size;
       for (const index of freeSlots(new Set(rolling ? [rolling.old, rolling.fresh] : []))) {
         if (need <= 0) break;
+        if (inBackoff(index)) continue; // skip a broken slot without starving healthy free slots
         need -= 1;
-        if (inBackoff(index)) continue; // its turn is used up: the next try waits
         started.push(id(index));
         start(index);
       }
@@ -237,23 +244,34 @@ export function runpodModelsBackend(options) {
       if (victims.includes(old)) rolling = null;
       for (const index of victims) { stopped.push(id(index)); track(index, 'stop', () => models[index].stop()); }
     }
-    // A pod left unverified (a start that did not finish) and not started again is stopped.
+    // A pod left unverified (a start that did not finish) is stopped; an uncertain pod (e.g. failed
+    // verification while its GPU is still running) is retired so paid GPUs are never leaked.
     for (const [index, model] of models.entries()) {
-      if (pending.has(index) || model.busy || model.status().phase !== 'unverified') continue;
-      stopped.push(id(index));
-      track(index, 'stop', () => model.stop());
+      if (pending.has(index) || model.busy) continue;
+      const phase = model.status().phase;
+      if (phase === 'unverified') {
+        stopped.push(id(index));
+        track(index, 'stop', () => model.stop());
+      } else if (phase === 'unknown') {
+        stopped.push(id(index));
+        track(index, 'retire', () => model.retire(), { reason: 'unknown' });
+      }
     }
     await tidy({ checked: true });
     return { ready: models.filter((_, index) => isReady(index) && !leaving(index)).length, started, stopped };
   }
 
-  /** Retire outdated stopped replicas and those beyond keepStopped; move an outdated ready replica along. */
+  /** Retire uncertain or outdated stopped replicas and those beyond keepStopped; move an outdated ready replica along. */
   async function tidy({ checked: done = false } = {}) {
     if (!done) { await check(); roll(); }
     let kept = 0;
     for (const [index, model] of models.entries()) {
       if (pending.has(index) || model.busy) continue;
       const phase = model.status().phase;
+      if (phase === 'unknown') {
+        track(index, 'retire', () => model.retire(), { reason: 'unknown' });
+        continue;
+      }
       if (phase !== 'stopped') continue;
       if (outdated.has(index)) {
         say(index, 'outdated', `${id(index)} is stopped with an outdated launch (${outdated.get(index)}); it is retired instead of being started again.`);
