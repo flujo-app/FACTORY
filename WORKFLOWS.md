@@ -237,7 +237,8 @@ try {
 Workspace snapshots preserve files, empty directories and portable executable
 modes using 256 KiB content-addressed chunks. They do not buffer an entire source
 archive or inherit the legacy Git adapter's 128 MiB archive cap. Symbolic links
-are rejected rather than traversed. The manifest records exclusions; default
+are rejected rather than traversed, and so are names no other system can store (with
+`:` or a backslash); the refusal names the file. The manifest records exclusions; default
 candidate exclusions are `.git` and `node_modules`. Keep secrets outside selected
 deliverables. Individual manifest metadata is limited to 64 MiB by the archive
 receiver; partition extremely large inventories into named roots.
@@ -248,7 +249,8 @@ acknowledgements. `createWorkflowClient` exposes `assignTask`, `review` and
 `candidateFiles`. Generic executable checks use isolated materialized snapshots,
 with byte comparisons before and after execution, and need no repository mapping.
 Gates may declare relative `writablePaths` for generated output or dependency
-directories. They cannot overlap reviewed inputs; undeclared changes fail the check.
+directories, counted from the workspace's root: `dist` does not cover `src/dist`.
+They cannot overlap reviewed inputs; undeclared changes fail the check.
 
 ## Continuous evidence and verified shutdown
 
@@ -288,7 +290,9 @@ provisioning. Collection runs in a separate process on each worker machine,
 capturing workspaces, original native session histories, `/data/results`, runtime
 records and consistent online SQLite backups. Common dependency/build caches and
 `.git` are excluded from this continuous export; working file bytes and uncommitted
-outputs remain included. Use the existing full archive collector when Git history
+outputs remain included. Links and names other systems cannot store (with `:` or a
+backslash) are not collected; the manifest lists them under `omitted`, and everything
+else is collected as usual. Use the existing full archive collector when Git history
 itself is required. Collector data is stored separately under `/data/factory-evidence`.
 
 Periodic scans reuse unchanged file metadata and transfer only missing immutable
@@ -389,12 +393,17 @@ Gates declare command/argv, parser, scope and an optional command timeout.
 `$node` selects the runner's Node binary. `node-tap` requires complete passing
 counts without failures, cancellations or skipped tests. `json-summary` accepts
 a complete Jest-style summary. Use `exit-code` for compilers/linters whose exit
-status is their authoritative outcome, not to conceal test failures.
+status is their authoritative outcome, not to conceal test failures. A check that
+runs out of time is ended with the processes it started. A check that finished counts
+by its own exit status, also when a helper it left behind still runs.
 
 For Git candidates, the checkout must match the frozen commit, tree and portable `git-archive`, and
 remain clean before and after the check. The archive must contain every tracked
 blob unchanged. Capture rejects source
-hidden or rewritten by `export-ignore`/`export-subst`, and unresolved submodules.
+hidden or rewritten by `export-ignore`, `export-subst`, `ident`, `filter` or
+`working-tree-encoding`, and unresolved submodules. Line-ending attributes (`text`,
+`eol`) are fine: the archive and the check's own checkout hold the bytes Git stores,
+so a file with `eol=crlf` has plain line ends there.
 Archive permissions are deterministic. The runner checks actual checkout bytes,
 file/symlink types and, on POSIX, executable modes against that reviewed tree
 before and after the gate. Windows does not expose POSIX executable mode bits.
@@ -445,7 +454,11 @@ await service.serve({ signal: abortController.signal });
 The service retrieves frozen artifacts, checks out the exact candidate in a
 private directory, executes declared gates and returns diagnostics. It never
 calls a model or supplies semantic approval. Repository mappings must contain
-the declared baseline; bundles transport unpublished commits.
+the declared baseline; bundles transport unpublished commits. A check that could not
+run, for example after a lost connection, is reported as `blocked` and tried again after
+5 seconds, then at growing intervals of up to 5 minutes. The service needs a board of
+this version or later: it reads each task as it was given out
+(`factory_workflow` with `action: 'specification'`).
 
 Event pages return an opaque `cursor` bound to database, actor and filter,
 numeric `sequence`, fixed watermark `through`, and `hasMore`. Start at `after:0`;
@@ -1032,6 +1045,8 @@ dashes or underscores. The router:
   conversation in its prompt cache,
 - moves a task to another GPU only before any byte of an answer has arrived,
   and keeps long answers alive,
+- gives a GPU that failed no new tasks for 30 seconds, then one new task at a
+  time until it answers again (a task that moved stays where it is),
 - always streams from the GPU, and gives a client that did not ask for
   streaming the whole answer at the end,
 - records every call in up to three logs.
@@ -1150,9 +1165,9 @@ factory fly-jobs <ensure-app|list|sweep|stop-all|meter> --app <name> --app-patte
 |---|---|
 | `ensure-app` | Creates the app with `flyctl apps create <app> --org <org>`, only when Fly does not know it yet. |
 | `list` | The machines and volumes of the app, or of one run with `--run`. |
-| `sweep` | Deletes machines that are more than 10 minutes past their deadline (`factory.deadline`) and volumes that no machine has used for at least 10 minutes. `--dry-run` only reports. `--older-than-s N` only narrows a sweep: it skips anything younger than N seconds, and it never deletes a machine by age alone. Exit code 1 when something could not be deleted. |
-| `stop-all` | Deletes every machine and volume of the app (or of `--run`) and exits 0 only when nothing is left, 1 otherwise. With `--check` it deletes nothing: exit 0 when nothing is left, 1 otherwise. The pair makes a stop command and its check for the spend watchdog (see [selfhost/README.md](selfhost/README.md), "Spend watchdog"). |
-| `meter` | The cost so far, from a prices file (`--prices`, below): every machine and volume of the app that the journal knows (it lists the app first), or only those of `--run`. |
+| `sweep` | Deletes machines that are more than 10 minutes past their deadline (`factory.deadline`) and volumes that no machine has used for at least 10 minutes (for a volume it sees for the first time, it asks Fly when the last machine with that volume was deleted). `--dry-run` only reports. `--older-than-s N` only narrows a sweep: it skips anything younger than N seconds, and it never deletes a machine by age alone. Exit code 1 when something could not be deleted. |
+| `stop-all` | Deletes every machine and volume of the app (or of `--run`) and exits 0 only when nothing is left, 1 otherwise. With `--check` it deletes nothing: exit 0 when nothing is left, 1 otherwise. With the run's `--directory`, a create whose outcome is still open (asked for less than 5.5 minutes ago, no clear answer, and its machine or volume not seen yet) counts as left, because it may still appear. The pair makes a stop command and its check for the spend watchdog (see [selfhost/README.md](selfhost/README.md), "Spend watchdog"). |
+| `meter` | The cost so far, from a prices file (`--prices`, below): every machine and volume of the app that the journal knows (it lists the app first), or only those of `--run`. Give the run's `--directory`: without it only what exists now is counted, and the output says so (`existingOnly` in the JSON). |
 
 Options:
 
@@ -1266,7 +1281,9 @@ refused, so use a new folder for each run.
     when every region is full, `JOB_MACHINES_CAPACITY`. The organization's
     machine limit: `JOB_MACHINES_LIMIT`, never tried again (the new volume is
     deleted too). `create` of a job that already has its machine gives that
-    machine again; a new try needs a new job id.
+    machine again, also when it has ended meanwhile; a new try needs a new
+    job id. After a `stopAll` began, creates asked for before it are refused
+    (`JOB_MACHINES_REFUSED`).
 - `wait(machineId, state = 'started', {timeoutS = 300})` gives `{machineId,
   state, reached, seconds}` and never throws on a timeout.
 - `exec(machineId, argv, {stdin, timeoutS = 30})` runs one command through the
@@ -1295,7 +1312,11 @@ refused, so use a new folder for each run.
   as gone, and it does not throw when something stays: read the result.
 - `sweep({all, olderThanS, dryRun})` and `stopAll({all, check, timeoutS =
   240})` are the module side of the commands above; `stopAll` gives `{check,
-  scope, left: {machines, volumes}, ok}`.
+  scope, left: {machines, volumes}, openCreates, ok}`. It refuses the creates
+  of the same object that still wait, waits for one that is under way (up to
+  `timeoutS`) and deletes its machine too. `openCreates` lists the creates in
+  the journal that may still appear; `ok` is true only without any. Another
+  process that goes on creating machines must be ended first.
 - `meter({prices, now, all = true})` gives `{at, priced, machines, volumes,
   usd}`: each machine from Fly's `created_at` (or the create request time, if
   earlier) to its confirmed deletion or now, whatever its state; volumes
@@ -1306,8 +1327,9 @@ refused, so use a new folder for each run.
 Errors are `JobMachinesError` with `code`, `definite` (Fly refused and created
 nothing) and sometimes `status`: `JOB_MACHINES_CAPACITY`,
 `JOB_MACHINES_LIMIT`, `JOB_MACHINES_TRANSFER`, `JOB_MACHINES_AUTH`,
-`JOB_MACHINES_UNREACHABLE` (no answer, or a server error after the call's own
-retries) and `JOB_MACHINES_REFUSED` (any other refusal, such as a bad
+`JOB_MACHINES_UNREACHABLE` (no clear answer: none at all, a server error after
+the call's own retries, or a time-out or conflict, HTTP 408 or 409) and
+`JOB_MACHINES_REFUSED` (any other refusal, such as a bad
 setting). Wrong arguments throw a `TypeError` before any call.
 
 **The journal.** `<directory>/job-machines.jsonl` holds one
@@ -1317,8 +1339,10 @@ Each call that creates or deletes something is written first as an intent
 (`<jobId>.volume`, `<jobId>.machine`, `<jobId>.destroy`) that is `running`,
 then `succeeded`, `failed` (refused, nothing made) or `unknown` (no clear
 answer). Before the next create, open creates are settled from Fly's list
-(by name and `factory.run`), so an unclear create never makes a second
-machine; open deletions are finished by `destroy`, `sweep` and `stop-all`. A
+(by name and `factory.run`), and from its list of deleted machines when the
+machine has ended already, so an unclear create never makes a second machine
+and its cost is counted; open deletions are finished by `destroy`, `sweep`
+and `stop-all`. A
 machine or volume missing from one list is marked gone only after a direct
 lookup confirms it. The last list is kept in `<directory>/inventory.json`
 (`factory.job-machines.inventory/1`). Keep the folder private: it names every

@@ -142,8 +142,9 @@ export class ContinuousEvidenceCollector {
     for(const root of roots){
       const privatePath=relative(root.path,directory).split(sep).join('/');
       if(!privatePath)throw new Error('Collector storage cannot be an evidence root.');
-      if(!privatePath.startsWith('../')&&!isAbsolute(privatePath))root.exclude=[...(root.exclude??[]),privatePath];
     }
+    // The roots stay the caller's own objects: it may move one between checkpoints, and may reuse them for another collector.
+    this.caches=new Map(roots.map(root=>[root,new Map()]));
     Object.assign(this,{runId,machineId,roots,client,intervalMs,sessions,beforeCapture,afterCheckpoint,onEvent});
   }
   save(){durable(this.path,this.state);}
@@ -165,7 +166,12 @@ export class ContinuousEvidenceCollector {
     this.busy=(async()=>{
       await this.flushPending();if(this.state.receipt?.checkpoint.final)return this.state.receipt;
       await this.beforeCapture();const roots=[];
-      for(const root of this.roots){root.cache??=new Map();const captured=captureWorkspace(this.store,root.path,{paths:root.paths??['.'],exclude:root.exclude??[],cache:final?new Map():root.cache});roots.push({name:root.name,ref:captured.source.snapshot});}
+      for(const root of this.roots){
+        const privatePath=relative(root.path,this.directory).split(sep).join('/');
+        // One odd file name or link of an agent must not end the collection of everything else: it is listed as omitted.
+        const captured=captureWorkspace(this.store,root.path,{paths:root.paths??['.'],exclude:root.exclude??[],rootExclude:[privatePath],omitUnsupported:true,cache:final?new Map():this.caches.get(root)});
+        roots.push({name:root.name,ref:captured.source.snapshot});
+      }
       const sessions=this.sessions().map(session=>{
         if(!final || session.evidence)return session;
         const root=roots.find(root=>root.name==='sessions');
@@ -196,7 +202,7 @@ export class ContinuousEvidenceCollector {
     const paths=readdirSync(this.store.directory).filter(name=>/^[a-f0-9]{64}$/.test(name)&&!keep.has(name)).map(name=>'objects/'+name);
     if(paths.length){
       await remove(paths);
-      for(const root of this.roots)for(const [name,value]of root.cache??[])if(value.file.chunks.some(chunk=>!keep.has(chunk.ref.slice(7))))root.cache.delete(name);
+      for(const cache of this.caches.values())for(const [name,value]of cache)if(value.file.chunks.some(chunk=>!keep.has(chunk.ref.slice(7))))cache.delete(name);
     }
     return{removed:paths.length};
   }

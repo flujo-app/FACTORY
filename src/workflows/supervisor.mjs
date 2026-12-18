@@ -1,4 +1,4 @@
-import { mkdirSync, existsSync } from 'node:fs';
+import { mkdirSync, existsSync, renameSync, rmSync } from 'node:fs';
 import { resolve, isAbsolute } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { FactoryControl } from '../control.mjs';
@@ -17,6 +17,8 @@ export class FactoryWorkflowSupervisor {
   async verify(candidateId, gateId, { signal } = {}) {
     const packet = await this.client.reviewPacket(candidateId), candidate = packet.candidate;
     const task = await this.client.task(candidate.taskId), repositoryPath = this.repositories[candidate.source.repository];
+    // The task as given out, not as it stands now: a limit may have moved it, and its checklist has progressed since.
+    const original = await this.client.taskSpecification(candidate.taskId);
     const workspace = candidate.source.kind === 'workspace';
     if ((!workspace && !repositoryPath) || task.candidate?.id !== candidateId) throw new Error('Candidate is superseded or its repository is not configured for this verifier.');
     const key = contentDigest({ candidateId, manifestRef: candidate.manifestRef, gateId });
@@ -24,9 +26,9 @@ export class FactoryWorkflowSupervisor {
     const database = resolve(directory,'control.sqlite'), cwd = resolve(directory,'source');
     const control = new FactoryControl(database);
     try {
-      if (!control.db.prepare('SELECT id FROM control WHERE id=1').get()) control.initializeSwarm({mission:task.problem,budgetCents:0,maxCells:4,maxDepth:2},[
-        {cellId:task.assignee,parentId:'root',role:'developer',budgetCents:0,purpose:task.problem},
-        {cellId:task.reviewerId,parentId:'root',role:'verifier',budgetCents:0,purpose:task.problem},
+      if (!control.db.prepare('SELECT id FROM control WHERE id=1').get()) control.initializeSwarm({mission:original.problem,budgetCents:0,maxCells:4,maxDepth:2},[
+        {cellId:original.assignee,parentId:'root',role:'developer',budgetCents:0,purpose:original.problem},
+        {cellId:original.reviewerId,parentId:'root',role:'verifier',budgetCents:0,purpose:original.problem},
       ]);
       const workflow = new FactoryWorkflow(database,{control});
       for (const artifact of [...candidate.artifacts,{ref:candidate.manifestRef}]) {
@@ -43,8 +45,13 @@ export class FactoryWorkflowSupervisor {
       if (contentDigest(manifest.source) !== contentDigest(candidate.source) || contentDigest(manifest.artifacts) !== contentDigest(candidate.artifacts)
         || manifest.taskId !== task.taskId || manifest.submissionId !== candidateId) throw new Error('Review packet does not match the frozen manifest.');
       const git = (args, options={}) => execFileSync('git',['-c','core.longpaths=true',...args],{encoding:'utf8',windowsHide:true,stdio:['ignore','pipe','pipe'],...options});
-      if (workspace) { if (!existsSync(cwd)) materializeWorkspace(workflow.artifacts,candidate.source.snapshot,cwd); }
-      else if (!existsSync(resolve(cwd,'.git'))) git(['clone','--shared','--no-checkout',repositoryPath,cwd]);
+      if (!existsSync(cwd)) {
+        // Written aside and then moved into place, so a crash or a full disk never leaves a half copy under the final name.
+        const staging = cwd + '.next'; rmSync(staging,{recursive:true,force:true});
+        if (workspace) materializeWorkspace(workflow.artifacts,candidate.source.snapshot,staging);
+        else git(['clone','--shared','--no-checkout',repositoryPath,staging]);
+        renameSync(staging,cwd);
+      }
       const bundle = candidate.artifacts.find(artifact=>artifact.kind==='git-bundle');
       if (bundle && !workspace) {
         git(['bundle','verify',workflow.artifacts.path(bundle.ref)],{cwd});
@@ -58,25 +65,30 @@ export class FactoryWorkflowSupervisor {
         const imported = new Set();
         const importContext = async (contextId, requiredAccepted) => {
           if (imported.has(contextId)) return; imported.add(contextId);
-          const original = await this.client.task(contextId);
-          if (requiredAccepted && !['verified','delivered'].includes(original.coreStatus)) throw new Error('Dependency is no longer accepted.');
-          for (const dependency of original.dependencies ?? []) await importContext(dependency,true);
-          if (original.parentTask) await importContext(original.parentTask,false);
+          const { coreStatus } = await this.client.task(contextId), context = await this.client.taskSpecification(contextId);
+          if (requiredAccepted && !['verified','delivered'].includes(coreStatus)) throw new Error('Dependency is no longer accepted.');
+          for (const dependency of context.dependencies ?? []) await importContext(dependency,true);
+          if (context.parentTask) await importContext(context.parentTask,false);
           if (!control.db.prepare('SELECT id FROM workflow_tasks WHERE id=?').get(contextId)) {
-            control.createTask({taskId:contextId,projectId:original.projectId,branch:original.branch,specification:{problem:original.problem,acceptance:original.acceptance,baseline:original.baseline}});
-            control.db.prepare('UPDATE tasks SET status=? WHERE id=?').run(['verified','delivered'].includes(original.coreStatus) ? 'verified' : 'ready',contextId);
-            control.db.prepare('INSERT INTO workflow_tasks(id,body) VALUES(?,?)').run(contextId,JSON.stringify(original));
+            control.createTask({taskId:contextId,projectId:context.projectId,branch:context.branch,specification:{problem:context.problem,acceptance:context.acceptance,baseline:context.baseline}});
+            control.db.prepare('UPDATE tasks SET status=? WHERE id=?').run(['verified','delivered'].includes(coreStatus) ? 'verified' : 'ready',contextId);
+            control.db.prepare('INSERT INTO workflow_tasks(id,body) VALUES(?,?)').run(contextId,JSON.stringify(context));
           }
         };
-        for (const dependency of task.dependencies ?? []) await importContext(dependency,true);
-        if (task.parentTask) await importContext(task.parentTask,false);
-        workflow.createTask(task);
-        if (control.task(task.taskId).spec_digest !== candidate.specDigest) throw new Error('Original workflow specification differs from the imported candidate.');
-        workflow.claim(task.taskId,task.assignee);
+        for (const dependency of original.dependencies ?? []) await importContext(dependency,true);
+        if (original.parentTask) await importContext(original.parentTask,false);
+        workflow.checkGates(original.gates);
+        // The board already checked this task against its own members, who are not all in this mirror, so it is stored
+        // as given out instead of being created again. All or nothing: a crash never leaves a task without its candidate.
         control.transaction(()=>{
-          workflow.db.prepare('INSERT INTO workflow_candidates VALUES(?,?,?,?)').run(candidateId,task.taskId,candidate.round,JSON.stringify(candidate));
-          workflow.db.prepare('UPDATE workflow_tasks SET current=? WHERE id=?').run(candidateId,task.taskId);
-          const lease=JSON.parse(workflow.db.prepare('SELECT body FROM workflow_leases WHERE task=?').get(task.taskId).body);
+          control.createTask({taskId:original.taskId,projectId:original.projectId,branch:original.branch,
+            specification:{problem:original.problem,acceptance:original.acceptance,baseline:original.baseline,workflow:original}});
+          if (control.task(original.taskId).spec_digest !== candidate.specDigest) throw new Error('Original workflow specification differs from the imported candidate.');
+          workflow.db.prepare('INSERT INTO workflow_tasks(id,body) VALUES(?,?)').run(original.taskId,JSON.stringify(original));
+          workflow.claim(original.taskId,original.assignee);
+          workflow.db.prepare('INSERT INTO workflow_candidates VALUES(?,?,?,?)').run(candidateId,original.taskId,candidate.round,JSON.stringify(candidate));
+          workflow.db.prepare('UPDATE workflow_tasks SET current=? WHERE id=?').run(candidateId,original.taskId);
+          const lease=JSON.parse(workflow.db.prepare('SELECT body FROM workflow_leases WHERE task=?').get(original.taskId).body);
           control.submit(lease,{artifactPath:workflow.artifacts.path(candidate.manifestRef)});
         });
       }
@@ -100,9 +112,15 @@ export class FactoryWorkflowSupervisor {
     return results;
   }
   async serve({ after = 0, signal } = {}) {
-    await this.drain({signal});
+    let delay = 0, retryAt = Infinity;
+    // A check that could not run (a lost connection, a full disk) causes no new event, so it is tried again by itself.
+    const look = async () => {
+      const blocked = (await this.drain({signal})).some(result => result.status === 'blocked');
+      delay = blocked ? Math.min(delay ? delay * 2 : 5000, 300000) : 0; retryAt = blocked ? Date.now() + delay : Infinity;
+    };
+    await look();
     for await (const page of this.client.subscribe({after,signal,types:['candidate_submitted','resumed','dependency_ready']})) {
-      if (page.events.length) await this.drain({signal});
+      if (page.events.length || Date.now() >= retryAt) await look();
     }
   }
 }

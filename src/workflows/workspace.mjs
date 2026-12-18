@@ -1,11 +1,11 @@
-import { readdirSync, lstatSync, statSync, realpathSync, mkdirSync, openSync, readSync, writeSync, closeSync, fsyncSync, chmodSync } from 'node:fs';
+import { existsSync, readdirSync, lstatSync, statSync, realpathSync, mkdirSync, openSync, readSync, writeSync, closeSync, fsyncSync, chmodSync } from 'node:fs';
 import { resolve, relative, sep, isAbsolute, dirname } from 'node:path';
 import { contentDigest } from './artifacts.mjs';
 
 export const WORKSPACE_CHUNK_BYTES = 256 * 1024;
 const refPattern = /^sha256:[a-f0-9]{64}$/;
 export function workspacePath(root, name) {
-  if (typeof name !== 'string' || !name || name.includes('\\') || name.includes('\0') || name.split('/').some(p => !p || p === '.' || p === '..' || p.includes(':'))) throw new TypeError('Use a portable relative workspace path.');
+  if (typeof name !== 'string' || !name || name.includes('\\') || name.includes('\0') || name.split('/').some(p => !p || p === '.' || p === '..' || p.includes(':'))) throw new TypeError(`Use a portable relative workspace path${name && typeof name === 'string' ? `, not ${JSON.stringify(name)}` : ''}.`);
   const target = resolve(root, name);
   if (!target.startsWith(resolve(root) + sep)) throw new Error('Workspace path escaped its root.');
   return target;
@@ -33,23 +33,29 @@ export function readWorkspaceManifest(store, ref) {
  * Generic, bounded-memory immutable inputs. No Git executable, repository or commit is required. A name in `exclude`
  * without a slash is left out at any depth (every `node_modules`); `rootExclude` paths are left out only where they
  * are, counted from the workspace's root (the board's own files next to the work, but not a deliverable's folder of
- * the same name further down).
+ * the same name further down). An entry that cannot be stored on every system (a link, a device, a name with ":" or
+ * a backslash) is refused by name; with `omitUnsupported` one found inside a selected folder is listed as omitted.
  */
-export function captureWorkspace(store, cwd, { paths = ['.'], exclude = ['.git', 'node_modules'], rootExclude = [], baseline = 'initial', cache = new Map() } = {}) {
+export function captureWorkspace(store, cwd, { paths = ['.'], exclude = ['.git', 'node_modules'], rootExclude = [], omitUnsupported = false, baseline = 'initial', cache = new Map() } = {}) {
   if (!isAbsolute(cwd ?? '') || !Array.isArray(paths) || !paths.length || typeof baseline !== 'string' || !baseline) throw new TypeError('Select an absolute workspace, paths and baseline identity.');
   const root = realpathSync(cwd), files = [], directories = [], omitted = [], seen = new Set();
   if(store.directory===root)throw new Error('Keep artifact storage outside the captured workspace.');
   const privatePath=relative(root,store.directory).split(sep).join('/');
-  if(privatePath && !privatePath.startsWith('../') && !isAbsolute(privatePath))exclude=[...exclude,privatePath];
+  if(privatePath && !privatePath.startsWith('../') && !isAbsolute(privatePath))rootExclude=[...rootExclude,privatePath];
   const ignored = name => exclude.some(value => name === value || name.startsWith(value + '/') || !value.includes('/') && name.split('/').includes(value))
     || rootExclude.some(value => name === value || name.startsWith(value + '/'));
-  function visit(path) {
+  function visit(path, selected = false) {
     const name = relative(root, path).split(sep).join('/');
     if (name && ignored(name)) { omitted.push(name); return; }
     if (seen.has(name)) return; seen.add(name);
+    const unsupported = reason => { if (!omitUnsupported || selected) throw new Error(reason); omitted.push(name); };
+    // Reading the snapshot back refuses these names (workspacePath), so they never get into one.
+    if (/[:\\]/.test(name)) return unsupported(`Rename ${name} before handing it in: a name with ":" or a backslash cannot be stored on every system.`);
+    // Linux names that are not valid text come back changed, so the file cannot be found under them.
+    if (name.includes('\uFFFD') && !existsSync(path)) return unsupported(`Rename ${name} before handing it in: its name is not valid UTF-8 text.`);
     const before = lstatSync(path);
     // Never follow links into secrets or a different owner's workspace.
-    if (before.isSymbolicLink()) throw new Error(`Snapshot requires a regular file/directory, not a symbolic link: ${name}`);
+    if (before.isSymbolicLink()) return unsupported(`Snapshot requires a regular file/directory, not a symbolic link: ${name}`);
     // Check every ancestor too: a selected nested path must not traverse a link.
     let ancestor=path;while(ancestor!==root){if(lstatSync(ancestor).isSymbolicLink())throw new Error('Snapshot path traverses a symbolic link.');ancestor=dirname(ancestor);}
     if (before.isDirectory()) {
@@ -66,9 +72,9 @@ export function captureWorkspace(store, cwd, { paths = ['.'], exclude = ['.git',
       const after = statSync(path);
       if (before.size !== size || after.size !== size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || before.ino !== after.ino) throw new Error(`File changed during snapshot: ${name}`);
       const file={ path: name, size, mode: before.mode & 0o111 ? 0o755 : 0o644, chunks };files.push(file);cache.set(name,{fingerprint,file});
-    } else throw new Error(`Unsupported workspace entry: ${name}`);
+    } else return unsupported(`Unsupported workspace entry: ${name}`);
   }
-  for (const path of paths) visit(path === '.' ? root : workspacePath(root, path));
+  for (const path of paths) visit(path === '.' ? root : workspacePath(root, path), true);
   const directorySet=new Set(directories);
   for(const name of [...directories,...files.map(file=>file.path)]){const parts=name.split('/');while(parts.length>1){parts.pop();directorySet.add(parts.join('/'));}}
   directories.splice(0,directories.length,...directorySet);
@@ -108,7 +114,8 @@ export function assertWorkspaceSource(store, ref, cwd, {writablePaths=[]}={}) {
     workspacePath(cwd,path);
     if([...expected.directories,...expected.files.map(file=>file.path)].some(name=>name===path||name.startsWith(path+'/')))throw new Error('Writable output paths overlap reviewed inputs.');
   }
-  const captured = captureWorkspace(store, cwd, { exclude: writablePaths });
+  // Only the declared folders themselves are writable, not every folder of the same name further down.
+  const captured = captureWorkspace(store, cwd, { exclude: [], rootExclude: writablePaths });
   const actual = readWorkspaceManifest(store, captured.source.snapshot);
   // Omitted paths describe capture policy, not inputs materialized for execution.
   const identity = manifest => ({ files: manifest.files.map(file => ({ ...file, ...(process.platform === 'win32' ? { mode: 0o644 } : {}) })), directories: manifest.directories });

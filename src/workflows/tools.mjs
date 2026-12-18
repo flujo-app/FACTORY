@@ -65,7 +65,7 @@ export const workflowTools = [
     candidateId:{type:'string'}, accepted:{type:'boolean'}, rationale:{type:'string'}, findings:{type:'array',items:{type:'object',required:['id','requirement','description'],properties:{id:{type:'string'},requirement:{type:'string'},description:{type:'string'}},additionalProperties:false}},
   }],
   ['factory_workflow', 'Read or advance durable candidate/review workflows. Acceptance is derived from independent review plus executable gates.', {
-    action: { type: 'string', enum: ['create','get','list','claim','submit','review','revise','pause','packet','next'] },
+    action: { type: 'string', enum: ['create','get','list','claim','submit','review','revise','pause','packet','next','specification'] },
     taskId: { type: 'string' }, candidateId: { type: 'string' }, paused: { type: 'boolean' }, input: { type: 'object' },
   }],
   ['factory_workflow_events', 'Read filtered incremental workflow events. Persist the returned cursor, including empty pages.', {
@@ -122,10 +122,13 @@ export function callWorkflowTool(workflow, actor, name, args = {}, { supervisor 
   if(name==='factory_task_progress')return workflow.reportProgress(args.taskId,actor,args.items,{supervisor});
   if (name === 'factory_workflow') {
     if (args.action === 'create') { coordinator(); authorize(args.input); return workflow.createTask(args.input); }
-    if (args.action === 'get') return workflow.getTask(args.taskId);
-    if (args.action === 'list') return { tasks: workflow.listTasks() };
-    if (args.action === 'packet') return workflow.reviewPacket(args.candidateId);
-    if (args.action === 'next') return { actions: workflow.nextActions(actor) };
+    // Each look reads the board as one moment: a hand-in by another process halfway would show a task without its candidate.
+    const look = operation => workflow.control.snapshot(operation);
+    if (args.action === 'get') return look(() => workflow.getTask(args.taskId));
+    if (args.action === 'specification') return workflow.taskSpecification(args.taskId);
+    if (args.action === 'list') return look(() => ({ tasks: workflow.listTasks() }));
+    if (args.action === 'packet') return look(() => workflow.reviewPacket(args.candidateId));
+    if (args.action === 'next') return look(() => ({ actions: workflow.nextActions(actor) }));
     if (args.action === 'claim') return workflow.claim(args.taskId, actor, args.input);
     if (args.action === 'submit') return workflow.submit(args.taskId, actor, args.input);
     if (args.action === 'review') return workflow.review(args.candidateId, actor, args.input);

@@ -21,7 +21,12 @@ function inlineFiles(directory, submissionId, files) {
   // A retry of a submission that was already frozen uses the frozen bytes, so the folder is only written the first time.
   if (!existsSync(resolve(directory, submissionId + '.json'))) {
     rmSync(folder, { recursive: true, force: true });
-    for (const file of files) { const target = workspacePath(folder, file.path); mkdirSync(dirname(target), { recursive: true, mode: 0o700 }); writeFileSync(target, file.content, { mode: 0o600 }); }
+    for (const file of files) {
+      const target = workspacePath(folder, file.path); mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      // The folder was empty, so a name that is already there is another listed one in other letters (Windows, macOS).
+      try { writeFileSync(target, file.content, { mode: 0o600, flag: 'wx' }); }
+      catch (error) { throw error.code === 'EEXIST' ? new TypeError(`${file.path} differs from another listed file only in upper and lower case, which is one file on this system. Rename one of them.`) : error; }
+    }
   }
   return { cwd: folder, paths: files.map(file => file.path), digest: contentDigest(files) };
 }
