@@ -1,12 +1,16 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { liteWorkerCommand, requireReadyAgent, workerIdentity } from './lite-worker.mjs';
 import { replaceFile } from './cloud-lite/replace-file.mjs';
 
 const RUNNER = fileURLToPath(new URL('./local-worker-runner.mjs', import.meta.url));
 export const LOCAL_WORKER_PROVIDERS = ['claude', 'codex'];
+const ACTIVE = ['starting', 'running', 'waiting'];
+/** A runner takes its lock file within moments of its start; one that has not by now never will. */
+const STARTING_MS = 60000;
 
 /**
  * The job-board part of every worker's instructions. It is always kept (flujo-app/FACTORY#46 item 4): a supervisor's or
@@ -42,10 +46,40 @@ export function localWorkerPrompt({ agentId, role, instructions, rolePrompt }) {
   ].join('\n\n');
 }
 
+/** Whether some process has this number now. The system gives numbers out again, so this never proves whose it is. */
 const alive = pid => {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+  try { process.kill(pid, 0); } catch (error) { return error.code === 'EPERM'; }
+  // On Linux a process that ended keeps its number until its parent asks after it: it is gone all the same.
+  if (process.platform === 'linux') try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(')').at(-1).trim()[0] !== 'Z'; } catch {}
+  return true;
 };
+/** The byte of a database file that SQLite locks first (its "lock-byte page", part of the file format). */
+const SQLITE_LOCK_BYTE = 0x40000000;
+/**
+ * Whether a worker's runner is running: it holds a lock on its own small file for as long as it lives, and the system
+ * drops that lock when the process ends, however it ends. So a held lock proves the runner is ours, at no real cost:
+ * Windows refuses to read a locked byte, and SQLite, which waits 30 ms for a held lock there, answers at once elsewhere.
+ */
+function lockHeld(file) {
+  if (!existsSync(file)) return false;
+  if (process.platform === 'win32') {
+    let handle;
+    try { handle = openSync(file, 'r'); readSync(handle, Buffer.alloc(1), 0, 1, SQLITE_LOCK_BYTE); return false; }
+    catch (error) { return error.code === 'EBUSY'; }
+    finally { if (handle !== undefined) closeSync(handle); }
+  }
+  let db;
+  try { db = new DatabaseSync(file, { readOnly: true }); db.prepare('SELECT count(*) FROM sqlite_master').get(); return false; }
+  catch (error) { return [5, 6].includes((error?.errcode ?? 0) & 0xff); }
+  finally { db?.close(); }
+}
+/** Ends a runner and everything it started. On Windows taskkill is named in full: the PATH may not hold it. */
+function killTree(pid, signal, platform) {
+  if (platform === 'win32') spawnSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+  else try { process.kill(-pid, signal); } catch {}
+}
+const sleep = ms => new Promise(done => setTimeout(done, ms));
 const readJson = file => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
 const writeJson = (file, value) => { writeFileSync(file + '.next', JSON.stringify(value), { mode: 0o600 }); replaceFile(file + '.next', file); };
 const clip = (text, size = 300) => { const flat = String(text).replace(/\s+/g, ' ').trim(); return flat.length > size ? flat.slice(0, size - 1) + '…' : flat; };
@@ -91,14 +125,20 @@ function tail(file, bytes = 256 * 1024) {
  * supervisor's own connection ends. Records live beside the board in `<board>.workers/`.
  */
 export class LocalWorkers {
-  constructor(database, { spawnImpl = spawn, program, clock = Date.now, env = process.env, platform = process.platform } = {}) {
+  constructor(database, { spawnImpl = spawn, killImpl = killTree, program, clock = Date.now, env = process.env, platform = process.platform } = {}) {
     if (typeof database !== 'string' || !database.trim()) throw new TypeError('database path is required');
     this.database = resolve(database);
     this.directory = join(dirname(this.database), basename(this.database) + '.workers');
-    Object.assign(this, { spawnImpl, program, clock, env, platform });
+    Object.assign(this, { spawnImpl, killImpl, program, clock, env, platform });
   }
 
-  #files(agentId) { workerIdentity(agentId); return { record: join(this.directory, agentId + '.json'), state: join(this.directory, agentId + '.state.json'), log: join(this.directory, agentId + '.log') }; }
+  #files(agentId) { workerIdentity(agentId); return { record: join(this.directory, agentId + '.json'), state: join(this.directory, agentId + '.state.json'), log: join(this.directory, agentId + '.log'), lock: join(this.directory, agentId + '.lock') }; }
+
+  /** What to do about a worker an older release started: nothing proves that the process with its number is still its runner. */
+  #unproved(worker) {
+    return new Error(`${worker.agentId} was started by an older FACTORY release, which kept no proof of which process is its own, so FACTORY will not touch process ${worker.runnerPid}. `
+      + `If that process runs local-worker-runner.mjs, end it yourself; then delete ${this.#files(worker.agentId).record} and start ${worker.agentId} again.`);
+  }
 
   /**
    * Starts one agent of the swarm. Resolves once the program is running, or with why it could not start.
@@ -123,7 +163,8 @@ export class LocalWorkers {
     const cell = requireReadyAgent(this.database, agentId);
     const files = this.#files(agentId);
     const current = this.get(agentId);
-    if (['starting', 'running', 'waiting'].includes(current?.state)) throw new Error(`${agentId} is already running (process ${current.pid ?? current.runnerPid}). Stop it first.`);
+    if (current?.unproved) throw this.#unproved(current);
+    if (ACTIVE.includes(current?.state)) throw new Error(`${agentId} is already running (process ${current.pid ?? current.runnerPid}). Stop it first.`);
     // A whole prompt of the caller's own still starts with the job-board part.
     const text = prompt !== undefined ? `${jobBoardGuide({ agentId })}\n\n${prompt}` : localWorkerPrompt({ agentId, role: cell.role, instructions });
     const spec = liteWorkerCommand({ provider, database: this.database, agentId, prompt: text, cwd, model, modelProvider, providerKey, providerIndex, env: this.env, headless: true });
@@ -131,10 +172,20 @@ export class LocalWorkers {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     for (const file of [files.state, files.state + '.next']) if (existsSync(file)) writeFileSync(file, '');
     writeFileSync(files.log, '', { mode: 0o600 });
-    const record = { agentId, role: cell.role, provider, model: model ?? null, cwd, log: files.log, requestedAt: this.clock(), selfHosted: Boolean(modelProvider) };
-    const runner = this.spawnImpl(process.execPath, [RUNNER, files.state, files.log], { detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, cwd });
+    const record = { agentId, role: cell.role, provider, model: model ?? null, cwd, log: files.log, requestedAt: this.clock(), selfHosted: Boolean(modelProvider), lock: true };
+    const runner = this.spawnImpl(process.execPath, [RUNNER, files.state, files.log, files.lock], { detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, cwd });
+    const launch = new Promise(done => runner.once('error', done));
+    runner.on('error', () => {});
     record.runnerPid = runner.pid;
     writeJson(files.record, record);
+    // No process: the folder cannot be used as a working folder (no access, or too long a path on Windows), for example.
+    if (!runner.pid) {
+      const error = await launch;
+      writeJson(files.state, { state: 'failed', error: `Could not start the worker in ${cwd}: ${error.message}`, endedAt: this.clock() });
+      return this.get(agentId);
+    }
+    // A runner that ends before it has read its orders shows up as lost.
+    runner.stdin.on('error', () => {});
     runner.stdin.end(JSON.stringify({ command: run.command, args: run.args ?? [], promptIndex: (run.args ?? []).indexOf(text), prompt: text, cwd: run.cwd, env: run.env ?? this.env,
       database: this.database, agentId, maxTurns, pollMs, ...(nudgeMs ? { nudgeMs } : {}) }));
     runner.unref?.();
@@ -142,25 +193,31 @@ export class LocalWorkers {
     for (;;) {
       const now = this.get(agentId);
       if (now.state !== 'starting' || this.clock() >= deadline) return now;
-      await new Promise(done => setTimeout(done, 100));
+      await sleep(100);
     }
   }
 
   /**
    * One worker as it is now: starting, running (a turn is in progress), waiting (for something new on the board),
-   * exited (with the reason), failed, stopped, or lost (ended without a report).
+   * exited (with the reason), failed, stopped, or lost (ended without a report). `unproved` marks a worker of an older
+   * release: a process has its runner's number, but it may be another program by now.
    */
   get(agentId) {
     const files = this.#files(agentId);
     const record = readJson(files.record);
     if (!record) return null;
-    const state = readJson(files.state) ?? {};
-    let status;
-    if (['exited', 'failed'].includes(state.state)) status = state.state;
+    const ended = state => ['exited', 'failed'].includes(state.state);
+    let state = readJson(files.state) ?? {}, status, unproved = false;
+    const held = !ended(state) && !record.stoppedAt && record.lock && lockHeld(files.lock);
+    // A runner writes its last report before it lets go of its lock: once the lock is free, that report is there.
+    if (!held && record.lock) state = readJson(files.state) ?? state;
+    const runnerPid = state.runnerPid ?? record.runnerPid, seen = ['running', 'waiting'].includes(state.state) ? state.state : 'starting';
+    if (ended(state)) status = state.state;
     else if (record.stoppedAt) status = 'stopped';
-    else if (alive(state.runnerPid ?? record.runnerPid)) status = ['running', 'waiting'].includes(state.state) ? state.state : 'starting';
-    else status = 'lost';
-    return { ...record, state: status, pid: state.pid ?? null, startedAt: state.startedAt ?? null, endedAt: state.endedAt ?? record.stoppedAt ?? null,
+    else if (held) status = seen;
+    else if (record.lock) status = !state.runnerPid && alive(runnerPid) && this.clock() - record.requestedAt < STARTING_MS ? 'starting' : record.stoppingAt ? 'stopped' : 'lost';
+    else { unproved = alive(runnerPid); status = unproved ? seen : 'lost'; }
+    return { ...record, state: status, runnerPid, ...(unproved ? { unproved } : {}), pid: state.pid ?? null, startedAt: state.startedAt ?? null, endedAt: state.endedAt ?? record.stoppedAt ?? null,
       exitCode: state.exitCode ?? null, turns: state.turns ?? 0, ...(state.reason ? { reason: state.reason } : {}), ...(state.error ? { error: state.error } : {}) };
   }
 
@@ -176,21 +233,33 @@ export class LocalWorkers {
     return ids.map(record).filter(Boolean).map(worker => ({ ...worker, lastSteps: workerActivity(tail(worker.log)).slice(-Math.max(1, Math.min(lines, 50))) }));
   }
 
-  /** Stops a worker and everything it started. A worker that already ended is left as it is. */
+  /**
+   * Stops a worker and everything it started. A worker that already ended is left as it is. Only a process that is
+   * proved to be this worker's runner is ended, and the worker counts as stopped only once it is gone: otherwise this throws.
+   */
   async stop(agentId, { graceMs = 3000 } = {}) {
-    const worker = this.get(agentId);
+    const files = this.#files(agentId);
+    const within = async (ms, check) => { for (const until = Date.now() + ms; ;) { if (check()) return true; if (Date.now() >= until) return false; await sleep(50); } };
+    let worker = this.get(agentId);
     if (!worker) throw new Error(`No worker was started for ${agentId}.`);
-    if (!['starting', 'running', 'waiting'].includes(worker.state)) return worker;
-    const record = readJson(this.#files(agentId).record);
-    writeJson(this.#files(agentId).record, { ...record, stoppedAt: this.clock() });
-    const pid = worker.runnerPid;
-    if (this.platform === 'win32') spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    else {
-      try { process.kill(-pid, 'SIGTERM'); } catch {}
-      const until = Date.now() + graceMs;
-      while (alive(pid) && Date.now() < until) await new Promise(done => setTimeout(done, 100));
-      try { process.kill(-pid, 'SIGKILL'); } catch {}
+    if (worker.unproved) throw this.#unproved(worker);
+    // A runner that is only just starting has to take its lock and report its number first.
+    const known = () => lockHeld(files.lock) && Boolean(readJson(files.state)?.runnerPid);
+    await within(10000, () => { worker = this.get(agentId); return !ACTIVE.includes(worker.state) || known(); });
+    if (!ACTIVE.includes(worker.state)) return worker;
+    if (!known()) throw new Error(`${agentId} is still starting, so it cannot be stopped yet. Try again in a moment.`);
+    const record = readJson(files.record), pid = readJson(files.state).runnerPid;
+    const gone = () => !lockHeld(files.lock) && !alive(worker.pid);
+    writeJson(files.record, { ...record, stoppingAt: this.clock() });
+    this.killImpl(pid, 'SIGTERM', this.platform);
+    let stopped = await within(graceMs, gone);
+    // On Linux and macOS this also ends what the agent started and left behind after a polite request.
+    if (!stopped || this.platform !== 'win32') { this.killImpl(pid, 'SIGKILL', this.platform); stopped = await within(2000, gone); }
+    if (!stopped) {
+      writeJson(files.record, record);
+      throw new Error(`Could not stop ${agentId}: its process ${lockHeld(files.lock) ? pid : worker.pid} is still running.`);
     }
+    writeJson(files.record, { ...record, stoppedAt: this.clock() });
     return this.get(agentId);
   }
 }

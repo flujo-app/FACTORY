@@ -5,6 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { hasControlTables } from '../src/control-tables.mjs';
 
 const runFile = promisify(execFile);
 const cancellation = new AbortController();
@@ -91,9 +92,8 @@ function initializedDatabase(DatabaseSync, filename, kind) {
     database.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=5000; BEGIN;');
     check(database.prepare('PRAGMA user_version').get().user_version === 1, 'NATIVE_CELL_DATABASE');
     const names = database.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name);
-    const expected = kind === 'control' ? ['cells','control','effect_bindings','effects','events','integrations','messages','tasks']
-      : ['spending_events','spending_policy','spending_reservations'];
-    check(JSON.stringify(names) === JSON.stringify(expected), 'NATIVE_CELL_DATABASE');
+    check(kind === 'control' ? hasControlTables(database)
+      : JSON.stringify(names) === JSON.stringify(['spending_events','spending_policy','spending_reservations']), 'NATIVE_CELL_DATABASE');
     if (kind === 'control') {
       const rows = database.prepare('SELECT id,epoch,status,policy FROM control').all();
       const root = database.prepare("SELECT role FROM cells WHERE id='root'").get();

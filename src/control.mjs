@@ -201,6 +201,27 @@ function provisionIdentity(control, operation) {
   return cellBinding.effect_key;
 }
 
+/**
+ * Whether a board already has every table and index of `schema`. Asking first keeps a mere look at a board from writing
+ * to it, which would need the write lock and a disk sync each time, and fail while another process writes.
+ */
+export function hasSchema(db, schema) {
+  const present = new Set(db.prepare('SELECT name FROM sqlite_master').all().map(row => row.name));
+  return [...schema.matchAll(/CREATE (?:TABLE|UNIQUE INDEX) IF NOT EXISTS (\w+)/g)].every(([, name]) => present.has(name));
+}
+
+/**
+ * Turns a brand-new board to write-ahead logging; one that has it stays as it is. SQLite's own waiting does not cover
+ * this step: when two processes open the same new board at once, the second would fail with "database is locked".
+ */
+function useWriteAheadLog(db) {
+  for (const until = Date.now() + 10000; ;) {
+    try { db.exec('PRAGMA journal_mode=WAL'); return; }
+    catch (error) { if (((error?.errcode ?? 0) & 0xff) !== 5 || Date.now() >= until) throw error; }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 + Math.random() * 20);
+  }
+}
+
 /** One local transactional authority. No distributed-consensus or provider-idempotency claim. */
 export class FactoryControl {
   constructor(path, { clock = Date.now } = {}) {
@@ -215,9 +236,11 @@ export class FactoryControl {
       if (![0,1,2,MODEL_STEP_DATABASE_VERSION,MODEL_PARENT_START_DATABASE_VERSION].includes(version)) fail('SCHEMA', 'Unsupported factory schema.');
       refuseMixedModelStepSchema(this,version);
     } catch (error) { this.db.close(); throw error; }
-    this.db.exec('PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;');
+    this.db.exec('PRAGMA busy_timeout=10000;');
+    useWriteAheadLog(this.db);
+    this.db.exec('PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;');
     if ([MODEL_STEP_DATABASE_VERSION,MODEL_PARENT_START_DATABASE_VERSION].includes(version)) { installModelStepMutationGuard(this); return; }
-    this.db.exec(`
+    const schema = `
       CREATE TABLE IF NOT EXISTS control(id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL, status TEXT NOT NULL, policy TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS cells(id TEXT PRIMARY KEY, parent_id TEXT REFERENCES cells(id), depth INTEGER NOT NULL, role TEXT NOT NULL, allocation INTEGER NOT NULL, spent INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, purpose TEXT NOT NULL, heartbeat INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, branch TEXT NOT NULL, specification TEXT NOT NULL, spec_digest TEXT NOT NULL, status TEXT NOT NULL, owner TEXT REFERENCES cells(id), epoch INTEGER NOT NULL DEFAULT 0, token_hash TEXT, expires INTEGER, control_epoch INTEGER, candidate TEXT, review TEXT);
@@ -228,8 +251,9 @@ export class FactoryControl {
       CREATE TABLE IF NOT EXISTS messages(sender TEXT NOT NULL REFERENCES cells(id), message_id TEXT NOT NULL, recipient TEXT NOT NULL REFERENCES cells(id), task_id TEXT REFERENCES tasks(id), attempt INTEGER, payload TEXT NOT NULL, digest TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(sender,message_id));
       CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, subject TEXT NOT NULL, details TEXT NOT NULL, observed INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS message_reads(sender TEXT NOT NULL, message_id TEXT NOT NULL, recipient TEXT NOT NULL, read_at INTEGER NOT NULL, PRIMARY KEY(sender,message_id));
-      PRAGMA user_version=${version || 1};
-    `);
+    `;
+    // The version comes last: a new board whose making was cut short is completed by whoever opens it next.
+    if (!version || !hasSchema(this.db, schema)) this.db.exec(`${schema}PRAGMA user_version=${version || 1};`);
   }
   close() { this.db.close(); }
   transaction(operation) {
@@ -247,6 +271,12 @@ export class FactoryControl {
     // ROLLBACK failure must not replace the causal error; callers inspect state.
     catch (error) { try { this.db.exec('ROLLBACK'); } catch {} throw error; }
     finally { this.transactionDepth = 0; }
+  }
+  /** Reads only: everything `operation` reads is the board at one and the same moment, whatever other processes write meanwhile. */
+  snapshot(operation) {
+    if (this.transactionDepth || this.db.isTransaction) return operation();
+    this.db.exec('BEGIN');
+    try { return operation(); } finally { this.db.exec('COMMIT'); }
   }
   event(type, subject, details = {}) { this.db.prepare('INSERT INTO events(type,subject,details,observed) VALUES(?,?,?,?)').run(type, subject, canonical(details), this.clock()); }
   control() {

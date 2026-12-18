@@ -2,7 +2,7 @@ import { isAbsolute, resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { FactoryControl, FactoryError, digest } from './control.mjs';
-import { FactorySwarmEngine, conversationEffectKey } from './swarm-engine.mjs';
+import { FactorySwarmEngine, completedEffect, conversationEffectKey, requireOutputFolder } from './swarm-engine.mjs';
 import { observeLocalCellRetirement, observeProvisionedCellRetirement,
   observeManagedRetirementReconciliation, consumeManagedRetirementReconciliation } from './provider-retirement.mjs';
 import { SpendingLedger } from './spending.mjs';
@@ -74,6 +74,24 @@ function validatePlan(plan) {
     if (total > BigInt(allocation)) throw new TypeError('Child allocations exceed parent budget');
   }
   return { workers, depth };
+}
+
+/** The exact identity of a task as it is now, for closing it. */
+function closureOf(control, taskId) {
+  const task = control.task(taskId);
+  return { closureId: `complete-${taskId}`, expectedAttempt: task.epoch, expectedOwner: task.owner, expectedStatus: task.status,
+    expectedTaskControlEpoch: task.control_epoch, expectedFactoryEpoch: control.control().epoch };
+}
+
+/**
+ * Whether the attempt a task is on now already succeeded at `effect`, but its run was cut off (a pause, a crash) before it
+ * closed the task. Such a task is closed on that success. Claiming it again would start a new attempt, which can neither
+ * repeat the outside work nor close on an earlier attempt's. While another run still holds the task, that run closes it.
+ */
+function cutOff(control, taskId, effect) {
+  const task = control.task(taskId);
+  return effect !== null && task.status === 'running' && effect.owner_epoch === task.epoch
+    && !(task.control_epoch === control.control().epoch && task.expires > control.clock());
 }
 
 async function boundedMap(values, concurrency, operation) {
@@ -204,7 +222,7 @@ export class FactoryLocalFleet {
     const taskId = `launch-${worker.id}`;
     let lease;
     try {
-      lease = this.#control(control => {
+      lease = this.#control(control => control.transaction(() => {
         if (control.task(taskId).status === 'completed') {
           const owned = control.ownedWorker(worker.app);
           const cell = control.db.prepare('SELECT parent_id,status,allocation,purpose FROM cells WHERE id=?').get(worker.id);
@@ -213,8 +231,16 @@ export class FactoryLocalFleet {
             || cell.purpose !== worker.purpose) throw new FactoryError('WORKER', 'Worker binding changed');
           return null;
         }
+        const done = completedEffect(control, { scopeId: taskId }, `provision-${worker.id}`, 'provision',
+          { cellId: worker.id, app: worker.app, inputDigest: digest(worker.provisionInput) });
+        if (cutOff(control, taskId, done)) {
+          control.ownedWorker(worker.app);
+          control.enrollCell(worker.id);
+          control.completeOperationalTask(taskId, { ...closureOf(control, taskId), completionEffectKeys: [done.key] });
+          return null;
+        }
         return control.claimTask(taskId, worker.parentId ?? 'root', this.leaseTtlMs);
-      });
+      }));
       if (lease === null) return { workerId: worker.id, status: 'ready', replayed: true };
       return await this.#withLeaseRenewal(lease, async checkRenewal => {
         const result = await this.engine.provisionWorker({ lease, cellId: worker.id, app: worker.app,
@@ -222,13 +248,8 @@ export class FactoryLocalFleet {
           purpose: worker.purpose, input: worker.provisionInput });
         if (result.effect.state !== 'succeeded') return { workerId: worker.id, status: 'held' };
         checkRenewal();
-        const closed = this.#control(control => {
-          const task = control.task(taskId);
-          return control.completeOperationalTask(taskId, { closureId: `complete-${taskId}`,
-            expectedAttempt: task.epoch, expectedOwner: task.owner, expectedStatus: task.status,
-            expectedTaskControlEpoch: task.control_epoch, expectedFactoryEpoch: control.control().epoch,
-            completionEffectKeys: [result.effect.key] });
-        });
+        const closed = this.#control(control => control.completeOperationalTask(taskId,
+          { ...closureOf(control, taskId), completionEffectKeys: [result.effect.key] }));
         return { workerId: worker.id, status: closed.status, replayed: !result.dispatched };
       });
     } catch (error) {
@@ -239,9 +260,10 @@ export class FactoryLocalFleet {
   async #runConversation(worker, job) {
     const taskId = `run-${job.id}`;
     try {
-      const lease = this.#control(control => {
+      const key = conversationEffectKey(worker.app, job.input.conversationId);
+      const lease = this.#control(control => control.transaction(() => {
         if (control.task(taskId).status === 'completed') {
-          const effect = control.effect(conversationEffectKey(worker.app,job.input.conversationId));
+          const effect = control.effect(key);
           let sha256;
           try { sha256 = createHash('sha256').update(readFileSync(job.outputPath)).digest('hex'); }
           catch { throw new FactoryError('OUTPUT', 'Recorded conversation output is unavailable.'); }
@@ -249,8 +271,16 @@ export class FactoryLocalFleet {
             || effect.receipt?.outputSha256 !== sha256) throw new FactoryError('OUTPUT', 'Recorded conversation output changed.');
           return null;
         }
+        const done = completedEffect(control, { scopeId: taskId }, key, 'flow_call', { worker: worker.app, cellId: worker.id,
+          conversationId: job.input.conversationId, provisionKey: `provision-${worker.id}`, inputDigest: digest(job.input) });
+        if (cutOff(control, taskId, done)) {
+          control.completeConversationTask(taskId, { ...closureOf(control, taskId), completionEffectKey: key });
+          return null;
+        }
+        // Before the claim: a job refused here is free to run as soon as its folder is there.
+        if (!done) requireOutputFolder(job.outputPath);
         return control.claimTask(taskId, worker.id, this.leaseTtlMs);
-      });
+      }));
       if (lease === null) return { conversationId: job.input.conversationId, status: 'completed', replayed: true };
       if (this.activeConversations.has(job.id)) throw new FactoryError('BUSY', 'Conversation is already active in this fleet');
       this.activeConversations.set(job.id, { lease, worker: worker.app, conversationId: job.input.conversationId });
@@ -262,8 +292,7 @@ export class FactoryLocalFleet {
         checkRenewal();
         const closed = this.engine.completeConversation({ taskId, worker: worker.app,
           conversationId: job.input.conversationId });
-        return { conversationId: job.input.conversationId, status: closed.status, replayed: !result.dispatched,
-          effectKey: conversationEffectKey(worker.app, job.input.conversationId) };
+        return { conversationId: job.input.conversationId, status: closed.status, replayed: !result.dispatched, effectKey: key };
       });
     } catch (error) {
       try {

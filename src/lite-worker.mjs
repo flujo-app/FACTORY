@@ -2,7 +2,8 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { applyProviderEnvironment, claudeLoginEnvironment, claudeProviderEnvironment, codexProviderOverrides, flujoProviderModel, providerTextOnly, validateModelProvider } from './model-provider.mjs';
 import { claudeImageArguments } from './cloud-lite/claude-driver.mjs';
@@ -97,19 +98,32 @@ export function liteWorkerCommand({ provider, database, prompt, agentId, cwd = p
     ...(prompt === undefined ? [] : [prompt])] };
 }
 
+/** Where an agent's FLUJO conversation is kept: a folder per board, as two boards may each have an agent of the same name. */
+function flujoStateDirectory(database, agentId) {
+  const path = realpathSync.native(resolve(database));
+  const board = createHash('sha256').update(process.platform === 'win32' ? path.toLowerCase() : path).digest('hex').slice(0, 16);
+  return resolve(homedir(), '.factory', 'lite-flujo', `${agentId}@${board}`);
+}
+
 /**
  * A FLUJO worker on this computer: attaches to `origin`, or starts its own FLUJO server, then installs
- * one workspace with the generic team template and the board. The agent keeps its conversation across runs.
+ * one workspace with the generic team template and the board. The agent keeps its conversation across runs on the same board.
+ * When it cannot get ready, the FLUJO it started is stopped again.
  */
 export async function startFlujoLiteWorker({ origin, token, prompt, modelProvider, providerKey, providerIndex = 0, flujoModel, model, teamConcurrency, agentRole = 'orchestrator', servers, stateDirectory, developerInstructions, driverFactory = settings => new FlujoSessionDriver(settings), programFactory = settings => new FlujoProgram(settings), ...options } = {}) {
   const spec = liteWorkerCommand({ ...options, provider: 'flujo', prompt, modelProvider, providerKey, providerIndex });
   if (!modelProvider && !flujoModel) throw new TypeError('A FLUJO worker needs a modelProvider or a flujoModel record.');
   requireReadyAgent(options.database, options.agentId);
-  const state = stateDirectory ?? resolve(homedir(), '.factory', 'lite-flujo', options.agentId);
+  const state = stateDirectory ?? flujoStateDirectory(options.database, options.agentId);
   mkdirSync(state, { recursive: true, mode: 0o700 });
   const program = origin ? undefined : programFactory({ port: Number(spec.env.FLUJO_PORT), environment: () => spec.env });
   const driver = driverFactory({ origin, token, program, stateDirectory: state, servers, team: { ...(teamConcurrency ? { concurrency: teamConcurrency } : {}) },
     modelRecord: name => flujoModel ?? flujoProviderModel(modelProvider, { index: providerIndex, key: providerKey, model: model ?? name }) });
+  try { return await openFlujoWorker({ driver, program, state, spec, prompt, model, agentRole, developerInstructions }); }
+  catch (error) { driver.close(); await program?.stop(); throw error; }
+}
+
+async function openFlujoWorker({ driver, program, state, spec, prompt, model, agentRole, developerInstructions }) {
   await driver.initialize();
   const settings = { cwd: spec.cwd, model, sandbox: 'danger-full-access', agentRole, developerInstructions, config: { mcp_servers: { factory: spec.server } } };
   const sessionFile = join(state, 'session.json');

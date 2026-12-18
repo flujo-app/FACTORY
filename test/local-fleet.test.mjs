@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { FactoryControl, FactoryLocalFleet, conversationEffectKey, conversationMessageKey, conversationCancelKey } from '../src/public-sdk.mjs';
 import { createFlujoWorkspaceAdapter } from '../src/adapters/flujo-workspace.mjs';
 
@@ -468,4 +468,83 @@ test('trusted local absence closes a provision-bound cell once and rejects anoth
   const control = new FactoryControl(database);
   try { assert.equal(control.db.prepare('SELECT status FROM cells WHERE id=?').get('lead').status, 'retired'); }
   finally { control.close(); }
+});
+
+/** One worker with one conversation, and an adapter that counts the outside work. */
+function cutOffFixture(directory, during = () => {}) {
+  const database = path.join(directory, 'control.sqlite'), counts = { provision: 0, call: 0, retire: 0 };
+  const adapter = { capabilities: { adapter: 'flujo-workspace' },
+    async provision(input) { counts.provision++; await during('provision'); return { worker: input.app, state: 'ready' }; },
+    async call() { counts.call++; await during('call'); return { body: 'the answer', contentType: 'text/plain' }; },
+    async retire(app) { counts.retire++; return { worker: app, state: 'destroyed' }; } };
+  const input = { conversationId: 'conversation-one', request: { flowName: 'Work', prompt: 'Start' } }, outputPath = path.join(directory, 'answer.txt');
+  const plan = { mission: 'Go on after a cut', budgetCents: 0, projectId: 'swarm', baseline: 'source', workers: [{ id: 'lead', app: 'worker-lead',
+    budgetCents: 0, purpose: 'Lead', provisionInput: { app: 'worker-lead' }, conversations: [{ id: 'job-one', input, outputPath }] }] };
+  return { database, counts, adapter, plan, input, outputPath, fleet: () => new FactoryLocalFleet(database, adapter, { renewEveryMs: 20 }) };
+}
+
+for (const step of ['provision', 'call']) test(`a pause during a ${step} leaves nothing stuck: the next run closes the job on its recorded success`, async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'factory-local-pause-'));
+  try {
+    const admin = operation => { const control = new FactoryControl(f.database); try { return control[operation](); } finally { control.close(); } };
+    let paused = false;
+    const f = cutOffFixture(directory, async now => { if (now === step && !paused) { paused = true; admin('pause'); await new Promise(resolve => setTimeout(resolve, 50)); } });
+    const cut = await f.fleet().run(f.plan);
+    assert.equal((step === 'provision' ? cut.launches : cut.conversations)[0].code, 'PAUSED');
+    admin('resume');
+    const resumed = await f.fleet().run(f.plan);
+    assert.equal(resumed.conversations[0]?.status, 'completed', JSON.stringify(resumed));
+    assert.equal((await f.fleet().retire(f.plan)).workers[0].status, 'retired');
+    assert.deepEqual(f.counts, { provision: 1, call: 1, retire: 1 }, 'no outside work ran twice');
+    assert.equal(await readFile(f.outputPath, 'utf8'), 'the answer');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('a crash after the outside work succeeded leaves nothing stuck, and only that very success closes the job', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'factory-local-crash-'));
+  try {
+    const f = cutOffFixture(directory), fleet = f.fleet();
+    const board = operation => { const control = new FactoryControl(f.database); try { return operation(control); } finally { control.close(); } };
+    const expire = taskId => board(control => control.db.prepare('UPDATE tasks SET expires=0 WHERE id=?').run(taskId));
+    const worker = f.plan.workers[0];
+    fleet.prepare(f.plan);
+    // The process dies once the worker is recorded as provisioned, before it closes the task.
+    let lease = board(control => control.claimTask('launch-lead', 'root', 60000));
+    await fleet.engine.provisionWorker({ lease, cellId: 'lead', app: worker.app, purpose: worker.purpose, input: worker.provisionInput });
+    assert.equal((await fleet.run(f.plan)).launches[0].code, 'BUSY', 'a run that may still be at work keeps its task');
+    expire('launch-lead');
+    // A success of other work under the same key never closes the task, and no new attempt is spent on it.
+    const real = board(control => control.effect('provision-lead').request_digest);
+    const digestTo = value => board(control => control.db.prepare("UPDATE effects SET request_digest=? WHERE key='provision-lead'").run(value));
+    digestTo('0'.repeat(64));
+    assert.equal((await fleet.run(f.plan)).launches[0].code, 'CONFLICT');
+    assert.deepEqual(board(control => [control.task('launch-lead').status, control.task('launch-lead').epoch]), ['running', 1]);
+    digestTo(real);
+    // The same for the conversation: a first run provisions, then the process dies right after the answer was recorded.
+    const launched = await fleet.run({ ...f.plan, workers: [{ ...worker, conversations: [] }] });
+    assert.deepEqual([launched.launches[0].status, launched.launches[0].replayed], ['ready', true]);
+    lease = board(control => control.claimTask('run-job-one', 'lead', 60000));
+    await fleet.engine.callWorker({ lease, worker: worker.app, input: f.input, outputPath: f.outputPath });
+    expire('run-job-one');
+    await writeFile(f.outputPath, 'changed');
+    assert.equal((await fleet.run(f.plan)).conversations[0].status, 'held', 'a changed answer is not what succeeded');
+    await writeFile(f.outputPath, 'the answer');
+    assert.deepEqual((await fleet.run(f.plan)).conversations[0], { conversationId: 'conversation-one', status: 'completed', replayed: true });
+    assert.equal((await fleet.retire(f.plan)).workers[0].status, 'retired');
+    assert.deepEqual(f.counts, { provision: 1, call: 1, retire: 1 });
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('a missing output folder is refused before the call is made, and the job runs once the folder is there', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'factory-local-folder-'));
+  try {
+    const f = cutOffFixture(directory), folder = path.join(directory, 'results'), outputPath = path.join(folder, 'answer.txt');
+    const worker = f.plan.workers[0], plan = { ...f.plan, workers: [{ ...worker, conversations: [{ id: 'job-one', input: f.input, outputPath }] }] };
+    const fleet = f.fleet();
+    assert.deepEqual((await fleet.run(plan)).conversations, [{ conversationId: 'conversation-one', status: 'held', code: 'OUTPUT_FOLDER' }]);
+    assert.equal(f.counts.call, 0);
+    await mkdir(folder);
+    assert.equal((await fleet.run(plan)).conversations[0].status, 'completed', 'at once: the refused job held no claim');
+    assert.equal(f.counts.call, 1);
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

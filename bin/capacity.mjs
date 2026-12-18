@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { validateGrowthPolicy } from '../src/growth-policy.mjs';
+import { hasControlTables } from '../src/control-tables.mjs';
 
 const runFile = promisify(execFile);
 const print = value => process.stdout.write(JSON.stringify(value) + '\n');
@@ -80,13 +81,6 @@ const COLUMNS = {
     peer_inbox:'sequence,message_id,body,digest,accepted_at',
     peer_outbox:'message_id,body,digest,endpoint,admitted_generation,state,acknowledgement,acknowledged_generation',
   },
-  control: {
-    cells:'id,parent_id,depth,role,allocation,spent,status,purpose,heartbeat', control:'id,epoch,status,policy',
-    effect_bindings:'target,effect_key', effects:'key,scope,scope_id,task_id,owner,owner_epoch,control_epoch,kind,request_digest,state,receipt,created,updated',
-    events:'seq,type,subject,details,observed', integrations:'project_id,owner,epoch,token_hash,expires,control_epoch',
-    messages:'sender,message_id,recipient,task_id,attempt,payload,digest,created',
-    tasks:'id,project_id,branch,specification,spec_digest,status,owner,epoch,token_hash,expires,control_epoch,candidate,review',
-  },
   spending: {
     spending_events:'seq,type,reservation_id,details,created_at', spending_policy:'id,limit_cents,currency',
     spending_reservations:'id,provider,ceiling_cents,state,charged_cents,observed_at,observation_digest,retirement_digest,final_cents,final_digest,created_at,started_at,retired_at,settled_at,cancelled_at',
@@ -97,10 +91,13 @@ function initializedDatabase(DatabaseSync, filename, kind, peerConfig, canonical
   try {
     database.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=5000; BEGIN;');
     check(database.prepare('PRAGMA user_version').get().user_version === 1, 'CAPACITY_DATABASE');
-    const names = database.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name);
-    check(JSON.stringify(names) === JSON.stringify(Object.keys(COLUMNS[kind]).sort()), 'CAPACITY_DATABASE');
+    if (kind === 'control') check(hasControlTables(database), 'CAPACITY_DATABASE');
+    else {
+      const names = database.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name);
+      check(JSON.stringify(names) === JSON.stringify(Object.keys(COLUMNS[kind]).sort()), 'CAPACITY_DATABASE');
+      for (const name of names) check(database.prepare('PRAGMA table_info(' + name + ')').all().map(row => row.name).join(',') === COLUMNS[kind][name], 'CAPACITY_DATABASE');
+    }
     check(database.prepare("SELECT count(*) AS total FROM sqlite_schema WHERE type IN ('view','trigger')").get().total === 0, 'CAPACITY_DATABASE');
-    for (const name of names) check(database.prepare('PRAGMA table_info(' + name + ')').all().map(row => row.name).join(',') === COLUMNS[kind][name], 'CAPACITY_DATABASE');
     if (kind === 'peer') {
       check(database.prepare('PRAGMA application_id').get().application_id === applicationId, 'CAPACITY_DATABASE');
       const rows = database.prepare('SELECT * FROM peer_identity').all(), config = peerConfig;

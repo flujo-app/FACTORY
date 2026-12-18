@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Runs one local worker with no terminal and reports on it. Started detached by LocalWorkers.start:
-// `node local-worker-runner.mjs <state file> <log file>`, with the run as JSON on standard input
+// `node local-worker-runner.mjs <state file> <log file> <lock file>`, with the run as JSON on standard input
 // (its environment may hold a model key, so it never goes into a file or onto the command line).
 //
 // A program run is one turn: `claude -p` and `codex exec` end when the agent stops for now. The runner,
@@ -9,11 +9,17 @@
 // agent, or to the lead of its team, is left open. New mail wakes it too. Waiting costs no model turns.
 import { spawn } from 'node:child_process';
 import { appendFileSync, closeSync, openSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { FactoryWorkflow } from './workflows/engine.mjs';
 import { memberBoard, wakeReason } from './member-board.mjs';
 import { replaceFile } from './cloud-lite/replace-file.mjs';
 
-const [stateFile, logFile] = process.argv.slice(2);
+const [stateFile, logFile, lockFile] = process.argv.slice(2);
+// Held until this process ends, however it ends: LocalWorkers knows by it that this runner, and no other program that
+// got its process number later, is alive. Another runner of the same agent holds it already: leave the work to that one.
+const lock = new DatabaseSync(lockFile, { timeout: 10000 });
+try { lock.exec('BEGIN EXCLUSIVE'); } catch { process.exit(1); }
+process.once('exit', () => lock.close());
 let report = {};
 const save = value => {
   report = { ...report, ...value, runnerPid: process.pid };
@@ -112,6 +118,7 @@ async function main(spec) {
   }
 }
 
+save({ state: 'starting' });
 let input = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => { input += chunk; });
