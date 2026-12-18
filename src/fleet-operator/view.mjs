@@ -61,9 +61,9 @@ function recentMessages(file, bytes, keep) {
   const from = hit && hit.size < stat.size ? Math.max(hit.size, stat.size - bytes) : Math.max(0, stat.size - bytes);
   const length = stat.size - from, buffer = Buffer.alloc(length), fd = openSync(file, 'r');
   try { readSync(fd, buffer, 0, length, from); } finally { closeSync(fd); }
-  const text = buffer.toString('utf8'), lastBreak = text.lastIndexOf('\n');
-  // Only whole lines: a line still being written is read next time.
-  const lines = text.slice(0, lastBreak + 1).split('\n');
+  // Only whole lines: a line still being written is read next time. Counted in bytes, as the place in the file is.
+  const lastBreak = buffer.lastIndexOf(0x0a);
+  const lines = buffer.subarray(0, lastBreak + 1).toString('utf8').split('\n');
   if (from > 0 && from !== hit?.size) lines.shift();
   const messages = from === hit?.size ? [...hit.messages] : [], seen = new Set(messages.map(message => message.messageId));
   for (const line of lines) {

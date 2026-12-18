@@ -9,7 +9,9 @@ it no longer needs a conductor of its own for this.
 
 1. **One pull request per piece.** It reads the repository's open pull requests and maps each
    branch back to its piece. A second open PR for a piece is closed (the oldest stays), and a
-   piece that already has an open PR is never handed out again.
+   piece that already has an open PR is never handed out again. Only PRs from branches of the repository itself count:
+   anyone can give a branch in a fork the name of a piece. A PR the intake opened without getting the answer (the call
+   or the process ended first) is recognised by its branch and goes on as the piece's own.
 2. **Issues become pieces.** Every open issue with the label is a piece. A review issue with a
    checklist (`- [ ] **high** · Summary (`item-id`)`) gives one piece per open item.
 3. **Teams take turns.** Each piece goes to the team with the least work in hand (a team is one
@@ -22,16 +24,20 @@ it no longer needs a conductor of its own for this.
    The patch is applied to current `main`, and the hand-in files (`SWARM.patch`,
    `SWARM_NOTE.md`, `SWARM_VERIFY*.md`) are taken out before the commit, so they never reach the
    repository. A change without tests, or larger than `maxChangedLines`, goes back to its team.
-   A hand-in that changes nothing means "already met on main".
+   A hand-in that changes nothing means "already met on main". The commit and the PR name their issue without closing
+   it ("Refs"): the gold check or a person closes it.
 5. **CI decides.** The app's own CI steps run (the `ci` adapter, if given), then GitHub's
    checks. Green: the PR merges. Red: the team gets the failure and tries once more on a fresh
-   branch (`-r2`); after `maxCiFailures` the piece goes to a fresh team.
+   branch (`-r2`); after `maxCiFailures` the piece goes to a fresh team. A red PR is closed first; when GitHub does not
+   close it, the next round tries again before the piece goes back. Green means every run and every job was read; when
+   GitHub does not list all of them, the PR waits. A PR a person merges or closes meanwhile counts at once, and when
+   GitHub's checks take longer than `ciTimeoutMinutes`, a comment on the issue asks a person to look.
 6. **Held paths wait for a person.** A change to a held path (workflows, deploy settings,
-   payments, as the app lists them) still runs CI, then stays open as a draft with the hold
+   payments, as the app lists them; a renamed file counts under its old and its new name) still runs CI, then stays open as a draft with the hold
    label. When a person merges it, the intake counts it as merged and the gold check follows.
 7. **Gold checks.** With `verify` on, once an issue's pieces are merged (or found already met),
    a team that did **not** build it checks every point on current `main`. Its reviewer accepts
-   that evidence, and the issue closes with the gold label. A fix made during the gold check
+   that evidence, and the issue closes with the gold label (tried again each round until GitHub closed it). A fix made during the gold check
    merges first and is checked again.
 8. **Fresh teams after failures.** A piece its reviewer rejected `maxRejections` times, that
    failed its merge checks, or that the board took back (a limit) goes to another team, up to
@@ -40,10 +46,14 @@ it no longer needs a conductor of its own for this.
    always means "take it again": a handed-back piece or a handed-back gold check gets a fresh
    team, with `maxTeams` counting from zero again. Taking the label off (or closing the issue)
    while a piece is built stops it and pauses its board task.
+   A piece the board does not know any more (a new run starts with an empty board) is handed out again after five rounds
+   in a row in which the board was read. A piece the board refuses does not hold up the others.
 10. **A person can step in.** `cancelTask(taskId, { by })` stops a piece (its board task is paused, an
    open PR of it closes) and leaves it waiting for a person, like a handed-back piece.
    `retryTask(taskId, { freshTeam, by })` sends a piece round again as a new try (`-aN`), with the
-   label put back; with `freshTeam` the teams that tried it are avoided. The fleet operator's
+   label put back; with `freshTeam` the teams that tried it are avoided. Both change nothing while the piece's PR cannot
+   be closed: the error carries `busy: true`, the PR does not merge, and the caller asks again.
+   `releaseTeam(team, why)` puts the open pieces of a team whose machine stopped for good back on the queue. The fleet operator's
    `cancel-task` and `retry-task` requests call these ([FLEET_OPERATOR.md](FLEET_OPERATOR.md)).
 
 The intake keeps its own records in one JSON file and starts where it stopped after a restart.
@@ -61,7 +71,8 @@ One growing fleet is the normal case. When several fleets share a repository, gi
 - The issue's owner sees what the other fleet finished and gold-checks it.
 
 `fileClaims` shares claims through files (one per fleet, ignored once older than 15 minutes, so a
-stopped fleet blocks nothing). Anything with `publish()` and `read()` works.
+stopped fleet blocks nothing). A claims file that exists but cannot be read is an error, and nothing new is taken that
+round. Anything with `publish()` and `read()` works.
 
 ## Using it
 
@@ -85,12 +96,13 @@ const intake = createIssueIntake({
 
 setInterval(async () => {
   const observation = await fleet.observe().catch(() => null);  // null while the machines are stopped
-  const { queue, events } = await intake.tick({ observation });
+  const { queue, queueKnown, problems, events } = await intake.tick({ observation });
 }, 60000);
 ```
 
 Without an observation (the machines are stopped) a round still closes duplicate PRs, tidies
-labels and returns the queue, so the app can decide to start the machines.
+labels and returns the queue, so the app can decide to start the machines. When GitHub or the other fleets' claims cannot be
+read, `queueKnown` is `false` and `problems` says why: the empty queue then does not mean that no work waits.
 
 ### Settings
 
@@ -107,6 +119,7 @@ labels and returns the queue, so the app can decide to start the machines.
 | `maxRejections`, `maxCiFailures` | `2`, `2` | When a piece goes to a fresh team. |
 | `direct` | `false` | Small pieces go straight to a builder. |
 | `bigIssueChars`, `parts` | `0`, `false` | A longer issue goes to its lead; with `parts` it is split with `factory_plan_parts`. |
+| `ciTimeoutMinutes`, `ciGraceSeconds` | `90`, `30` | When the app's CI starts again or a person is asked about GitHub's checks; how long a PR without any check waits for one. |
 | `maxTaskMinutes`, `maxIdleTurns`, `partDefaults` | off | FACTORY's own limits, passed on to the board. |
 | `heldPaths` | `[]` | Paths (regular expressions) whose PRs wait for a person. |
 | `requireTests` | test files | A PR must change at least one file that matches; `null` turns it off. |

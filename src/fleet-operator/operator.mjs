@@ -1,6 +1,6 @@
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { replaceFile } from '../cloud-lite/replace-file.mjs';
 import { redact } from '../cloud-lite/protocol.mjs';
@@ -22,6 +22,10 @@ export const OPERATOR_DEFAULTS = Object.freeze({
 });
 /** Fly states of a machine that is down and can be started again. */
 const DOWN = new Set(['stopped', 'failed', 'suspended', 'created']);
+/** Board statuses of a task nobody works on any more. A paused one stays on the board for good. */
+const OFF_BOARD = new Set(['accepted', 'delivered', 'paused', 'cancelled']);
+/** The locks the operators of this process hold, also those of a second copy of this module. */
+const HELD_LOCKS = globalThis[Symbol.for('flujo-factory.fleet-operator.locks')] ??= new Set();
 /** The plan settings a rollout may change on a running fleet (the rest needs a new run). */
 const ROLLOUT_CHANGES = ['reasoningEffort', 'modelProvider'];
 /** Every kind of request the operator takes (FLEET_OPERATOR.md). */
@@ -47,6 +51,17 @@ function writeJson(file, value) {
   replaceFile(temporary, file);
 }
 const readJson = (file, fallback = null) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return fallback; } };
+
+/** The tasks on the board that still hold a team: not done, not paused, and no child of a paused task. */
+function openBoardTasks(observation) {
+  const tasks = observation?.workflows ?? [], byId = new Map(tasks.map(task => [task.taskId, task]));
+  const off = task => Boolean(task) && (task.paused === true || OFF_BOARD.has(task.status));
+  return tasks.filter(task => {
+    const seen = new Set();
+    for (let at = task; at && !seen.has(at); at = byId.get(at.parentTask)) { if (off(at)) return false; seen.add(at); }
+    return true;
+  });
+}
 
 function validateAutoscale(input) {
   if (input === null || input === undefined || input === false) return null;
@@ -162,6 +177,7 @@ export class FleetOperator {
     if (bundlePath && !this.state.bundlePath) this.state.bundlePath = bundlePath;
     // A job that was running when the process ended is finished by calling the same fleet call again.
     for (const job of this.state.jobs) if (job.status === 'running') job.status = 'pending';
+    this.#restartAutoscaleClocks(); // nobody watched the fleet while no operator ran
     this.secrets = [];
     this.inFlight = null; this.m0Away = false; this.running = null; this.ticks = 0; this.locked = false; this.problems = [];
     this.intake = intake && typeof intake.tick !== 'function' ? createIssueIntake({ board: fleetBoard(fleet), ...intake }) : intake;
@@ -196,10 +212,10 @@ export class FleetOperator {
     if (this.locked) return;
     const mine = { pid: process.pid, host: hostname(), startedAt: iso(this.clock()) };
     for (let attempt = 0; attempt < 2; attempt++) {
-      try { writeFileSync(this.paths.lock, JSON.stringify(mine), { mode: 0o600, flag: 'wx' }); this.locked = true; this.lockedAt = mine.startedAt; return; }
+      try { writeFileSync(this.paths.lock, JSON.stringify(mine), { mode: 0o600, flag: 'wx' }); HELD_LOCKS.add(resolve(this.paths.lock)); this.locked = true; this.lockedAt = mine.startedAt; return; }
       catch (error) { if (error.code !== 'EEXIST') throw error; }
       const held = readJson(this.paths.lock, {});
-      const alive = held.host === mine.host ? (() => { try { process.kill(held.pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } })()
+      const alive = held.host === mine.host && held.pid === process.pid ? this.#lockOfThisProcess() : held.host === mine.host ? (() => { try { process.kill(held.pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } })()
         : this.clock() - statSync(this.paths.lock).mtimeMs < this.cfg.staleLockMinutes * 60000;
       if (alive) throw new Error(`Another fleet operator runs this fleet (process ${held.pid} on ${held.host}, since ${held.startedAt}); file a request for it instead (requestFleetOperator).`);
       rmSync(this.paths.lock, { force: true });
@@ -207,10 +223,19 @@ export class FleetOperator {
     }
     throw new Error('Could not take the fleet operator lock.');
   }
+  /**
+   * A lock with this process's own id: another operator in this process holds it, or an operator that is gone had the
+   * same id (a container that starts again gives its program the same one each time). Only a lock that nobody here
+   * holds and that was last written before this process started is the second kind.
+   */
+  #lockOfThisProcess() {
+    return HELD_LOCKS.has(resolve(this.paths.lock)) || statSync(this.paths.lock).mtimeMs >= Date.now() - process.uptime() * 1000;
+  }
   release() {
     if (!this.locked) return;
     const held = readJson(this.paths.lock, {});
     if (held.pid === process.pid && held.host === hostname()) rmSync(this.paths.lock, { force: true });
+    HELD_LOCKS.delete(resolve(this.paths.lock));
     this.locked = false;
   }
 
@@ -218,10 +243,11 @@ export class FleetOperator {
   /** Take the requests filed for this operator, oldest first. A request that does not make sense is noted and dropped. */
   #takeRequests() {
     const folder = join(this.directory, 'requests');
-    const files = readdirSync(folder).filter(name => name.endsWith('.json')).sort();
-    for (const name of files) {
-      const file = join(folder, name), request = readJson(file);
-      rmSync(file, { force: true });
+    // By the time they were filed: the names are ids a caller may choose, so their order says nothing.
+    const filed = readdirSync(folder).filter(name => name.endsWith('.json')).sort().map(name => ({ name, request: readJson(join(folder, name)) }));
+    const at = ({ request }) => Date.parse(request?.requestedAt) || 0;
+    for (const { name, request } of filed.sort((a, b) => at(a) - at(b))) {
+      rmSync(join(folder, name), { force: true });
       const id = typeof request?.id === 'string' ? request.id : name.replace(/\.json$/, '');
       try { this.#accept(validateOperatorRequest(request ?? {})); }
       catch (error) {
@@ -248,7 +274,7 @@ export class FleetOperator {
     if (this.state.requests?.some(entry => entry.id === request.id && entry.status !== 'waiting')) return; // filed twice
     if (request.kind === 'clear') {
       const record = this.#machine(request.machine);
-      record.failing = null; record.restarts = [];
+      record.failing = null; record.restarts = []; record.start = null;
       this.note('operator.machine_cleared', `${request.machine} is looked after again${who}: it is started when it stops.`, { machine: request.machine, ...tag });
       this.#record(request, 'done', `${request.machine} is looked after again.`);
       return;
@@ -262,7 +288,8 @@ export class FleetOperator {
     if (request.kind === 'pause') {
       const before = this.state.paused, why = request.why.trim();
       if (before?.request && before.request !== request.id && !before.stopped) this.#record({ id: before.request }, 'done', `Replaced by pause request ${request.id}.`);
-      this.state.paused = { since: before?.since ?? at, why, by, request: request.id, stopped: before?.stopped ?? false, stoppedAt: before?.stoppedAt ?? null, tries: 0 };
+      this.state.paused = { since: before?.since ?? at, why, by, request: request.id, stopped: before?.stopped ?? false, stoppedAt: before?.stoppedAt ?? null, tries: before?.tries ?? 0 };
+      this.#restartAutoscaleClocks();
       if (this.state.resume) { this.#record({ id: this.state.resume.request }, 'refused', `The fleet was paused again by request ${request.id} before it was resumed.`); this.state.resume = null; }
       this.note('operator.paused', before ? `Pause reason changed${who}: ${why}` : `Fleet paused${who}: ${why}. Its machines stop${this.running ? ' once the running job ends' : ''}; requests are still taken.`, { why, ...tag });
       this.#record(request, this.state.paused.stopped ? 'done' : 'running', this.state.paused.stopped ? 'The fleet is paused; its machines are stopped.' : 'Stopping the machines.');
@@ -359,15 +386,17 @@ export class FleetOperator {
         const parkedIds = (this.fleet.state?.machines ?? [])
           .filter(machine => this.state.machines[shortName(machine.name)]?.parked)
           .map(machine => machine.id);
-        if (!retired && (paused.stopped || this.fleet.state?.status === 'stopped')) {
+        // Also after a stop that failed half way: some machines are down, and the fleet stays closed until start().
+        if (!retired && (paused.stopped || paused.tries > 0 || this.fleet.state?.status === 'stopped')) {
           await this.fleet.start({ attempt: `resume-${resume.request.slice(-40)}-${resume.tries}`, exclude: parkedIds });
         }
         // Parked machines were left stopped; clear restart counts on all machines.
         for (const record of Object.values(this.state.machines)) {
-          record.restarts = [];
+          record.restarts = []; record.start = null;
           if (record.parked) record.parked = { ...record.parked, draining: false };
         }
         this.state.paused = null; this.state.resume = null;
+        this.#restartAutoscaleClocks();
         if (paused.request && !paused.stopped) this.#record({ id: paused.request }, 'done', `Resumed by request ${resume.request} before the machines stopped.`);
         this.#record({ id: resume.request }, 'done', retired ? 'The fleet is retired; it is no longer paused but its machines stay off.' : 'The machines are started again.');
         this.note('operator.resumed', `Fleet resumed${resume.by ? ` (${resume.by})` : ''} after a pause since ${paused.since}: its machines start, the intake goes on.`, { request: resume.request, by: resume.by ?? null });
@@ -420,7 +449,9 @@ export class FleetOperator {
   /** cancel-task and retry-task, carried out by the intake between its rounds. */
   async #taskActions() {
     if (!this.intake || !this.state.taskActions?.length || this.intake.busy) return;
+    const waiting = new Set();
     for (const action of [...this.state.taskActions]) {
+      if (waiting.has(action.taskId)) continue; // an earlier action on the same task comes first
       const tag = { request: action.id, by: action.by ?? null, taskId: action.taskId };
       try {
         const text = action.kind === 'cancel-task' ? await this.intake.cancelTask(action.taskId, { by: action.by })
@@ -428,7 +459,7 @@ export class FleetOperator {
         this.#record(action, 'done', text);
         this.note(action.kind === 'cancel-task' ? 'operator.task_cancelled' : 'operator.task_retried', text, tag);
       } catch (error) {
-        if (error?.busy) break;
+        if (error?.busy) { waiting.add(action.taskId); this.#record(action, 'queued', `Not done yet, tried again in the next round: ${errorText(error, this.secrets)}`); continue; }
         this.#record(action, 'refused', errorText(error, this.secrets));
         this.note('operator.request_refused', `Request ${action.id} refused: ${errorText(error, this.secrets)}`, tag);
       }
@@ -486,17 +517,23 @@ export class FleetOperator {
         this.note('operator.machine_failing', `${name} keeps stopping (${record.failing.reason}). It is left stopped: look at it (/data/factory/bootstrap.log), then clear it.`, { machine: name, lastExit: machine.lastExit });
         continue;
       }
-      record.restarts.push(iso(now));
+      if (record.start && now < Date.parse(record.start.retryAt)) { this.#problem(startProblem(name, record.start)); continue; }
       try {
         const started = await this.fleet.startMachine(machine.id);
+        // Only a start that worked counts as a restart: a provider that refuses says nothing about the machine.
+        record.restarts.push(iso(now)); record.start = null;
         this.note('operator.machine_restarted', `${name} had stopped (${machine.state}${exit}); started again (${record.restarts.length} of ${this.cfg.maxRestarts} in ${this.cfg.restartWindowMinutes} minutes).`, { machine: name, state: started.state, lastExit: machine.lastExit });
       } catch (error) {
-        this.note('operator.machine_restart_failed', `${name} could not be started: ${errorText(error, this.secrets)}`, { machine: name });
+        // Asked again after 1, 2, 4 ... minutes, at most retryMinutes apart, for as long as it takes.
+        const tries = (record.start?.tries ?? 0) + 1, minutes = Math.min(this.cfg.retryMinutes, 2 ** Math.min(tries - 1, 10));
+        record.start = { tries, retryAt: iso(now + minutes * 60000), error: errorText(error, this.secrets) };
+        this.#problem(startProblem(name, record.start));
+        this.note('operator.machine_restart_failed', `${name} could not be started (try ${tries}): ${record.start.error}`, { machine: name });
       }
     }
     this.#save();
   }
-  /** A parked machine stops once its team has no work left with the intake, or after drainMinutes. */
+  /** A parked machine stops once its team has no work left with the intake or on the board, or after drainMinutes. */
   async #drain(machine, record) {
     if (!record.parked.draining) {
       if (DOWN.has(machine.state) || machine.state === 'missing') return;
@@ -505,14 +542,43 @@ export class FleetOperator {
       this.note('operator.machine_parked_running', `${shortName(machine.name)} is parked but was running (${machine.state}); draining and stopping it again.`, { machine: shortName(machine.name), state: machine.state });
     }
     const team = machine.index;
-    const busy = Object.values(this.intake?.records ?? {}).filter(task => task.team === team && ACTIVE.includes(task.status)).length;
+    const pieces = Object.values(this.intake?.records ?? {}).filter(task => task.team === team && ACTIVE.includes(task.status)).map(task => task.taskId);
+    const busy = new Set([...pieces, ...this.#boardTasksOf(shortName(machine.name)).map(task => task.taskId)]).size;
     const waited = this.clock() - Date.parse(record.parked.since) >= this.cfg.drainMinutes * 60000;
-    if (busy && !waited) return;
+    // Before the board was read once, nobody knows whether the team is at work.
+    if ((busy || !this.lastObservation) && !waited) return;
+    // Autoscale parks to save; it never stops a team at work that nobody else can take over from.
+    if (record.parked.by === 'autoscale' && this.#tasksNobodyTakes(shortName(machine.name)).length) return;
     try {
       if (!DOWN.has(machine.state)) await this.fleet.stopMachine(machine.id);
       record.parked = { ...record.parked, draining: false, stoppedAt: iso(this.clock()) };
       this.note('operator.machine_parked', `${shortName(machine.name)} is parked${busy ? ` after ${this.cfg.drainMinutes} minutes with ${busy} piece(s) still open` : ': its team has no work left'}; its volume and sessions stay.`, { machine: shortName(machine.name) });
     } catch (error) { this.note('operator.machine_park_failed', `${shortName(machine.name)} could not be stopped: ${errorText(error, this.secrets)}`); }
+  }
+  /** The open board tasks of one machine's agents, as the board was last read. */
+  #boardTasksOf(name) {
+    const its = id => typeof id === 'string' && id.startsWith(`${name}-`);
+    return openBoardTasks(this.lastObservation?.observation).filter(task => its(task.lease?.owner) || its(task.assignee));
+  }
+  /** Those of them that belong to no piece of the intake, which could hand it to another team. */
+  #tasksNobodyTakes(name) {
+    const parents = new Map((this.lastObservation?.observation?.workflows ?? []).map(task => [task.taskId, task.parentTask]));
+    const piece = (id, steps = 20) => Boolean(id && steps) && (Boolean(this.intake?.pieceOf?.(id)) || piece(parents.get(id), steps - 1));
+    return this.#boardTasksOf(name).map(task => task.taskId).filter(id => !piece(id));
+  }
+  /**
+   * What a parked machine left open when it was stopped goes to the other teams. Called after a round in which the board
+   * was read and the intake took over what it says, so a hand-in that was accepted meanwhile is not lost.
+   */
+  #releaseParked(machines) {
+    for (const machine of machines ?? []) {
+      const name = shortName(machine.name), parked = this.state.machines[name]?.parked;
+      if (!parked || parked.draining || !(DOWN.has(machine.state) || machine.state === 'missing')) continue;
+      const released = this.intake?.releaseTeam?.(machine.index, `${name} is parked`) ?? [];
+      if (released.length) this.note('operator.pieces_released', `${name} is parked with ${released.length} piece(s) open (${released.join(', ')}): other teams take them.`, { machine: name, pieces: released });
+      const left = this.#tasksNobodyTakes(name);
+      if (left.length) this.#problem(`${name} is parked with open tasks on the board (${left.slice(0, 5).join(', ')}${left.length > 5 ? ', ...' : ''}): resize the fleet up to go on with them, or pause them.`);
+    }
   }
   #problem(text) { if (!this.problems.includes(text)) this.problems.push(text); }
 
@@ -544,10 +610,15 @@ export class FleetOperator {
       this.#writePlan();
       this.#record(job, 'done', `Done${summary(result)}.`);
       this.note('operator.job_done', `${describe(job)}: done${summary(result)}.`, { job: job.id, result });
+      if (job.by !== 'autoscale') {
+        this.#restartAutoscaleClocks();
+        if (job.kind === 'resize') this.#holdAutoscale();
+      }
     } catch (error) {
       job.lastError = errorText(error, this.secrets);
       if (job.attempts >= this.cfg.maxAttempts) {
         Object.assign(job, { status: 'failed', completedAt: iso(this.clock()) });
+        if (job.kind === 'resize' && job.by === 'autoscale') this.#holdAutoscale(job.machines);
         this.#record(job, 'failed', `Failed after ${job.attempts} tries and needs a person: ${job.lastError}`);
         this.note('operator.job_failed', `${describe(job)}: failed after ${job.attempts} tries and needs a person: ${job.lastError}`, { job: job.id });
       } else {
@@ -579,17 +650,18 @@ export class FleetOperator {
     for (const machine of this.fleet.state.machines.slice(0, Math.min(target, plan.machines))) {
       const name = shortName(machine.name), record = this.state.machines[name];
       if (!record?.parked) continue;
-      record.parked = null; record.restarts = []; record.failing = null; this.#save();
+      record.parked = null; record.restarts = []; record.failing = null; record.start = null; this.#save();
       await this.fleet.startMachine(machine.id);
       outcome.started.push(name);
       this.note('operator.machine_unparked', `${name} works again.`, { machine: name });
     }
     // A grow that stopped part way is finished to its own size first (the fleet refuses any other); then grow further
-    // if target is larger still, or park extras if target is smaller.
-    const unfinished = this.fleet.state.grow && !this.fleet.state.grow.completedAt ? this.fleet.state.grow.machines : null;
-    if (unfinished) {
+    // if target is larger still, or park extras if target is smaller. A target that needs none of its machines does not
+    // wait for it: a grow the provider keeps refusing must not stop the fleet from getting smaller.
+    const unfinished = this.fleet.state.grow && !this.fleet.state.grow.completedAt ? this.fleet.state.grow : null;
+    if (unfinished && target > unfinished.from) {
       if (!this.state.bundlePath) throw new Error('No SDK bundle: give the operator the bundlePath the fleet runs.');
-      outcome.grow = await this.fleet.grow({ machines: unfinished },
+      outcome.grow = await this.fleet.grow({ machines: unfinished.machines },
         { bundlePath: this.state.bundlePath, ...await this.#keys(), timeoutMs: this.cfg.timeoutMs, pollMs: this.cfg.pollMs });
     }
     if (target > this.fleet.state.plan.machines) {
@@ -600,7 +672,7 @@ export class FleetOperator {
     for (const machine of this.fleet.state.machines.slice(Math.max(1, target))) {
       const name = shortName(machine.name), record = this.#machine(name);
       if (record.parked) continue;
-      record.parked = { since: iso(this.clock()), draining: true };
+      record.parked = { since: iso(this.clock()), draining: true, by: job.by ?? null };
       outcome.parked.push(name);
       this.note('operator.machine_draining', `${name} takes no new work and stops once its team's pieces are done.`, { machine: name });
     }
@@ -613,20 +685,32 @@ export class FleetOperator {
   }
 
   /* ---------------- autonomous machine scaling ---------------- */
+  /** "Idle since" and "fewer machines would do since" start over: what they measured is no longer true. */
+  #restartAutoscaleClocks() { this.state.autoscale = {}; this.state.autoscaleIdleSince = null; }
+  /**
+   * Autoscale does not go against a person's resize, and does not repeat a resize of its own that failed for good
+   * (`failed`: the size it asked for), until the work needs another number of machines or scaleDownAfterS passed.
+   */
+  #holdAutoscale(failed = null) {
+    if (this.autoscale) this.state.autoscaleHold = { failed, until: this.clock() + this.autoscale.scaleDownAfterS * 1000 };
+  }
   /** Scale worker machines up/down with work demand, and optionally auto-pause when completely idle. */
   async #autoscaleRound(machines, observation, intake) {
     if (!this.autoscale || this.state.paused || this.running || this.state.jobs.length > 0 || !Array.isArray(machines)) return;
     if (intake === null && observation === null) return; // no fresh work signal this round
+    // Without the board or the intake's queue, nobody knows how much work waits: then the fleet may grow for the work
+    // that is known, but never gets smaller or pauses. (An intake paused on request hands nothing out: its queue is no work.)
+    const known = observation !== null && (!this.intake || this.state.intakePaused || (intake !== null && !intake.skipped && intake.queueKnown !== false));
     const now = this.clock();
     const activeIntake = Object.values(this.intake?.records ?? {}).filter(task => ACTIVE.includes(task.status)).length;
     const queuedIntake = intake?.queue?.length ?? 0;
-    const openBoard = (observation?.workflows ?? []).filter(task => !['accepted', 'delivered'].includes(task.status)).length;
+    const openBoard = openBoardTasks(observation).length;
     const demand = Math.max(activeIntake, openBoard);
     const queued = queuedIntake;
     const fleetMachines = this.fleet.state?.machines ?? machines;
     const activeMachines = Math.max(1, fleetMachines.filter(machine => !this.#parked(shortName(machine.name))).length);
 
-    if (this.autoscale.idlePauseAfterS > 0 && demand === 0 && queued === 0 && activeMachines <= this.autoscale.minMachines) {
+    if (known && this.autoscale.idlePauseAfterS > 0 && demand === 0 && queued === 0 && activeMachines <= this.autoscale.minMachines) {
       this.state.autoscaleIdleSince ??= now;
       if (now - this.state.autoscaleIdleSince >= this.autoscale.idlePauseAfterS * 1000) {
         this.state.autoscaleIdleSince = null;
@@ -635,13 +719,23 @@ export class FleetOperator {
         await this.#pauseRound();
         return;
       }
-    } else {
+    } else if (known || demand > 0 || queued > 0) {
       this.state.autoscaleIdleSince = null;
     }
 
     const decision = decide(this.autoscale.policy, { demand, queued, burstReady: activeMachines, burstStarting: 0, autoDrain: false }, this.state.autoscale ?? {}, now);
+    if (!known && decision.burst <= activeMachines) return this.#save();
     this.state.autoscale = decision.state;
     let desired = decision.burst;
+    const hold = this.state.autoscaleHold;
+    if (hold) {
+      if (known) hold.wanted ??= decision.floors.wanted;
+      if (now >= hold.until || known && hold.wanted !== decision.floors.wanted) this.state.autoscaleHold = null;
+      else if (hold.failed === null ? desired > activeMachines : desired === hold.failed) {
+        if (hold.failed !== null) this.#problem(`Autoscale wants ${desired} machines, but its last resize to that size failed; it asks again at ${iso(hold.until)} or when the work changes.`);
+        desired = activeMachines;
+      }
+    }
     const provisioned = this.fleet.state?.plan?.machines ?? fleetMachines.length;
     if (desired > provisioned && !this.state.bundlePath) {
       desired = Math.max(activeMachines, provisioned);
@@ -697,8 +791,10 @@ export class FleetOperator {
         } catch (error) { this.#problem(`Intake round failed: ${errorText(error, this.secrets)}`); }
       }
     }
+    for (const text of intake?.problems ?? []) this.#problem(text);
     this.lastIntake = intake ?? this.lastIntake;
     if (observation) this.lastObservation = { at: iso(this.clock()), observation };
+    if (observation && (!this.intake || intake && !intake.skipped)) this.#releaseParked(machines);
     await this.#autoscaleRound(machines, observation, intake);
     return this.writeStatus(machines);
   }
@@ -759,7 +855,7 @@ export class FleetOperator {
       taskActions: (this.state.taskActions ?? []).length,
       intake: this.intake ? { paused: this.state.paused ? 'fleet paused' : this.m0Away ? 'm0 restarts' : this.state.intakePaused ? 'on request' : false,
         label: this.intake.cfg?.label ?? null,
-        queue: this.lastIntake?.queue?.length ?? null, active: records.filter(task => ACTIVE.includes(task.status)).length,
+        queue: this.lastIntake?.queueKnown === false ? null : this.lastIntake?.queue?.length ?? null, active: records.filter(task => ACTIVE.includes(task.status)).length,
         byStatus: Object.fromEntries([...new Set(records.map(task => task.status))].map(value => [value, records.filter(task => task.status === value).length])),
         events: this.lastIntake?.events?.slice(-10) ?? [],
         // The pieces a person can cancel or send round again from the fleet's controls.
@@ -783,6 +879,7 @@ export class FleetOperator {
 
 /** m3 from factory-<run>-m3. */
 const shortName = name => /-(m\d+)$/.exec(name ?? '')?.[1] ?? name;
+const startProblem = (name, start) => `${name} could not be started (try ${start.tries}); tried again after ${start.retryAt}: ${start.error}`;
 function describe(job) {
   if (job.kind === 'resize') return `Resize to ${job.machines} machine(s)`;
   const what = [job.bundlePath && 'new bundle', ...Object.entries(job.changes ?? {}).map(([key, value]) => key === 'reasoningEffort' ? `reasoning effort ${value}` : 'model endpoint')].filter(Boolean);

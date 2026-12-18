@@ -35,11 +35,14 @@ function options(args) {
   const values = {}, rest = [];
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
-    if (arg.startsWith('--')) { const [name, inline] = arg.slice(2).split('='); values[name] = inline ?? (args[index + 1]?.startsWith('--') || args[index + 1] === undefined ? true : args[++index]); }
+    if (arg.startsWith('--')) { const [, name, inline] = /^([^=]*)(?:=(.*))?$/s.exec(arg.slice(2)); values[name] = inline ?? (args[index + 1]?.startsWith('--') || args[index + 1] === undefined ? true : args[++index]); }
     else rest.push(arg);
   }
   return { values, rest };
 }
+
+/** `--fresh-team`, or with a value: true or false. Anything else is refused when the request is checked. */
+const freshTeamOf = value => value === undefined || value === 'false' ? false : value === 'true' ? true : value;
 
 /** `factory operator ...`. Returns the exit code. */
 export async function runOperatorCli(argv, { out = process.stdout, err = process.stderr, signal } = {}) {
@@ -93,7 +96,7 @@ export async function runOperatorCli(argv, { out = process.stdout, err = process
       const list = typeof values.issues === 'string' ? values.issues : '';
       request = { kind: 'set-priority', issues: list === 'none' ? [] : list.split(',').map(value => value.trim().replace(/^#/, '')).filter(Boolean).map(Number) };
     } else if (command === 'cancel-task') request = { kind: 'cancel-task', taskId: values.task };
-    else if (command === 'retry-task') request = { kind: 'retry-task', taskId: values.task, freshTeam: values['fresh-team'] === true };
+    else if (command === 'retry-task') request = { kind: 'retry-task', taskId: values.task, freshTeam: freshTeamOf(values['fresh-team']) };
     else throw new Error(OPERATOR_USAGE.trim());
     if (typeof values.by === 'string') request.by = values.by;
     const id = requestFleetOperator(directory, request);

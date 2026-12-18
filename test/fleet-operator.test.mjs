@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { validateCloudLitePlan, secret, hash } from '../src/cloud-lite/protocol.mjs';
 import { FactoryCloudLiteFleet, RUNTIME_SETTINGS_COMMAND } from '../src/cloud-lite/fleet.mjs';
-import { createFleetOperator, requestFleetOperator, readFleetOperatorStatus, readFleetOperatorRequest, runOperatorCli, validateOperatorRequest, readFleetView, createFleetPresentationServer } from '../src/fleet-operator/index.mjs';
-import { teamsOf } from '../src/issue-intake/index.mjs';
+import { createFleetOperator, requestFleetOperator, readFleetOperatorStatus, readFleetOperatorRequest, runOperatorCli, validateOperatorRequest, readFleetView, createFleetPresentationServer, OPERATOR_REQUESTS } from '../src/fleet-operator/index.mjs';
+import { createIssueIntake, teamsOf } from '../src/issue-intake/index.mjs';
 import { tempDir } from './support/temp-dir.mjs';
 
 const fresh = () => tempDir('factory-fleet-operator-');
@@ -712,4 +713,289 @@ test('autoscale grows and parks machines with queue demand, auto-pauses when idl
   assert.equal(status.paused.by, 'moe', 'human pause stayed paused');
   assert.equal(fly.state.machines[0].state, 'stopped');
   operator.release();
+});
+
+/* ---------------- rounds over time, with a provider, a board and people that do not always play along ---------------- */
+const MINUTE = 60_000;
+/** An operator with its own clock on a fake fleet whose board holds the tasks in "world.workflows". One tick is a minute. */
+async function rigged({ machines = 3, workflows = [], ...extra } = {}) {
+  const setup = await deployed({ machines }), world = { now: Date.UTC(2026, 11, 15, 12), workflows };
+  const read = setup.fleet.request;
+  setup.fleet.request = async (path, body) => path === '/operator/command' ? { ok: true } : { ...await read(path, body), workflows: world.workflows };
+  const operator = operatorFor(setup, { now: () => world.now, ...extra });
+  operator.acquire();
+  const tick = async (ms = MINUTE) => { world.now += ms; const status = await operator.tick(); await operator.settle(); return status; };
+  const ticks = async n => { let status; for (let i = 0; i < n; i++) status = await tick(); return status; };
+  return { ...setup, operator, world, tick, ticks, up: () => setup.fly.state.machines.map(machine => machine.state === 'started') };
+}
+/** An intake whose queue is "intake.queue", with no pieces of its own. */
+const queueIntake = (queue = []) => { const intake = fakeIntake(); Object.assign(intake, { queue, tick: async () => ({ queue: intake.queue, events: [] }) }); return intake; };
+/** Provider calls "fly machine <verb>" fail while "when()" says so. */
+function refuse(fleet, verb, when) {
+  const run = fleet.infrastructure.run;
+  fleet.infrastructure.run = async (args, options) => { if (args[0] === 'machine' && args[1] === verb && when(args[2])) throw new Error('HTTP 503'); return run(args, options); };
+}
+
+test('a resume after a pause that stopped only some machines starts them again and opens the fleet', async () => {
+  for (const changedWhy of [false, true]) {
+    const { fly, fleet, operator, tick, ticks, up } = await rigged({ intake: fakeIntake() });
+    await tick();
+    let bad = true; const m1 = fly.state.machines[1].id;
+    refuse(fleet, 'stop', id => bad && id === m1);
+    await operator.pause({ why: 'night' });
+    const status = await tick();
+    assert.equal(status.paused.stopped, false);
+    assert.ok(up().includes(false), 'some machines are down');
+    bad = false;
+    if (changedWhy) operator.pause({ why: 'night, and the bill' });
+    await operator.resume({ by: 'mario' });
+    const after = await ticks(5);
+    assert.equal(after.state, 'running');
+    assert.deepEqual(up(), [true, true, true]);
+    assert.equal(fleet.closed(), false);
+    assert.equal(after.machines.some(machine => machine.failing), false);
+    operator.release();
+  }
+});
+
+test('a pause finishes although one machine is gone at the provider', async () => {
+  const { fly, fleet, operator, tick, ticks, up } = await rigged({ intake: fakeIntake() });
+  await tick();
+  const [gone] = fly.state.machines.splice(2, 1), run = fleet.infrastructure.run;
+  fleet.infrastructure.run = async (args, options) => { if (args[1] === 'stop' && args[2] === gone.id) throw new Error('machine not found'); return run(args, options); };
+  await operator.pause({ why: 'GPU credit is used up', by: 'money guard' });
+  const status = await ticks(5);
+  assert.deepEqual(up(), [false, false]);
+  assert.equal(status.paused.stopped, true);
+  operator.release();
+});
+
+test('paused and cancelled board tasks are no work: the idle fleet gets smaller and pauses', async () => {
+  const workflows = [...['a', 'b', 'c', 'd'].map(taskId => ({ taskId, status: 'paused', paused: true })), { taskId: 'e', status: 'cancelled' },
+    { taskId: 'a-child', parentTask: 'a', status: 'ready', assignee: 'm2-a1' }];
+  const { operator, ticks, up } = await rigged({ workflows, intake: queueIntake(), autoscale: { maxMachines: 3, tasksPerMachine: 2, scaleDownAfterS: 600, idlePauseAfterS: 1800 } });
+  const status = await ticks(60);
+  assert.deepEqual(up(), [false, false, false]);
+  assert.equal(status.paused.by, 'autoscale');
+  operator.release();
+});
+
+test('a parked machine whose team works on board tasks is not stopped under it', async () => {
+  const workflows = ['a1', 'a2'].map(id => ({ taskId: 'task-' + id, status: 'running', assignee: 'm2-' + id, lease: { owner: 'm2-' + id } }));
+  // Autoscale: two tasks fill one machine, but they are m2's. Nobody could take them over, so m2 stays until they are done.
+  const scaled = await rigged({ workflows, autoscale: { maxMachines: 3, tasksPerMachine: 2, scaleDownAfterS: 600 } });
+  let status = await scaled.ticks(240);
+  assert.deepEqual(scaled.up(), [true, false, true]);
+  assert.equal(status.machines[2].parked.draining, true);
+  scaled.world.workflows = workflows.map(task => ({ ...task, status: 'accepted' }));
+  await scaled.ticks(2);
+  assert.deepEqual(scaled.up(), [true, false, false]);
+  scaled.operator.release();
+  // A person's resize waits for the team too, at most drainMinutes, and then says what is left lying.
+  const asked = await rigged({ workflows, drainMinutes: 30 });
+  await asked.operator.resize({ machines: 2 });
+  await asked.ticks(29); // the first of these rounds has not read the board yet
+  assert.deepEqual(asked.up(), [true, true, true]);
+  status = await asked.ticks(4);
+  assert.deepEqual(asked.up(), [true, true, false]);
+  assert.match(status.problems.join('\n'), /m2 is parked with open tasks on the board \(task-a1, task-a2\)/);
+  asked.operator.release();
+});
+
+test('pieces a parked team left open after drainMinutes go to the other teams', async () => {
+  const state = { issues: [1, 2, 3].map(number => ({ number, title: 'T', body: 'x' })), tasks: new Map(), paused: [] };
+  const github = { listIssues: async () => state.issues, viewIssue: async () => ({ state: 'OPEN', labels: ['swarm'] }), listOpenPrs: async () => [], comment: async () => {}, labels: async () => {} };
+  const board = { assign: async task => { state.tasks.set(task.taskId, { ...task, status: 'running' }); }, rejections: async () => 0, message: async () => {},
+    pause: async taskId => { state.paused.push(taskId); Object.assign(state.tasks.get(taskId), { status: 'paused', paused: true }); } };
+  let clock = () => 0;
+  const intake = createIssueIntake({ github, board, workspace: {}, label: 'swarm', taskPrefix: 'v-', now: () => clock() });
+  const { operator, world, tick, up, fleet } = await rigged({ intake, drainMinutes: 120 });
+  clock = () => world.now;
+  const round = async ms => { world.workflows = [...state.tasks.values()]; return tick(ms); };
+  await round(); await round();
+  const orphan = Object.values(intake.records).find(task => task.team === 2);
+  await operator.resize({ machines: 2 });
+  await round();
+  assert.deepEqual(up(), [true, true, true]);
+  await round(121 * MINUTE);
+  assert.deepEqual(up(), [true, true, false]);
+  // A round that cannot read the board changes nothing: the piece may just have been accepted.
+  const observe = fleet.observe; fleet.observe = async () => { throw new Error('no board'); };
+  await round(); await round();
+  assert.equal(intake.records[orphan.key].status, 'working');
+  fleet.observe = observe;
+  await round(); await round();
+  const again = intake.records[orphan.key];
+  assert.deepEqual([again.taskId, again.status, again.roundTeams], [orphan.taskId + '-a2', 'assigned', []]);
+  assert.notEqual(again.team, 2);
+  assert.ok(state.paused.includes(orphan.taskId));
+  assert.ok(feedOf(fleet).some(line => line.type === 'operator.pieces_released' && line.machine === 'm2'));
+  operator.release();
+});
+
+test('a lock left by a gone operator with this process\'s id is taken over; one written since this process started is not', async () => {
+  const setup = await deployed(), operator = operatorFor(setup), lock = join(setup.fleet.directory, 'operator', 'lock');
+  const left = JSON.stringify({ pid: process.pid, host: hostname(), startedAt: '2026-12-01T00:00:00.000Z' });
+  writeFileSync(lock, left);
+  assert.throws(() => operator.acquire(), /Another fleet operator runs this fleet/, 'it may be held by a thread of this process');
+  const before = new Date(Date.now() - process.uptime() * 1000 - MINUTE);
+  utimesSync(lock, before, before);
+  operator.acquire();
+  // Held now: a second operator in this process is refused, also when the clock of the file looks old.
+  utimesSync(lock, before, before);
+  assert.throws(() => operatorFor(setup).acquire(), /Another fleet operator runs this fleet/);
+  operator.release();
+  const next = operatorFor(setup); next.acquire(); next.release();
+});
+
+test('a provider that refuses to start a machine is asked again, less and less often, and the machine is not called failing', async () => {
+  const { fly, fleet, operator, tick, ticks, up } = await rigged({ intake: fakeIntake() });
+  await tick();
+  let bad = true, asked = 0;
+  refuse(fleet, 'start', () => { if (bad) asked++; return bad; });
+  fly.state.crash(0);
+  const status = await ticks(60);
+  assert.equal(status.machines[0].failing, null);
+  assert.equal(status.machines[0].restarts, 0);
+  assert.ok(asked >= 10 && asked <= 16, 'after 1, 2, 4 and then every 5 minutes: ' + asked);
+  assert.match(status.problems.join('\n'), /m0 could not be started \(try \d+\); tried again after/);
+  bad = false;
+  await ticks(5);
+  assert.deepEqual(up(), [true, true, true]);
+  operator.release();
+});
+
+test('"idle since" starts over after a pause, a resume and a restart of the operator', async () => {
+  const setup = await rigged({ machines: 1, intake: queueIntake(), autoscale: { maxMachines: 2, idlePauseAfterS: 1800 } });
+  const { operator, world, tick, ticks, up } = setup;
+  await ticks(2);
+  await operator.pause({ why: 'maintenance', by: 'mario' });
+  await tick(); await tick(120 * MINUTE);
+  await operator.resume({ by: 'mario' });
+  assert.equal((await tick()).state, 'running');
+  assert.equal((await ticks(28)).state, 'running');
+  operator.release();
+  // The next operator comes hours later: nobody watched the fleet in between.
+  world.now += 5 * 60 * MINUTE;
+  const next = operatorFor(setup, { now: () => world.now, intake: queueIntake(), autoscale: { maxMachines: 2, idlePauseAfterS: 1800 } });
+  next.acquire();
+  assert.equal((await next.tick()).state, 'running');
+  assert.deepEqual(up(), [true]);
+  world.now += 31 * MINUTE;
+  assert.equal((await next.tick()).paused?.by, 'autoscale');
+  next.release();
+});
+
+test('a grow the provider keeps refusing neither blocks getting smaller nor is asked for again and again', async () => {
+  const intake = queueIntake([1, 2, 3, 4, 5, 6].map(issue => ({ issue })));
+  const { fleet, operator, ticks, up } = await rigged({ machines: 2, intake, autoscale: { maxMachines: 4, scaleDownAfterS: 3600 } });
+  fleet.infrastructure.createMachine = async () => { throw new Error('machine quota reached'); };
+  let status = await ticks(50);
+  const jobs = () => operator.state.history.filter(job => job.by === 'autoscale');
+  assert.deepEqual(jobs().map(job => job.status), ['failed'], 'one job with its tries, then it waits');
+  assert.match(status.problems.join('\n'), /Autoscale wants 3 machines, but its last resize to that size failed/);
+  await ticks(60);
+  assert.equal(jobs().length, 2, 'asked once more after scaleDownAfterS');
+  intake.queue = [];
+  status = await ticks(90);
+  assert.deepEqual(up(), [true, false]);
+  assert.deepEqual([jobs()[0].machines, jobs()[0].status], [1, 'done']);
+  operator.release();
+});
+
+test('a person\'s resize stands until scaleDownAfterS passed or the work changes', async () => {
+  const autoscale = { maxMachines: 5, tasksPerMachine: 2, scaleDownAfterS: 3600 };
+  const more = await rigged({ machines: 1, intake: queueIntake(), autoscale });
+  await more.ticks(2);
+  await more.operator.resize({ machines: 3 });
+  await more.ticks(50);
+  assert.deepEqual(more.up(), [true, true, true]);
+  await more.ticks(15);
+  assert.deepEqual(more.up(), [true, false, false], 'after the hour autoscale decides again');
+  more.operator.release();
+  const intake = queueIntake([1, 2, 3, 4].map(issue => ({ issue })));
+  const fewer = await rigged({ machines: 2, intake, autoscale });
+  await fewer.ticks(2);
+  await fewer.operator.resize({ machines: 1 });
+  await fewer.ticks(50);
+  assert.deepEqual(fewer.up(), [true, false]);
+  intake.queue = [1, 2, 3, 4, 5, 6].map(issue => ({ issue }));
+  await fewer.ticks(1);
+  assert.deepEqual(fewer.up(), [true, true, true], 'more work than when the person decided');
+  fewer.operator.release();
+});
+
+test('requests are taken in the order they were filed, whatever their ids are', async () => {
+  const { fleet, operator, tick } = await rigged({ intake: fakeIntake() });
+  await tick();
+  const folder = join(fleet.directory, 'operator', 'requests');
+  const file = (id, second, request) => writeFileSync(join(folder, id + '.json'), JSON.stringify({ ...request, id, requestedAt: new Date(Date.UTC(2026, 11, 15, 11, 0, second)).toISOString() }));
+  file('waves-9f3c', 1, { kind: 'pause', why: 'quick check' });
+  file('waves-1a7e', 2, { kind: 'resume' });
+  file('waves-c', 3, { kind: 'set-goal', text: 'old goal' });
+  file('waves-b', 4, { kind: 'set-goal', text: 'new goal' });
+  const status = await tick();
+  assert.deepEqual([status.state, status.goal.text], ['running', 'new goal']);
+  operator.release();
+});
+
+test('while the queue is unknown the fleet neither gets smaller nor pauses, and the status says why', async () => {
+  const unknown = { queueKnown: false, queue: [], events: [], problems: ['Could not list the issues: HTTP 403'] };
+  for (const round of [async () => unknown, async () => { throw new Error('HTTP 403'); }]) {
+    const intake = fakeIntake(); intake.tick = async () => ({ queueKnown: true, queue: [{ issue: 1 }, { issue: 2 }, { issue: 3 }], events: [], problems: [] });
+    const { operator, tick, ticks, up } = await rigged({ machines: 2, intake, autoscale: { maxMachines: 3, tasksPerMachine: 2, scaleDownAfterS: 600, idlePauseAfterS: 1800 } });
+    await tick();
+    intake.tick = round;
+    const status = await ticks(120);
+    assert.deepEqual([status.state, ...up()], ['running', true, true]);
+    assert.match(status.problems.join('\n'), /HTTP 403/);
+    intake.tick = async () => ({ queueKnown: true, queue: [], events: [], problems: [] });
+    assert.equal((await ticks(60)).paused.by, 'autoscale', 'an empty queue that is known still pauses it');
+    operator.release();
+  }
+  const intake = fakeIntake(); intake.tick = async () => unknown;
+  const { operator, tick } = await rigged({ machines: 1, intake });
+  assert.equal((await tick()).intake.queue, null);
+  operator.release();
+});
+
+test('a task action the intake cannot finish yet stays queued with the reason, without holding up the others', async () => {
+  const intake = fakeIntake(), calls = []; let open = true;
+  intake.cancelTask = async taskId => { calls.push('cancel ' + taskId); if (open && taskId === 'velita-1') throw Object.assign(new Error('Could not close PR #7: HTTP 502'), { busy: true }); return 'cancelled.'; };
+  intake.retryTask = async taskId => { calls.push('retry ' + taskId); return 'again.'; };
+  const { fleet, operator, tick } = await rigged({ intake });
+  const ids = [{ kind: 'cancel-task', taskId: 'velita-1' }, { kind: 'retry-task', taskId: 'velita-1' }, { kind: 'cancel-task', taskId: 'velita-2' }]
+    .map((request, index) => requestFleetOperator(fleet.directory, { ...request, id: 'action-' + index }));
+  await tick();
+  const statuses = () => ids.map(id => readFleetOperatorRequest(fleet.directory, id).status);
+  assert.deepEqual(statuses(), ['queued', 'queued', 'done']);
+  assert.match(readFleetOperatorRequest(fleet.directory, ids[0]).text, /Could not close PR #7/);
+  open = false; await tick();
+  assert.deepEqual(statuses(), ['done', 'done', 'done']);
+  assert.deepEqual(calls, ['cancel velita-1', 'cancel velita-2', 'cancel velita-1', 'retry velita-1'], 'in their order for one task');
+  operator.release();
+});
+
+test('the CLI keeps a value whole when it contains "=", and --fresh-team may be written with a value', async () => {
+  const { fleet } = await deployed(), err = [];
+  const io = { out: { write() {} }, err: { write: text => err.push(text) } };
+  const filed = () => readdirSync(join(fleet.directory, 'operator', 'requests')).map(name => JSON.parse(readFileSync(join(fleet.directory, 'operator', 'requests', name), 'utf8')));
+  assert.equal(await runOperatorCli(['set-goal', fleet.directory, '--text=coverage=90 and\np95=200ms'], io), 0, err.join(''));
+  assert.equal(filed()[0].text, 'coverage=90 and\np95=200ms');
+  for (const [flag, expected] of [['--fresh-team=true', true], ['--fresh-team=false', false], ['--fresh-team', true]]) {
+    assert.equal(await runOperatorCli(['retry-task', fleet.directory, '--task', 'velita-12', '--by=' + flag.length, flag], io), 0);
+    assert.equal(filed().find(request => request.by === String(flag.length)).freshTeam, expected, flag);
+  }
+  assert.equal(await runOperatorCli(['retry-task', fleet.directory, '--task', 'velita-12', '--fresh-team=maybe'], io), 1);
+});
+
+test('every export of the operator, the intake and the parts ledger is declared for TypeScript, with the calls apps use', async () => {
+  const typesOf = name => readFileSync(new URL('../src/' + name + '/index.d.mts', import.meta.url), 'utf8');
+  for (const name of ['fleet-operator', 'issue-intake', 'work-parts']) {
+    const types = typesOf(name), exported = Object.keys(await import('../src/' + name + '/index.mjs'));
+    assert.deepEqual(exported.filter(value => !new RegExp('export (const|function|class) ' + value + '\\b').test(types)), [], name);
+  }
+  const operator = typesOf('fleet-operator');
+  for (const part of ['pause(', 'resume(', 'setGoal(', 'setPriority(', 'controlToken?', "'paused'", 'controls:', 'gpuPool?:', ...OPERATOR_REQUESTS.map(kind => "'" + kind + "'")]) assert.ok(operator.includes(part), part);
+  for (const call of ['cancelTask(', 'retryTask(', 'releaseTeam(', 'ciGraceSeconds?', 'minWaitMs?']) assert.ok(typesOf('issue-intake').includes(call), call);
 });

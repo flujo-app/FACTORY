@@ -186,3 +186,13 @@ test('a paused fleet shows as paused with its reason; controls say what can chan
   assert.equal(view.controls.resume.available, false);
   assert.equal(view.controls['pause-intake'].available, true);
 });
+
+test('the place in a long trace is counted in bytes: after text with umlauts the newest messages are still the last ones', () => {
+  const directory = fleetFolder(), file = join(directory, 'traces.jsonl');
+  const line = number => messageLine(number, 'm0-a1', 'm0-a0', 'Nr. ' + number + ' ' + '\u00f6'.repeat(200));
+  writeFileSync(file, Array.from({ length: 1500 }, (_, index) => line(index + 1)).join(''));
+  const last = () => readFleetView(directory, { fleetId: 'a', now: NOW }).messages.slice(-2).map(message => message.text.split(' ')[1]);
+  assert.deepEqual(last(), ['1499', '1500']);
+  appendFileSync(file, line(1501));
+  assert.deepEqual(last(), ['1500', '1501']);
+});

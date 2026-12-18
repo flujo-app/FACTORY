@@ -90,6 +90,7 @@ export const comments = {
     ...(evidence ? ['', '<details><summary>Every point of the issue, as the team checked it (SWARM_VERIFY.md)</summary>', '', evidence.slice(0, 8000), '', '</details>'] : []),
   ].join('\n'),
   ciFailed: summary => `CI failed:\n\n\`\`\`\n${summary}\n\`\`\``,
+  ciSilent: (task, minutes, reason) => `${what(task)}: GitHub's checks on #${task.pr} have not finished for ${minutes} minutes${reason ? ` (${reason})` : ''}. A person should look at it: it merges by itself once they are green, and merging or closing it by hand settles it too.`,
   heldPr: hold => `CI is green. Held, unmerged: it changes ${hold.map(p => `\`${p}\``).join(', ')}.`,
   heldIssue: (task, hold, texts) => `${what(task)}: built in #${task.pr} (its reviewer accepted it, CI is green). It changes ${hold.join(', ')}, so it waits unmerged for ${texts.finalReview}.`,
   merged: (task, verify) => `${what(task)}: fixed by #${task.pr} (merged after its reviewer accepted it and CI was green). ${verify ? 'Next, a team that did not build it checks every point of the issue on main (the gold check) before it closes.' : 'It still needs its live check.'}`,

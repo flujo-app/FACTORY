@@ -27,11 +27,25 @@ export function runCommand(command, args, { cwd, env, timeoutMs = 120000, input 
 export function githubCli({ repo, run = (args, options) => runCommand('gh', args, options), adminMerge = false, statusContext = 'factory-ci', ciWorkflows = null } = {}) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '')) throw new TypeError('githubCli needs repo as "owner/name".');
   const json = async (args, options) => JSON.parse(await run(args, options) || 'null');
+  /** Every entry of a GitHub Actions list, page by page, or null when GitHub did not give all of them. */
+  const everyPage = async (path, field) => {
+    const items = [];
+    for (let page = 1; ; page++) {
+      const answer = await json(['api', `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`]).catch(() => null);
+      const found = answer?.[field];
+      if (!Array.isArray(found)) return null;
+      items.push(...found);
+      if (items.length >= (answer.total_count ?? items.length)) return items;
+      if (!found.length) return null;
+    }
+  };
   return {
     repo,
     listIssues: ({ label, limit }) => json(['issue', 'list', '-R', repo, '--label', label, '--state', 'open', '--limit', String(limit), '--json', 'number,title,body,url']),
     viewIssue: number => json(['issue', 'view', String(number), '-R', repo, '--json', 'state,labels']).then(i => ({ state: i.state, labels: (i.labels ?? []).map(l => l.name) })),
-    listOpenPrs: () => json(['pr', 'list', '-R', repo, '--state', 'open', '--limit', '1000', '--json', 'number,headRefName']).then(prs => prs.map(pr => ({ number: pr.number, branch: pr.headRefName }))),
+    // Only PRs from branches of this repository: anyone can give a branch of their fork the name of a piece.
+    listOpenPrs: () => json(['pr', 'list', '-R', repo, '--state', 'open', '--limit', '1000', '--json', 'number,headRefName,isCrossRepository,url'])
+      .then(prs => prs.filter(pr => !pr.isCrossRepository).map(pr => ({ number: pr.number, branch: pr.headRefName, url: pr.url }))),
     viewPr: number => json(['pr', 'view', String(number), '-R', repo, '--json', 'state,mergeable,headRefOid']).then(pr => ({ state: pr.state, mergeable: pr.mergeable, head: pr.headRefOid })),
     async createPr({ branch, base, title, body, labels = [], draft = false }) {
       const url = (await run(['pr', 'create', '-R', repo, '--head', branch, '--base', base, '--title', title, '--body-file', '-', ...labels.flatMap(l => ['--label', l]), ...(draft ? ['--draft'] : [])], { input: body })).trim();
@@ -41,15 +55,23 @@ export function githubCli({ repo, run = (args, options) => runCommand('gh', args
       const args = ['pr', 'merge', String(number), '-R', repo, '--squash', '--delete-branch', '--match-head-commit', sha];
       try { await run(args); } catch (error) { if (!adminMerge) throw error; await run([...args, '--admin']); }
     },
-    closePr: (number, comment) => run(['pr', 'close', String(number), '-R', repo, '--delete-branch', ...(comment ? ['--comment', comment] : [])]),
+    // Closed first, then told why: gh comments before it closes, so a close that failed and is tried again would say it twice.
+    async closePr(number, comment) {
+      await run(['pr', 'close', String(number), '-R', repo, '--delete-branch']);
+      if (comment) await run(['issue', 'comment', String(number), '-R', repo, '--body-file', '-'], { input: comment }).catch(() => {});
+    },
     comment: (number, body) => run(['issue', 'comment', String(number), '-R', repo, '--body-file', '-'], { input: body }),
     labels: (number, { add = [], remove = [] }) => run(['issue', 'edit', String(number), '-R', repo, ...add.flatMap(l => ['--add-label', l]), ...remove.flatMap(l => ['--remove-label', l])]),
-    closeIssue: (number, comment) => run(['issue', 'close', String(number), '-R', repo, '--reason', 'completed', '--comment', comment]),
+    closeIssue: (number, comment) => run(['issue', 'close', String(number), '-R', repo, '--reason', 'completed', ...(comment ? ['--comment', comment] : [])]),
     setStatus: (sha, state, description) => run(['api', `repos/${repo}/statuses/${sha}`, '-f', `state=${state}`, '-f', `context=${statusContext}`, '-f', `description=${String(description).slice(0, 139)}`]),
-    /** GitHub Actions on a commit: wait while one runs (or while expected runs have not registered yet); a failed job that ran steps fails it. */
+    /**
+     * GitHub Actions on a commit: wait while one runs (or while expected runs have not registered yet, or GitHub did not
+     * list every run and job); a failed job that ran steps fails it.
+     */
     async checks(sha, { openedAt, now = Date.now(), minWaitMs = 30000 } = {}) {
-      const runs = ((await json(['api', `repos/${repo}/actions/runs?head_sha=${sha}&per_page=50`]))?.workflow_runs ?? [])
-        .filter(r => !ciWorkflows || ciWorkflows.includes(r.name));
+      const listed = await everyPage(`repos/${repo}/actions/runs?head_sha=${sha}`, 'workflow_runs');
+      if (!listed) return { ok: false, wait: true, reason: 'GitHub did not list every CI run of the commit.' };
+      const runs = listed.filter(r => !ciWorkflows || ciWorkflows.includes(r.name));
       if (!runs.length) {
         if (Array.isArray(ciWorkflows) && ciWorkflows.length) return { ok: false, wait: true };
         const opened = openedAt ? Date.parse(openedAt) : NaN;
@@ -63,7 +85,8 @@ export function githubCli({ repo, run = (args, options) => runCommand('gh', args
       for (const r of runs) {
         if (r.status !== 'completed') return { ok: false, wait: true };
         if (['success', 'skipped', 'neutral'].includes(r.conclusion)) continue;
-        const jobs = (await json(['api', `repos/${repo}/actions/runs/${r.id}/jobs`]))?.jobs ?? [];
+        const jobs = await everyPage(`repos/${repo}/actions/runs/${r.id}/jobs`, 'jobs');
+        if (!jobs) return { ok: false, wait: true, reason: `GitHub did not list every job of ${r.html_url}.` };
         if (jobs.some(j => ['failure', 'timed_out', 'cancelled'].includes(j.conclusion) && (j.steps ?? []).length)) return { ok: false, reason: `GitHub CI failed: ${r.html_url}` };
       }
       return { ok: true };
@@ -77,6 +100,11 @@ export function githubCli({ repo, run = (args, options) => runCommand('gh', args
  */
 export function fleetBoard(fleet) {
   const tool = (name, args) => fleet.request('/operator/workflow', { name, arguments: args });
+  const readBytes = async (candidateId, path) => {
+    const parts = []; let offset = 0;
+    for (;;) { const chunk = await tool('factory_candidate_files', { candidateId, path, offset, length: 65536 }); parts.push(Buffer.from(chunk.base64, 'base64')); if (chunk.done) break; offset = chunk.nextOffset; }
+    return Buffer.concat(parts);
+  };
   return {
     assign: args => tool('factory_assign', args),
     pause: taskId => tool('factory_workflow', { action: 'pause', taskId, paused: true }),
@@ -86,11 +114,8 @@ export function fleetBoard(fleet) {
       for (;;) { const page = await tool('factory_candidate_files', { candidateId, after }); files.push(...(page.files ?? [])); if (page.next == null) break; after = page.next; }
       return files;
     },
-    async readFile(candidateId, path) {
-      const parts = []; let offset = 0;
-      for (;;) { const chunk = await tool('factory_candidate_files', { candidateId, path, offset, length: 65536 }); parts.push(Buffer.from(chunk.base64, 'base64')); if (chunk.done) break; offset = chunk.nextOffset; }
-      return Buffer.concat(parts).toString('utf8');
-    },
+    readBytes,
+    readFile: async (candidateId, path) => (await readBytes(candidateId, path)).toString('utf8'),
     message: (agent, { id, text }) => fleet.command(agent, { id, action: 'message', message: text }),
   };
 }
@@ -98,12 +123,13 @@ export function fleetBoard(fleet) {
 /**
  * Builds PR branches in worktrees of a local clone. stage() applies a hand-in patch to the base, unstages hand-in
  * files, and returns what changed; commit() then commits and pushes the branch. Every worktree is removed again.
+ * `patchBytes` is the patch as it was handed in: as text, a change to a file that is not UTF-8 would be damaged.
  */
 export function gitWorkspace({ clone, workRoot, remote = 'origin', base = 'main', run = (cwd, args, options) => runCommand('git', args, { cwd, timeoutMs: 300000, ...options }) } = {}) {
   if (!clone || !workRoot) throw new TypeError('gitWorkspace needs clone and workRoot.');
   return {
     base,
-    async stage({ branch, patch, isHandIn }) {
+    async stage({ branch, patch, patchBytes, isHandIn }) {
       const name = branch.replace(/[^a-z0-9-]/gi, '-');
       const work = join(workRoot, name), patchFile = join(workRoot, `${name}.patch`);
       mkdirSync(workRoot, { recursive: true });
@@ -113,10 +139,12 @@ export function gitWorkspace({ clone, workRoot, remote = 'origin', base = 'main'
       await run(clone, ['worktree', 'add', '-q', '-B', branch, work, `${remote}/${base}`]);
       const discard = async () => { await run(clone, ['worktree', 'remove', '--force', work]).catch(() => {}); rmSync(patchFile, { force: true }); };
       try {
-        writeFileSync(patchFile, patch, { mode: 0o600 });
+        writeFileSync(patchFile, patchBytes ?? patch, { mode: 0o600 });
         try { await run(work, ['apply', '--3way', '--index', '--whitespace=nowarn', patchFile]); }
         catch (error) { await discard(); return { status: 'conflict', detail: String(error.output ?? error.message).slice(-600) }; }
-        const staged = (await run(work, ['diff', '--cached', '--name-only'])).split('\n').map(s => s.trim()).filter(Boolean);
+        // The held paths are checked against these names: a renamed file counts under its old and its new name, and -z
+        // gives every name as it is (git quotes one with, say, an umlaut otherwise).
+        const staged = (await run(work, ['diff', '--cached', '--name-only', '--no-renames', '-z'])).split('\0').filter(Boolean);
         const handIn = staged.filter(isHandIn);
         if (handIn.length) await run(work, ['reset', '-q', '--', ...handIn]);
         const changed = staged.filter(p => !isHandIn(p));
@@ -147,7 +175,13 @@ export function fileClaims({ file, peerFiles = [], maxAgeMs = 15 * 60000, now = 
     read() {
       const peers = new Map();
       for (const peerFile of peerFiles) {
-        let peer; try { peer = JSON.parse(readFileSync(peerFile, 'utf8')); } catch { continue; }
+        let peer;
+        try { peer = JSON.parse(readFileSync(peerFile, 'utf8')); }
+        catch (error) {
+          if (error.code === 'ENOENT') continue;
+          // A fleet whose claims cannot be read may hold anything: the intake then takes nothing new this round.
+          throw new Error(`${peerFile}: ${error.message}`);
+        }
         if (!peer || now() - Date.parse(peer.at ?? 0) > maxAgeMs) continue;
         for (const [key, status] of Object.entries(peer.pieces ?? {})) peers.set(key, status);
       }
