@@ -66,6 +66,7 @@ export class CloudLiteBoard {
       CREATE TABLE IF NOT EXISTS cloud_lite_native_stop_receipts(agent_id TEXT NOT NULL, command_id TEXT NOT NULL, thread_id TEXT NOT NULL, turn_id TEXT, thread_status TEXT NOT NULL, turn_status TEXT, event_seq INTEGER NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(agent_id,command_id));
       CREATE TABLE IF NOT EXISTS cloud_lite_native_stop_receipt_rejections(source TEXT NOT NULL, source_seq INTEGER NOT NULL, PRIMARY KEY(source,source_seq));
       CREATE TABLE IF NOT EXISTS cloud_lite_evidence_seal(id INTEGER PRIMARY KEY CHECK(id=1), requested INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS cloud_lite_inbox_seen(agent_id TEXT PRIMARY KEY, version INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS cloud_lite_run(id INTEGER PRIMARY KEY CHECK(id=1), plan TEXT NOT NULL, digest TEXT NOT NULL);`);
     if (plan) {
       const previous = this.db.prepare('SELECT plan, digest FROM cloud_lite_run WHERE id=1').get();
@@ -134,6 +135,20 @@ export class CloudLiteBoard {
     const receipt = this.db.prepare('SELECT command_id,thread_id,turn_id,thread_status,turn_status,event_seq,updated FROM cloud_lite_native_stop_receipts WHERE agent_id=? ORDER BY event_seq DESC LIMIT 1').get(agentId);
     return receipt ? { commandId: receipt.command_id, threadId: receipt.thread_id, ...(receipt.turn_id ? { turnId: receipt.turn_id } : {}),
       threadStatus: receipt.thread_status, ...(receipt.turn_status ? { turnStatus: receipt.turn_status } : {}), eventSequence: receipt.event_seq, updated: receipt.updated } : null;
+  }
+  /** How many messages an agent has been sent, and how many of them it had been sent when it last read its inbox. */
+  inboxVersion(agentId) { return this.db.prepare('SELECT count(*) AS count FROM messages WHERE recipient=?').get(agentId).count; }
+  inboxSeen(agentId) { return this.db.prepare('SELECT version FROM cloud_lite_inbox_seen WHERE agent_id=?').get(agentId)?.version ?? 0; }
+  /**
+   * The stop command that already covers the stop `commandId` with the exact same target (`body`): one that nothing
+   * superseded and that is pending or whose receipt still stands. None does while a stop for another target is pending.
+   */
+  standingStop(agentId, commandId, body) {
+    const stops = this.db.prepare(`SELECT c.id,c.body,c.acknowledged FROM cloud_lite_commands c LEFT JOIN cloud_lite_command_cancellations x ON x.command_id=c.id
+      WHERE c.recipient=? AND c.id<>? AND x.command_id IS NULL ORDER BY c.rowid DESC`).all(agentId, commandId).filter(command => JSON.parse(command.body).action === 'stop');
+    if (stops.some(stop => stop.acknowledged === null && stop.body !== body)) return undefined;
+    const proven = this.latestNativeStop(agentId)?.commandId;
+    return stops.find(stop => stop.body === body && (stop.acknowledged === null || stop.id === proven))?.id;
   }
   registerSession(agent, session) {
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(session ?? '')) throw new TypeError('Provide the real native thread identity.');
@@ -241,7 +256,10 @@ export class CloudLiteBoard {
     if (name === 'factory_inbox') {
       // Every message by default, as always; unreadOnly and markRead let an agent read only what is new.
       for (const key of ['unreadOnly', 'markRead']) if (args[key] !== undefined && typeof args[key] !== 'boolean') throw new TypeError(`${key} is true or false.`);
-      return { messages: this.control.inbox(actor.id, { unreadOnly: args.unreadOnly ?? false, markRead: args.markRead ?? false }) };
+      const messages = this.control.inbox(actor.id, { unreadOnly: args.unreadOnly ?? false, markRead: args.markRead ?? false });
+      // The agent now knows every message up to here, so its runtime does not wake it for them again.
+      this.db.prepare('INSERT INTO cloud_lite_inbox_seen VALUES(?,?) ON CONFLICT(agent_id) DO UPDATE SET version=excluded.version').run(actor.id, this.inboxVersion(actor.id));
+      return { messages };
     }
     if (name === 'factory_message') {
       // Open models often put the recipient or message id inside the message, send plain text, or name the lead by role.

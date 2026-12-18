@@ -297,7 +297,8 @@ export function createSpritesInfrastructure({ directory, token, tokenFile, api =
         const name = app(), id = words[2], own = recorded(name, id);
         const config = JSON.parse(readFileSync(flag('--machine-config'), 'utf8'));
         const files = (flags['--file-local'] ?? []).map(pair => ({ guest_path: pair.slice(0, pair.indexOf('=')), raw_value: readFileSync(pair.slice(pair.indexOf('=') + 1)).toString('base64') }));
-        const running = (await serviceState(id)) === 'started';
+        // As on Fly, the machine runs the new settings unless --skip-start says otherwise; one that was stopped stays stopped.
+        const running = !flags['--skip-start'] && !['stopped', 'created'].includes(await serviceState(id));
         // Settings that are gone from the new config must not linger: the old settings files go first.
         await root(id, `rm -rf ${ROOT}/env`);
         await writeFiles(id, await machineFiles(name, id, { ...config, files }));
@@ -348,16 +349,22 @@ export function createSpritesInfrastructure({ directory, token, tokenFile, api =
       if (await sprite(id)) throw new Error(`Sprite ${id} already exists.`);
       const boardMachine = config.metadata?.['factory.machine'] === 'm0';
       // Only the board's Sprite answers on a public address; the board checks every caller's own credential.
-      await call('POST', '/sprites', { json: { name: id, url_settings: { auth: boardMachine ? 'public' : 'sprite' } }, timeoutMs: 180000 });
+      // It is recorded before the call, so a Sprite that was made while its answer was lost is still this fleet's to retire.
       const { files: _files, ...stored } = config;
       own.machines[id] = { name, config: stored, createdAt: new Date().toISOString() }; saveState(value);
+      const forget = () => { const after = state(); delete appState(after, app).machines[id]; saveState(after); };
+      let made = false;
       try {
+        await call('POST', '/sprites', { json: { name: id, url_settings: { auth: boardMachine ? 'public' : 'sprite' } }, timeoutMs: 180000 });
+        made = true;
         await writeFiles(id, await machineFiles(app, id, config));
         await putService(id, config, { boardMachine });
       } catch (error) {
-        // This call created the Sprite, so this call may remove it again.
-        await call('DELETE', `/sprites/${id}`).catch(() => {});
-        const after = state(); delete appState(after, app).machines[id]; saveState(after);
+        // A clear refusal of the create call made nothing (the name may even be someone else's by now).
+        if (!made && error.status >= 400 && error.status < 500 && error.status !== 408) { forget(); throw error; }
+        // This call created the Sprite, so this call may remove it again. The record goes only when the Sprite is surely gone.
+        try { await call('DELETE', `/sprites/${id}`); forget(); }
+        catch (failure) { if (made && failure.status === 404) forget(); }
         throw error;
       }
       return { id, name };

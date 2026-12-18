@@ -13,7 +13,9 @@ export async function collectCloudLiteSnapshot({ root = '/data', runId, destinat
   const manifest = { runId, includeGitObjects, startedAt: new Date().toISOString(), files: [], omitted: [], changedDuringCopy: [], sqliteBackups: [] };
   const excluded = new Set(['node_modules', '.next', '.npm', '.cache', '__pycache__', '.pytest_cache', 'auth.json', 'lost+found',
     // FLUJO keeps its keys and server settings in these, and the board credential sits in the last one.
-    'encryption_key.json', 'models.json', 'mcp_servers.json', 'factory-private']);
+    'encryption_key.json', 'models.json', 'mcp_servers.json', 'factory-private',
+    // Earlier versions kept the repository's private key here.
+    'deploy_key']);
   const digest = async file => { const hash = createHash('sha256'); for await (const bytes of createReadStream(file)) hash.update(bytes); return hash.digest('hex'); };
   const identicalFiles = new Map(); let hardLinkedFiles = 0;
   async function visit(source) {
@@ -23,10 +25,13 @@ export async function collectCloudLiteSnapshot({ root = '/data', runId, destinat
     if (details.isSymbolicLink()) {
       const link = readlinkSync(source); const resolved = resolve(source, '..', link);
       if (!resolved.startsWith(resolve(root) + sep)) { manifest.omitted.push(name); return; }
+      // A link whose target is gone has nothing to keep; it must not end the capture of everything else.
+      const pointed = statSync(resolved, { throwIfNoEntry: false });
+      if (!pointed) { manifest.omitted.push(name); return; }
       // Absolute internal targets (including Windows junctions) must not point
       // back to the original machine after the archive is relocated.
       const portable = relative(resolve(target,'..'),join(output,relative(root,resolved)));
-      mkdirSync(resolve(target, '..'), { recursive: true }); symlinkSync(portable, target, statSync(resolved).isDirectory()?'dir':'file'); return;
+      mkdirSync(resolve(target, '..'), { recursive: true }); symlinkSync(portable, target, pointed.isDirectory()?'dir':'file'); return;
     }
     if (details.isDirectory()) { mkdirSync(target, { recursive: true, mode: 0o700 }); for (const child of readdirSync(source).sort()) await visit(join(source, child)); return; }
     if (!details.isFile()) { manifest.omitted.push(name); return; }
