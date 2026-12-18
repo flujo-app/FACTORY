@@ -17,6 +17,7 @@ async function git(repository, args, input = '') {
   const operation = runFile('git', ['-c', `core.hooksPath=${devNull}`, '-c', 'user.name=Factory effect fixture',
     '-c', 'user.email=fixture@example.invalid', '-C', repository, ...args],
   { env: ENV, shell: false, windowsHide: true, timeout: 10_000, maxBuffer: 1024 * 1024 });
+  operation.child.stdin.on('error', () => {}); // a command that reads nothing may be gone already
   operation.child.stdin.end(input);
   return (await operation).stdout.trim();
 }

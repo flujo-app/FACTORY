@@ -53,7 +53,7 @@ test('trusted grant drives actual ManagedCloud adapter dispatch; sender intent, 
   const a=await adapter(async input=>{calls.push(input);return {...ready(input),body:'never-log-fixture-secret'};});
   const result=await interpret(f,outbox,a);
   assert.equal(result.dispatched,true);assert.equal(result.effect.state,'succeeded');assert.equal(calls.length,1);
-  assert.deepEqual(calls[0],admitted(f)[0].provisionRequest);assert.equal(calls[0].image,image);assert.equal(calls[0].org,'fixture-org');assert.equal(calls[0].workspace,'fixture');
+  assert.deepEqual(calls[0],{...admitted(f)[0].provisionRequest,cpuKind:'performance'});assert.equal(calls[0].image,image);assert.equal(calls[0].org,'fixture-org');assert.equal(calls[0].workspace,'fixture');
   assert.deepEqual(calls[0].flowIds,['fixture-flow']);assert.equal(calls[0].app,result.app);
   assert.equal(f.sender.outbox(outbox.messageId).state,'pending');assert.equal(f.receiver.inbox().length,1);
   const child=f.control.status().cells.find(cell=>cell.id===result.cellId);
