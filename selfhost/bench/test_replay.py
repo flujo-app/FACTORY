@@ -763,7 +763,7 @@ class Settings(unittest.TestCase):
                                 app='p1-qwen4-bench-test'), '--out')
 
     def test_the_budget_bounds_the_wait_for_vllm(self):
-        # The start call answers only once vLLM is up (up to 27 minutes, about 5 USD), and the budget was first looked
+        # The start call answers only once vLLM is up (up to 27 minutes), and the budget was first looked
         # at a minute after that.
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)

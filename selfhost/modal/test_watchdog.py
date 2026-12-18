@@ -616,7 +616,7 @@ class Metered(Base):
         for _ in range(60):
             self.world.advance(30)
             total = dog.check()['totalUsd']
-        self.assertAlmostEqual(total, 10 * 40 / 60, places=3)    # 40 minutes at 10 USD/h
+        self.assertAlmostEqual(total, 10 * 40 / 60, places=3)    # 40 minutes at the rate above
         restarted = self.dog()                                   # its clock is still behind the last check
         self.world.advance(900)
         self.assertAlmostEqual(restarted.check()['totalUsd'], 10 * 55 / 60, places=3)
