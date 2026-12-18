@@ -190,6 +190,7 @@ class FakeWorld:
         self.tools = {}         # absolute path -> FakeTool (the stop commands)
         self.order = []         # every stop action in the order it ran
         self.stop_times = []    # (app id, monotonic time) of every `modal app stop`
+        self.profile = None     # the Modal profile the watchdog keeps to
 
     # world setup
     def app(self, ident, name, state='deployed'):
@@ -275,6 +276,9 @@ class FakeWorld:
             raise Runaway('the watchdog never ended')
         result, seconds = self.tools[argv[0]].begin(argv, timeout)
         return FakeJob(self, result, seconds)
+
+    def pin_profile(self, name):
+        self.profile = name
 
     def kill_pid(self, pid):
         self.killed.append(pid)
@@ -600,6 +604,22 @@ class Metered(Base):
         first = dog.check()['totalUsd']
         self.world.wall -= timedelta(minutes=40)
         self.assertGreaterEqual(dog.check()['totalUsd'], first)
+
+    def test_the_count_goes_on_while_the_clock_is_behind(self):
+        # The time used to stand still until the clock had caught up: an hour set back was an hour never counted.
+        self.world.app(SERVE, SERVE_NAME)
+        self.world.container(C1, SERVE, T0)
+        dog = self.dog()
+        self.world.advance(600)
+        dog.check()
+        self.world.wall -= timedelta(hours=1)
+        for _ in range(60):
+            self.world.advance(30)
+            total = dog.check()['totalUsd']
+        self.assertAlmostEqual(total, 10 * 40 / 60, places=3)    # 40 minutes at 10 USD/h
+        restarted = self.dog()                                   # its clock is still behind the last check
+        self.world.advance(900)
+        self.assertAlmostEqual(restarted.check()['totalUsd'], 10 * 55 / 60, places=3)
 
     def test_hours_are_split_at_utc_boundaries(self):
         buckets = {}
@@ -1035,6 +1055,93 @@ class WarnAndStop(Base):
                 self.assertEqual(self.ledger()[-1]['action'], 'exit')
                 self.assertEqual([r['stop']['confirmed'] for r in self.stops()], [False])
                 self.assertEqual(self.world.apps[SERVE]['state'], 'deployed')
+
+
+class AnotherAccount(Base):
+    """The app list loses every running watched app at once: the profile or the environment changed."""
+
+    def setUp(self):
+        super().setUp()
+        self.world.app(SERVE, SERVE_NAME)
+        self.world.container(C1, SERVE, T0)
+        self.elsewhere, real = False, self.world.run
+
+        def run(argv, timeout):
+            if self.elsewhere and argv[1:3] in (['container', 'list'], ['app', 'list']):
+                self.world.calls.append(list(argv))
+                return wd.Result(0, '[]\n', '')
+            return real(argv, timeout)
+        self.world.run = run
+
+    def test_the_count_goes_on_and_the_run_fails_closed(self):
+        dog = self.dog()
+        self.assertTrue(dog.check()['containersRead'])
+        self.elsewhere = True
+        for minutes in range(1, 5):
+            self.world.advance(60)
+            record = dog.check()
+            self.assertEqual((record['action'], record['containersRead'], len(record['running'])), ('error', False, 1))
+            self.assertAlmostEqual(record['totalUsd'], 10 * minutes / 60, places=3)
+            self.assertIn('gone from the list at once', record['errors'][-1]['error'])
+        self.assertEqual(self.world.stop_calls(), [])
+        self.assertEqual(dog.watch(), wd.EXIT_FAIL_CLOSED)
+        self.assertIn(SERVE, self.world.stop_calls())
+        self.assertEqual(self.world.containers, {})
+
+    def test_a_stop_is_never_confirmed_by_such_a_list(self):
+        dog = self.dog(stopAtUtc=wd.iso(T0 + timedelta(minutes=10)))
+        dog.check()
+        self.world.advance(600)
+        self.elsewhere = True
+        self.assertEqual(dog.watch(), wd.EXIT_DEADLINE)
+        self.assertIn(SERVE, self.world.stop_calls())
+        self.assertEqual(self.world.containers, {}, 'confirmed only once the app was really stopped')
+
+    def test_nothing_deployed_and_finished_runs_stay_normal(self):
+        self.world.apps.clear()
+        self.world.containers.clear()
+        dog = self.dog()
+        self.assertEqual(dog.check()['errors'], [])              # nothing deployed yet
+        self.world.app(BENCH_A, 'bench-run', 'ephemeral')
+        self.world.container(C2, BENCH_A, T0)
+        self.world.advance(30)
+        dog.check()
+        self.world.apps[BENCH_A]['state'] = 'stopped'            # it ends: first listed as stopped, later not at all
+        self.world.containers.clear()
+        self.world.advance(30)
+        self.assertEqual(dog.check()['errors'], [])
+        self.world.apps.clear()
+        self.world.advance(30)
+        record = dog.check()
+        self.assertEqual((record['errors'], record['containersRead'], record['action']), ([], True, 'none'))
+
+    def test_a_stop_reaches_an_app_that_left_the_list(self):
+        self.world.app(BENCH_A, 'bench-run', 'ephemeral')
+        dog = self.dog()
+        dog.check()
+        hidden, real = {BENCH_A}, self.world.run
+
+        def run(argv, timeout):
+            result = real(argv, timeout)
+            if argv[1:3] == ['app', 'list']:
+                return wd.Result(0, json.dumps([row for row in json.loads(result.stdout) if row['app_id'] not in hidden]), '')
+            return result
+        self.world.run = run
+        self.world.advance(30)
+        dog.check()
+        self.assertEqual(dog.state['apps'][BENCH_A]['state'], 'unlisted')
+        self.assertTrue(dog.stop_all('limit')['confirmed'])
+        self.assertEqual(sorted(self.world.stop_calls()), sorted([SERVE, BENCH_A]))
+        self.assertEqual(self.world.apps[BENCH_A]['state'], 'stopped')
+
+    def test_the_profile_of_the_start_stays_for_every_call(self):
+        self.world.sleep_hook = lambda seconds: (_ for _ in ()).throw(KeyboardInterrupt())
+        self.assertEqual(wd.main(['--config', str(self.config())], ops=self.world), wd.EXIT_OK)
+        self.assertEqual(self.world.profile, 'fixture')
+        ops = wd.SystemOps()
+        ops.pin_profile('paid-workspace')
+        show = [sys.executable, '-c', 'import os; print(os.environ.get("MODAL_PROFILE"))']
+        self.assertEqual(ops.run(show, 30).stdout.strip(), 'paid-workspace')
 
 
 class FailClosed(Base):
@@ -1598,6 +1705,29 @@ class Once(Base):
         self.assertFalse(self.world.out_lines[-1]['containersRead'])
         self.assertEqual(len(self.world.modal_calls('billing report')), 3, '--once always asks for the bill')
 
+    def test_once_keeps_the_stop_a_watchdog_saved_meanwhile(self):
+        # `confirmed: false` in the last stop means "start nothing paid": a check beside the watchdog must not erase it.
+        self.world.app(SERVE, SERVE_NAME)
+        self.world.container(C1, SERVE, T0)
+        path = self.config()
+        watching, real, done = self.dog(), self.world.run, []
+
+        def run(argv, timeout):
+            if argv[1:3] == ['billing', 'report'] and not done:
+                done.append(True)
+                watching.state['stops'].append({'at': wd.iso(T0), 'reason': 'limit', 'confirmed': False,
+                                                'remaining': [SERVE], 'remainingCommands': []})
+                watching.save()
+            return real(argv, timeout)
+        self.world.run = run
+        self.assertEqual(wd.main(['--config', str(path), '--once'], ops=self.world), wd.EXIT_OK)
+        self.assertEqual(done, [True])
+        state = json.loads((self.tmp / 'state.json').read_text(encoding='utf-8'))
+        self.assertEqual([stop['confirmed'] for stop in state['stops']], [False])
+        self.assertEqual(wd.main(['--config', str(path), '--once'], ops=self.world), wd.EXIT_OK)
+        state = json.loads((self.tmp / 'state.json').read_text(encoding='utf-8'))
+        self.assertEqual((len(state['stops']), list(state['containers'])), (1, [C1]), 'alone it updates the state')
+
     def test_ctrl_c_saves_and_exits_cleanly(self):
         self.world.app(SERVE, SERVE_NAME)
         self.world.container(C1, SERVE, T0)
@@ -1621,6 +1751,38 @@ class Redaction(unittest.TestCase):
         for secret in ('ak-1234567890abcdef', 'as-abcdefghijk1234', 'abc.def', 'sk-live-zzz', 'x' * 40, 'qwerty'):
             self.assertNotIn(secret, masked)
         self.assertLessEqual(len(wd.redact('word ' * 500)), wd.MAX_ERROR_CHARS + 3)
+
+
+class NobodyReads(Base):
+    def test_closed_pipes_never_end_the_watchdog_or_hide_its_exit_code(self):
+        # The program that started the watchdog has ended: every line it prints fails. It used to end with code 120 at
+        # the first warning or failed call, with the paid app still running.
+        fake = self.tmp / 'fake_modal.py'
+        fake.write_text('import json, os, sys\n'
+                        'here, call = os.path.dirname(os.path.abspath(__file__)), sys.argv[1:3]\n'
+                        'stopped = os.path.exists(os.path.join(here, "stopped"))\n'
+                        f'app = dict(app_id={SERVE!r}, app_name={SERVE_NAME!r})\n'
+                        'if call == ["profile", "current"]: print("fixture")\n'
+                        'elif call == ["app", "stop"]: open(os.path.join(here, "stopped"), "w").close()\n'
+                        'elif call == ["container", "list"]:\n'
+                        f'    print(json.dumps([] if stopped else [dict(app, container_id={C1!r}, start_time="Pending")]))\n'
+                        'elif call == ["app", "list"]:\n'
+                        '    print(json.dumps([dict(app_id=app["app_id"], description=app["app_name"], tasks="1",\n'
+                        '                           state="stopped" if stopped else "deployed")]))\n'
+                        'else: sys.exit("no billing today")\n', encoding='utf-8')
+        path = self.config(stopAtUtc=wd.iso(datetime.now(UTC) - timedelta(seconds=1)),
+                           since=wd.iso(datetime.now(UTC) - timedelta(hours=2)),
+                           modalCommand=[sys.executable, '-B', str(fake)])
+        process = subprocess.Popen([sys.executable, '-B', str(HERE / 'watchdog.py'), '--config', str(path)],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process.stdout.close()
+        process.stderr.close()
+        try:
+            self.assertEqual(process.wait(90), wd.EXIT_DEADLINE)
+        finally:
+            process.kill()
+        self.assertTrue((self.tmp / 'stopped').exists(), 'the app was stopped')
+        self.assertTrue(self.stops()[-1]['stop']['confirmed'])
 
 
 class RealCommands(unittest.TestCase):

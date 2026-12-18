@@ -97,6 +97,7 @@ SETTINGS.update({
     'p1-mtp1-fp16nosr-sync': dict(args=_without(P1_DEPLOYED, singles=('--async-scheduling', '--enable-mamba-cache-stochastic-rounding'),
                                                 pairs=('--mamba-cache-philox-rounds',)), env=P1_ENV),
 })
+READY_MINUTES = 27   # how long vLLM may take to load (Bench.client_start's own default)
 # <prefix>-<profile> of a P1 deployment (factory-selfhost deploy --prefix p1 --profile qwen4).
 P1_APP_PREFIX = 'p1-qwen4'
 REPO = HERE.parents[1]
@@ -177,10 +178,14 @@ def main():
     with qb.app.run():
         bench = qb.Bench()
         log(f'{a.name}: starting vLLM ({a.setting}) and the client')
-        started = bench.client_start.remote(a.name, cfg['args'], cfg.get('env', {}), files, argv, weights=weights)
-        log(f'{a.name}: {json.dumps(started)[:600]}')
+        # This call answers only once vLLM is up, and no budget check runs meanwhile: the budget bounds the wait itself.
+        started = bench.client_start.remote(a.name, cfg['args'], cfg.get('env', {}), files, argv, weights=weights,
+                                            ready_minutes=min(READY_MINUTES, budget_usd / USD_PER_HOUR * 60))
+        cost = log(f'{a.name}: {json.dumps(started)[:600]}')
         polled = {}
-        if started.get('client') == 'running':
+        if started.get('client') == 'running' and cost > budget_usd:
+            log('budget reached: stopping')
+        elif started.get('client') == 'running':
             seen = 0
             while True:
                 time.sleep(60)

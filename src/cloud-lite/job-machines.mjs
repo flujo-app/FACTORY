@@ -5,7 +5,7 @@
 // never leaves a machine nobody knows about. Generic on purpose: the app pattern is required and has no default.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, createReadStream, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { redact, secret } from './protocol.mjs';
 import { replaceFile } from './replace-file.mjs';
@@ -24,6 +24,10 @@ const OUTPUT_CAP = 1024 * 1024;
 const SWEEP_GRACE_MS = 600_000;
 const SETTLE_MS = 30_000;
 const POLL_MS = 2000;
+// A create call waits at most 300 s for Fly's answer: until then (and a little longer) its machine may still appear.
+const CREATE_OPEN_MS = 330_000;
+// How far this computer's clock may be ahead of Fly's when a machine is matched to the create that asked for it.
+const CLOCK_SKEW_MS = 120_000;
 const AUTH_WINDOW_MS = 60_000;
 const GONE_STATES = new Set(['destroyed', 'pending_destroy']);
 const APP = /^[a-z][a-z0-9-]{2,62}$/;
@@ -220,7 +224,12 @@ export function runCaptured(command, args, { env = process.env, input, timeoutMs
     child.stdout.on('data', chunk => { outBytes = keep(out, chunk, outBytes); });
     child.stderr.on('data', chunk => { errBytes = keep(err, chunk, errBytes); });
     child.stdin.on('error', () => {});
-    const timer = setTimeout(() => { timedOut = true; child.kill(); }, timeoutMs);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+      // A program it started may hold the output open: without this, `close` would wait for that one too.
+      child.stdout.destroy(); child.stderr.destroy();
+    }, timeoutMs);
     child.once('error', error => {
       clearTimeout(timer);
       if (settled) return;
@@ -293,8 +302,13 @@ class Journal {
   }
   append(kind, body, at) {
     const entry = { schema: JOB_MACHINES_SCHEMA, at, kind, ...body };
-    const fd = openSync(this.path, 'a', 0o600);
-    try { writeSync(fd, `${JSON.stringify(entry)}\n`); fsyncSync(fd); } finally { closeSync(fd); }
+    const fd = openSync(this.path, 'a+', 0o600);
+    try {
+      // A line cut off by a crash has no line end: without one here it would swallow this entry too.
+      const last = Buffer.alloc(1), { size } = fstatSync(fd);
+      const cut = size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 10;
+      writeSync(fd, `${cut ? '\n' : ''}${JSON.stringify(entry)}\n`); fsyncSync(fd);
+    } finally { closeSync(fd); }
     this.apply(entry);
     return entry;
   }
@@ -334,7 +348,9 @@ class FlyProvider {
     const text = `${detail} ${response.text}`;
     if (LIMIT_TEXT.test(text)) return new JobMachinesError('JOB_MACHINES_LIMIT', `Fly refused the ${what}: the organization reached its machine limit${detail ? ` (${detail})` : ''}.`, { status: response.status, definite: true });
     if (CAPACITY_TEXT.test(text)) return new JobMachinesError('JOB_MACHINES_CAPACITY', `Fly has no room for the ${what} in this region${detail ? ` (${detail})` : ''}.`, { status: response.status, definite: true });
-    if (response.status >= 400 && response.status < 500) return new JobMachinesError('JOB_MACHINES_REFUSED', `Fly refused the ${what} (HTTP ${response.status}${detail ? `: ${detail}` : ''}).`, { status: response.status, definite: true });
+    // A time-out or a conflict (the name is taken, perhaps by this very call) does not say that nothing was made.
+    const unclear = response.status === 408 || response.status === 409;
+    if (response.status >= 400 && response.status < 500 && !unclear) return new JobMachinesError('JOB_MACHINES_REFUSED', `Fly refused the ${what} (HTTP ${response.status}${detail ? `: ${detail}` : ''}).`, { status: response.status, definite: true });
     return new JobMachinesError('JOB_MACHINES_UNREACHABLE', `Fly answered HTTP ${response.status} to the ${what}${detail ? ` (${detail})` : ''}.`, { status: response.status });
   }
   unexpected(response, what) { return new JobMachinesError('JOB_MACHINES_UNREACHABLE', `Fly answered HTTP ${response.status} to ${what}.`, { status: response.status }); }
@@ -387,6 +403,12 @@ class FlyProvider {
     const response = await this.owner.api('GET', '/machines');
     if (response.status !== 200 || !Array.isArray(response.json)) throw this.unexpected(response, 'the machine list');
     return response.json.map(normalizeFlyMachine);
+  }
+  /** Machines that are already deleted (Fly keeps them in this list), with `goneAt`: the last time Fly changed them. */
+  async listDeletedMachines() {
+    const response = await this.owner.api('GET', '/machines?include_deleted=true');
+    if (response.status !== 200 || !Array.isArray(response.json)) throw this.unexpected(response, 'the list of deleted machines');
+    return response.json.map(raw => ({ ...normalizeFlyMachine(raw), goneAt: raw.updated_at ?? null })).filter(m => !notGone(m));
   }
   async listVolumes() {
     const response = await this.owner.api('GET', '/volumes');
@@ -520,7 +542,7 @@ const PROVIDER_METHODS = ['appExists', 'createApp', 'createVolume', 'createMachi
  *
  * `plan` is a full plan (see validateJobMachinePlan) to create machines, or just `{ app, appPattern, org?, runId? }`
  * to list, sweep, meter and stop. `backend` is 'fly', 'docker', or an object with the methods in PROVIDER_METHODS
- * (the same shapes the built-in backends use; for tests and fakes). `flyRunner` and `dockerRunner` replace the
+ * (the same shapes the built-in backends use; for tests and fakes), and optionally `listDeletedMachines`. `flyRunner` and `dockerRunner` replace the
  * built-in runners: `(args, { input, timeoutMs, env }) => { exitCode, stdout, stderr }`.
  */
 export class FlyJobMachines {
@@ -556,6 +578,9 @@ export class FlyJobMachines {
     } else throw new TypeError(`backend is 'fly', 'docker' or an object with ${PROVIDER_METHODS.join(', ')}.`);
     this.active = new Set();
     this.createChain = Promise.resolve();
+    this.creating = 0;    // creates asked for and not over yet
+    this.stopping = 0;    // stopAll calls under way: no create starts
+    this.stopCount = 0;   // a create asked for before a stopAll does not start after it either
     this.lastCreateAt = -Infinity;
     this.token = null;
     this.tokenRead = null;
@@ -738,6 +763,15 @@ export class FlyJobMachines {
       }
     }
     const liveVolumes = volumes.filter(notGone);
+    // A volume seen here for the first time without a machine: the machine that used it last may have ended just now.
+    let deleted = null;
+    const unusedSince = async v => {
+      const created = Date.parse(v.createdAt ?? '');
+      if (!Number.isFinite(created)) return iso(at);
+      if (!this.provider.listDeletedMachines) return v.createdAt;
+      try { deleted ??= await this.provider.listDeletedMachines(); } catch { return iso(at); }
+      return iso(Math.max(created, ...deleted.filter(m => m.volumeId === v.id).map(m => Date.parse(m.goneAt ?? '') || at)));
+    };
     for (const v of liveVolumes) {
       if (markedBefore(this.journal.volumes.get(v.id))) this.journal.append('seen-again', { resource: 'volume', id: v.id }, iso(at));
       if (!this.journal.volumes.has(v.id)) {
@@ -748,7 +782,7 @@ export class FlyJobMachines {
       const before = this.journal.volumeStates.get(v.id);
       const attached = v.attachedMachineId ?? null;
       if (!before || before.attachedMachineId !== attached) {
-        const since = before || attached ? iso(at) : v.createdAt ?? iso(at);
+        const since = before || attached ? iso(at) : await unusedSince(v);
         this.journal.append('volume-state', { id: v.id, attachedMachineId: attached, since }, iso(at));
       }
     }
@@ -811,11 +845,18 @@ export class FlyJobMachines {
         }
       } else if (key.endsWith('.machine')) {
         const job = key.slice(0, -'.machine'.length);
-        const found = inventory.machines.filter(m => m.name === entry.name && m.run === this.journalRun && notGone(m))
-          .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+        const newestFirst = (a, b) => String(b.createdAt).localeCompare(String(a.createdAt));
+        let found = inventory.machines.filter(m => m.name === entry.name && m.run === this.journalRun && notGone(m)).sort(newestFirst);
+        if (!found.length) {
+          // The machine may have run and ended already (auto_destroy): it cost money, and its job must not run twice.
+          const since = Date.parse(entry.requestedAt ?? '') - CLOCK_SKEW_MS;
+          const ended = this.provider.listDeletedMachines ? await this.provider.listDeletedMachines() : inventory.machines.filter(m => !notGone(m));
+          found = ended.filter(m => m.name === entry.name && m.run === this.journalRun && Date.parse(m.createdAt ?? '') >= since)
+            .map(m => ({ ...m, goneAt: m.goneAt ?? this.now() })).sort(newestFirst);
+        }
         for (const m of found) {
           this.journal.append('machine', { id: m.id, record: { name: m.name, run: m.run, job, region: m.region, guest: m.guest, requestedAt: entry.requestedAt,
-            createdAt: m.createdAt, hardDeadline: m.deadline, volumeId: m.volumeId } }, this.now());
+            createdAt: m.createdAt, hardDeadline: m.deadline, volumeId: m.volumeId, goneAt: m.goneAt } }, this.now());
         }
         if (found.length) {
           const m = found[0];
@@ -879,7 +920,13 @@ export class FlyJobMachines {
   async create(jobId, options = {}) {
     if (!isObject(options)) throw new TypeError('create options are an object.');
     const { machineName, volumeName } = this.checkJobOptions(jobId, options);
+    const stopCount = this.stopCount;
+    const goOn = () => {
+      if (this.stopping || this.stopCount !== stopCount) throw new JobMachinesError('JOB_MACHINES_REFUSED', `Job ${jobId} was not started: stop-all ended the creates of this run.`, { definite: true });
+    };
+    goOn();
     const run = async () => {
+      goOn();
       this.checkUnique(jobId, machineName, volumeName);
       await this.reconcile();
       const done = this.journal.intents.get(`${jobId}.machine`);
@@ -898,6 +945,7 @@ export class FlyJobMachines {
           else if (existing) await this.releaseVolume(jobId, existing, 'region-change');
           if (!volume) {
             await this.createGap();
+            goOn();
             const requestedAt = this.now();
             try {
               volume = await this.intent(`${jobId}.volume`, { name: volumeName, region, requestedAt }, async () => {
@@ -914,6 +962,7 @@ export class FlyJobMachines {
           }
         }
         await this.createGap();
+        goOn();
         const requestedMs = this.clock();
         const requestedAt = iso(requestedMs);
         const hardDeadline = iso(requestedMs + plan.hardLifetimeS * 1000);
@@ -950,7 +999,8 @@ export class FlyJobMachines {
       }
       throw new JobMachinesError('JOB_MACHINES_CAPACITY', `No region had room for job ${jobId} (tried ${order.join(', ')}).`, { definite: true });
     };
-    const next = this.createChain.then(run, run);
+    this.creating++;
+    const next = this.createChain.then(run, run).finally(() => { this.creating--; });
     this.createChain = next.catch(() => {});
     return next;
   }
@@ -1187,20 +1237,47 @@ export class FlyJobMachines {
   }
 
   /**
+   * The creates in the journal whose outcome is open and whose machine or volume may still appear: no answer yet,
+   * or an unclear one, less than CREATE_OPEN_MS after the request. The file is read again: the run that owns it
+   * may be another process.
+   */
+  openCreates(all) {
+    if (!all && this.plan.runId && this.plan.runId !== this.journalRun) return [];
+    const { intents, machines, volumes } = new Journal(this.directory);
+    return [...intents.values()].filter(entry => {
+      const asked = Date.parse(entry.requestedAt ?? '');
+      if (!/\.(?:volume|machine)$/.test(entry.key) || !['running', 'unknown'].includes(entry.state) || !(this.clock() - asked < CREATE_OPEN_MS)) return false;
+      // Already seen in a list (and from there deleted, or still among what is left): it cannot appear any more.
+      const known = entry.key.endsWith('.machine') ? machines : volumes;
+      return ![...known.values()].some(item => item.name === entry.name && item.region === entry.region && Date.parse(item.createdAt ?? '') >= asked - CLOCK_SKEW_MS);
+    }).map(entry => ({ key: entry.key, name: entry.name ?? null, requestedAt: entry.requestedAt }));
+  }
+
+  /**
    * Deletes every machine and volume of this run (or of the app with `all`, the default for a scope without a run).
-   * With `check`, deletes nothing. `ok` is true only when nothing is left.
+   * Creates of this object that wait in the queue are refused, and one under way is waited for and deleted too.
+   * With `check`, deletes nothing. `ok` is true only when nothing is left and no create is open any more.
    */
   async stopAll({ all = !this.plan.runId, check = false, timeoutS = 240 } = {}) {
     if (!isInt(timeoutS, 10, 3600)) throw new TypeError('timeoutS is a whole number of seconds from 10 to 3600.');
     const started = this.clock(), end = started + timeoutS * 1000;
-    const left = scope => ({ machines: scope.machines.map(m => m.id), volumes: scope.volumes.map(v => v.id) });
+    if (check) return this.stopReport({ check: true }, this.scoped(await this.inventory(), all), all);
+    this.stopping++;
+    this.stopCount++;
+    try { return await this.stopEverything(all, end); } finally { this.stopping--; }
+  }
+
+  stopReport(body, scope, all) {
+    const openCreates = this.openCreates(all);
+    const report = { ...body, scope: all || !this.plan.runId ? 'all' : 'run', left: { machines: scope.machines.map(m => m.id), volumes: scope.volumes.map(v => v.id) },
+      openCreates, ok: !scope.machines.length && !scope.volumes.length && !openCreates.length };
+    this.emit('stop-all', { check: report.check, ok: report.ok, machines: report.left.machines.length, volumes: report.left.volumes.length, openCreates: openCreates.length });
+    return report;
+  }
+
+  async stopEverything(all, end) {
     let inventory = await this.inventory();
     let scope = this.scoped(inventory, all);
-    if (check) {
-      const report = { check: true, scope: all || !this.plan.runId ? 'all' : 'run', left: left(scope), ok: !scope.machines.length && !scope.volumes.length };
-      this.emit('stop-all', { check: true, ok: report.ok, machines: report.left.machines.length, volumes: report.left.volumes.length });
-      return report;
-    }
     const inScope = m => all || !this.plan.runId || m.run === this.plan.runId;
     // Exited local containers count as destroyed, but are still removed.
     const targets = [...scope.machines, ...inventory.machines.filter(m => m.lingering && inScope(m))];
@@ -1210,20 +1287,26 @@ export class FlyJobMachines {
       await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, async () => { while (queue.length) await work(queue.shift()); }));
     };
     const secondsLeft = () => Math.max(10, Math.ceil((end - this.clock()) / 1000));
-    await eachLimit(targets, 4, async m => {
+    const destroyMachines = items => eachLimit(items, 4, async m => {
       try { destroyed.push({ id: m.id, ...(await this.destroyMachine(m.id, { timeoutS: secondsLeft() })) }); }
       catch (error) { errors.push({ id: m.id, code: error?.code ?? null, message: redactText(error?.message ?? '', this.secrets()) }); }
     });
+    await destroyMachines(targets);
+    // A create that was under way when the stop began makes its machine after the first list.
+    const late = this.creating > 0;
+    while (this.creating > 0 && this.clock() < end) await Promise.race([this.createChain, this.sleep(Math.min(POLL_MS, end - this.clock()))]);
     inventory = await this.inventory();
     scope = this.scoped(inventory, all);
+    if (late) {
+      const tried = new Set(targets.map(m => m.id));
+      await destroyMachines(scope.machines.filter(m => !tried.has(m.id)));
+      scope = this.scoped(await this.inventory(), all);
+    }
     await eachLimit(scope.volumes, 4, async v => {
       try { deleted.push({ id: v.id, ...(await this.deleteVolumeIntent(v.id, Math.max(end, this.clock() + 10_000))) }); }
       catch (error) { errors.push({ id: v.id, code: error?.code ?? null, message: redactText(error?.message ?? '', this.secrets()) }); }
     });
-    scope = this.scoped(await this.inventory(), all);
-    const report = { check: false, scope: all || !this.plan.runId ? 'all' : 'run', destroyed, deleted, errors, left: left(scope), ok: !scope.machines.length && !scope.volumes.length };
-    this.emit('stop-all', { check: false, ok: report.ok, machines: report.left.machines.length, volumes: report.left.volumes.length });
-    return report;
+    return this.stopReport({ check: false, destroyed, deleted, errors }, this.scoped(await this.inventory(), all), all);
   }
 
   async list({ all = false } = {}) {

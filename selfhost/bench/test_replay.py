@@ -151,11 +151,12 @@ class FakeVllm:
     """Streams chat completions as chunked server-sent events, picks the answer from the last message
     (`say-...` keywords), serves /metrics and /v1/models, and records what it saw."""
 
-    def __init__(self, delay=0.01, drop_acceptance_after=None, host='127.0.0.1', prefix='', echo=False):
+    def __init__(self, delay=0.01, drop_acceptance_after=None, host='127.0.0.1', prefix='', echo=False, batch_delay=0):
         # prefix: the path the fake serves under (a remote endpoint behind a path). echo: the fake writes the
         # Host header, the path and the Authorization header it got into its error bodies and model list, the
         # way a careless proxy might, so a test can see that the client never passes them on.
         self.delay, self.drop_after, self.prefix, self.echo = delay, drop_acceptance_after, prefix, echo
+        self.batch_delay = batch_delay
         self.lock = threading.Lock()
         self.bodies, self.spans, self.paths, self.auth = [], [], [], []
         self.active = self.max_active = self.metrics_calls = self.connections = 0
@@ -254,6 +255,7 @@ class FakeVllm:
     def answer(self, handler, body, seen=''):
         last = body['messages'][-1].get('content') or ''
         if not body.get('stream'):
+            time.sleep(self.batch_delay)
             return handler.plain(200, json.dumps({
                 'id': 'b', 'object': 'chat.completion', 'model': MODEL,
                 'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'A'}, 'finish_reason': 'length',
@@ -493,6 +495,32 @@ class Client(ClientFiles):
         self.assertEqual(result['state'], 'deadline')
         self.assertLess(result['counts']['done'], 500)
 
+    def test_the_deadline_also_ends_the_batch(self):
+        # A batch used to run to its end however long it took: --max-minutes only held for the replay.
+        items = [dict(self.batch[0], id=f'pair-{i}') for i in range(200)]
+        (self.dir / 'long.b64').write_bytes(packed(items))
+        fake = self.fake(batch_delay=0.1)
+        for when, requests in (('before', '500'), ('after', '1')):
+            with self.subTest(when=when):
+                done, result = self.run_client(fake.url, '--requests', requests, '--concurrency', '2', '--max-minutes', '0.03',
+                                               '--drain-minutes', '0.01', '--metrics-every-s', '0.1', '--batch-when', when,
+                                               '--batch-gz-b64', str(self.dir / 'long.b64'))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(result['state'], 'deadline')
+                batch = result['batch']
+                self.assertGreater(batch['ok'], 0)
+                self.assertLess(batch['ok'], 100)
+                self.assertLess(batch['seconds'], 8)
+                self.assertEqual(len(batch['responses']), 200, 'every item has an entry')
+                self.assertEqual(batch['responses'][-1]['error']['kind'], 'not_sent')
+        # A batch call that hangs is cut off after the drain time.
+        stuck = self.fake(batch_delay=20)
+        done, result = self.run_client(stuck.url, '--requests', '5', '--concurrency', '2', '--max-minutes', '0.02',
+                                       '--drain-minutes', '0.02', '--metrics-every-s', '0.1',
+                                       '--batch-gz-b64', str(self.dir / 'batch.b64'))
+        self.assertEqual((done.returncode, result['state'], result['batch']['ok']), (0, 'deadline', 0))
+        self.assertLess(result['batch']['seconds'], 15)
+
     def test_inputs(self):
         done, result = self.run_client('http://127.0.0.1:9', '--check-inputs', '--batch-gz-b64', str(self.dir / 'batch.b64'))
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -668,6 +696,7 @@ class Settings(unittest.TestCase):
                 mock.patch('builtins.print', lambda *a, **k: printed.append(' '.join(map(str, a)))):
             agents = self.fresh('agents', mock.MagicMock())
             agents.qb.Bench.return_value.client_start.remote.return_value = {'name': 'x', 'started': {'ok': False}}
+            agents.qb.Bench.return_value.client_poll.remote.return_value = {'state': 'exited 0'}
             try:
                 agents.main()
             except SystemExit as refused:
@@ -732,6 +761,40 @@ class Settings(unittest.TestCase):
             self.assert_refused_before_paying(
                 self.run_agents(tmp, 'p1-mtp1-fp16', ['--budget-usd', '9', '--out', tmp / 'file' / 'out'],
                                 app='p1-qwen4-bench-test'), '--out')
+
+    def test_the_budget_bounds_the_wait_for_vllm(self):
+        # The start call answers only once vLLM is up (up to 27 minutes, about 5 USD), and the budget was first looked
+        # at a minute after that.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            for budget, minutes in (('1', 60 / 10.77), ('9', 27)):
+                _, _, agents = self.run_agents(tmp, 'p1-mtp1-fp16', ['--budget-usd', budget, '--out', tmp / 'out'],
+                                               app='p1-qwen4-bench-test')
+                given = agents.qb.Bench.return_value.client_start.remote.call_args.kwargs['ready_minutes']
+                self.assertAlmostEqual(given, minutes, delta=0.3)
+
+    def test_a_budget_spent_before_the_client_runs_stops_at_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            clock = [0.0]
+
+            def started(*_args, **_kwargs):
+                clock[0] += 3600.0
+                return {'name': 'x', 'client': 'running'}
+            real = self.fresh
+
+            def fresh(name, fake):
+                agents = real(name, fake)
+                agents.qb.Bench.return_value.client_start.remote.side_effect = started
+                return agents
+            with mock.patch.object(self, 'fresh', fresh), mock.patch('time.monotonic', lambda: clock[0]), \
+                    mock.patch('time.sleep', lambda s: clock.__setitem__(0, clock[0] + s)):
+                # A client that runs on for ever: only the budget can end this.
+                _, printed, agents = self.run_agents(tmp, 'p1-mtp1-fp16', ['--budget-usd', '2', '--out', tmp / 'out'],
+                                                     app='p1-qwen4-bench-test')
+            self.assertFalse(agents.qb.Bench.return_value.client_poll.remote.called)
+            self.assertTrue(agents.qb.Bench.return_value.stop.remote.called)
+            self.assertIn('budget reached', ' '.join(printed))
 
     def test_agents_sends_extra_files(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules), \

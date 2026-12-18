@@ -175,6 +175,81 @@ test('an uncertain deployment is kept for reconciliation and never replayed', as
   assert.equal(retired.phase, 'retired', 'a never-created app counts as stopped; secret and volumes are deleted and checked');
 });
 
+// Answer some Modal CLI calls differently: `reply(cli)` returns a result, or undefined for the fake account's own.
+function override(f, reply) {
+  const real = f.model.commandRunner;
+  f.model.commandRunner = async (command, args, options) => reply(args.slice(args.indexOf('modal') + 1), options) ?? real(command, args, options);
+}
+
+test('a deployed app missing from the list is off only when the stop worked or Modal says there is no such app', async () => {
+  const rows = { empty: [], renamed: [{ Name: 'x', State: 'deployed' }] };
+  for (const [name, list] of Object.entries(rows)) for (const action of ['stop', 'retire']) {
+    const f = fixture();
+    await f.model.deploy();
+    override(f, cli => cli[0] === 'app' ? cli[1] === 'stop' ? { code: 1, stdout: '', stderr: 'Could not connect' } : { code: 0, stdout: JSON.stringify(list) } : undefined);
+    await assert.rejects(f.model[action](), error => error.outcome === 'unknown', `${action}, ${name} list`);
+    assert.equal(f.model.status().phase, 'unknown');
+    assert.equal(f.secrets.size, 1, 'nothing is deleted while the app may run');
+  }
+  // A list of secrets or volumes it does not understand is no proof either.
+  const f = fixture();
+  await f.model.deploy();
+  override(f, cli => cli[0] === 'volume' && cli[1] === 'list' ? { code: 0, stdout: JSON.stringify([{ Name: 'x' }]) } : undefined);
+  await assert.rejects(f.model.retire(), error => error.outcome === 'unknown');
+  // Stopped by hand long ago and no longer listed: Modal says so, in lines as wide as its terminal.
+  const gone = fixture();
+  await gone.model.deploy();
+  gone.apps.clear();
+  override(gone, cli => cli[1] === 'stop' ? { code: 1, stdout: '', stderr: `\u2502 No App with\n\u2502 name '${gone.appName()}' found in the 'main' environment.` } : undefined);
+  assert.equal((await gone.model.retire()).phase, 'retired');
+  // Stopped here before: a later retire needs no second proof.
+  const before = fixture();
+  await before.model.deploy();
+  assert.equal((await before.model.stop()).phase, 'stopped');
+  before.apps.clear();
+  assert.equal((await before.model.retire()).phase, 'retired');
+});
+
+test('stop and retire look in the Modal environment of the deployment', async () => {
+  for (const described of ['main', '', undefined]) {
+    const environment = { MODAL_ENVIRONMENT: 'main' };
+    const f = fixture({ modelOptions: {} });
+    f.model.environment = () => environment;
+    const real = f.model.commandRunner;
+    f.model.commandRunner = async (command, args, options) => {
+      const result = await real(command, args, options);
+      if (!options.input?.includes('"describe"') || described === undefined) return result;
+      return { code: 0, stdout: JSON.stringify({ ...JSON.parse(result.stdout.split('\n').at(-1)), environment: described }) };
+    };
+    await f.model.deploy();
+    environment.MODAL_ENVIRONMENT = 'dev';
+    f.calls.length = 0;
+    await f.model.stop(); await f.model.retire();
+    assert.ok(f.calls.length > 5);
+    assert.deepEqual([...new Set(f.calls.map(call => call.env.MODAL_ENVIRONMENT))], [described ?? 'main']);
+  }
+});
+
+test('an app Modal shows as disabled is stopped', async () => {
+  const f = fixture();
+  await f.model.deploy();
+  override(f, cli => cli[1] === 'stop' ? (f.apps.set(cli.at(-1), 'disabled'), { code: 1, stdout: '', stderr: 'App is already stopped.' }) : undefined);
+  assert.equal((await f.model.stop()).phase, 'stopped');
+  assert.equal((await f.model.retire()).phase, 'retired');
+});
+
+test('stop works after the process that deployed or retired the model ended in the middle', async () => {
+  for (const [left, after] of [['deploying', 'stopped'], ['retiring', 'retiring']]) {
+    const f = fixture();
+    await f.model.deploy();
+    f.model.record.phase = left;
+    assert.equal((await f.model.stop()).phase, after);
+    assert.equal(f.apps.get(f.appName()), 'stopped');
+    if (after === 'retiring') await assert.rejects(f.model.deploy(), /is retiring/, 'its secret may be gone');
+    assert.equal((await f.model.retire()).phase, 'retired');
+  }
+});
+
 test('a wrong model or a broken challenge never becomes ready', async () => {
   for (const completion of [(body, challenge) => ({ model: 'other-model', choices: [{ message: { role: 'assistant', content: challenge }, finish_reason: 'stop' }] }),
     () => ({ model: 'qwen3.8-27b', choices: [{ message: { role: 'assistant', content: 'something else' }, finish_reason: 'stop' }] }),
