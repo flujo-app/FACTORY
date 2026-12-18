@@ -38,12 +38,13 @@ export function modalFunctionsBackend(options) {
   if (!NAME.test(app ?? '') || !appPattern.test(app)) throw new TypeError(`App ${app} is not allowed by appPattern.`);
   if (!NAME.test(options.function ?? '')) throw new TypeError('function is required (the deployed Modal Function name).');
   const helper = options.helper ?? modalHelper(options);
+  let floor = null; // the warm floor set last; null until this process has set one
   const base = ['--app', app, '--function', options.function, ...(options.environment ? ['--environment', options.environment] : [])];
 
   async function observe() {
     const stats = await helper(['observe', ...base]);
     const replicas = Array.from({ length: stats.runners }, (_, i) => ({ id: `${app}/${options.function}#${i}`, state: 'ready', where: 'modal' }));
-    return { ...summarize(replicas), backlog: stats.backlog, runningInputs: stats.runningInputs };
+    return { ...summarize(replicas), warmFloor: floor, backlog: stats.backlog, runningInputs: stats.runningInputs };
   }
 
   return {
@@ -56,7 +57,8 @@ export function modalFunctionsBackend(options) {
       const args = ['scale', ...base, '--min', String(n)];
       if (options.scaledownS !== undefined) args.push('--scaledown', String(options.scaledownS));
       const applied = await helper(args);
-      return { ...(await observe()), warmFloor: n, settings: applied.settings };
+      floor = n;
+      return { ...(await observe()), settings: applied.settings };
     },
     async setCeiling(max) {
       if (!Number.isSafeInteger(max) || max < 1) throw new TypeError('A Modal ceiling is a whole number of at least 1 (zero would block).');
@@ -64,6 +66,7 @@ export function modalFunctionsBackend(options) {
     },
     async retire() {
       await helper(['scale', ...base, '--min', '0']);
+      floor = 0;
       return { removed: [], warmFloor: 0 };
     },
   };

@@ -326,3 +326,81 @@ test('a slot-specific failure does not starve healthy free slots while account r
   await pool.settle();
   assert.equal(healthySlot.status().phase, 'ready');
 });
+
+test('a start, stop or delete that an earlier process left half done is cleaned up, not counted as a starting pod for ever', async () => {
+  for (const left of ['prepared', 'deploying', 'retiring', 'unverified']) {
+    const model = fakeModel('pa');
+    let phase = left;
+    const status = model.status, forget = () => { phase = null; };
+    model.status = () => (phase ? { phase } : status());
+    for (const name of ['deploy', 'stop', 'retire']) { const call = model[name]; model[name] = async options => { forget(); return call.call(model, options); }; }
+    const pool = runpodModelsBackend({ models: [model] });
+    assert.deepEqual((await pool.observe()).replicas.map(r => [r.state, r.phase]), [['failed', 'unknown']], left);
+    // Wanted: the leftover is deleted first, then a fresh pod starts and serves.
+    const step = await reconcile({ burst: pool, policy: autoscalePolicy({ seatsPerReplica: 4, burstMax: 1 }), demand: { demand: 0, queued: 2 }, now: 0 });
+    assert.deepEqual(step.applied.started, ['r1'], left);
+    await pool.settle();
+    assert.deepEqual(model.calls.map(c => c[0]), ['retire', 'deploy'], left);
+    assert.equal((await pool.observe()).ready, 1, left);
+    // Not wanted: nothing paid is left running.
+    phase = left; model.calls.length = 0;
+    await pool.tidy(); await pool.settle();
+    assert.deepEqual(model.calls.map(c => c[0]), [left === 'unverified' ? 'stop' : 'retire'], left);
+  }
+  // A model its owner is changing right now is left alone.
+  const working = fakeModel('pb');
+  working.busy = true; working.status = () => ({ phase: 'deploying' });
+  const pool = runpodModelsBackend({ models: [working] });
+  assert.equal((await pool.observe()).starting, 1);
+  await pool.scaleTo(0); await pool.tidy();
+  assert.deepEqual(working.calls, []);
+});
+
+test('retire() tries every replica, says which one is left, and nothing starts meanwhile', async () => {
+  const models = ['pa', 'pb', 'pc'].map(name => fakeModel(name));
+  const pool = runpodModelsBackend({ models });
+  await pool.scaleTo(3); await pool.settle();
+  const retire = models[0].retire;
+  models[0].retire = async () => { assert.deepEqual((await pool.scaleTo(3)).started, []); throw new Error('uncertain outcome'); };
+  await assert.rejects(pool.retire(), error => /1 replica\(s\) could not be deleted.*r1: uncertain outcome/.test(error.message) && error.removed.join() === 'r2,r3');
+  assert.deepEqual(models.map(m => m.status().phase), ['ready', 'retired', 'retired']);
+  models[0].retire = retire;
+  assert.deepEqual(await pool.retire(), { removed: ['r1'] });
+});
+
+test('a pod that is being stopped is not capacity on its way', async () => {
+  const models = ['pa', 'pb', 'pc'].map(name => fakeModel(name));
+  const pool = runpodModelsBackend({ models });
+  await pool.scaleTo(2); await pool.settle();
+  let release;
+  models[1].stop = async function stop() { this.busy = true; await new Promise(resolve => { release = resolve; }); this.busy = false; this.idle(); };
+  await pool.scaleTo(1);
+  const seen = await pool.observe();
+  assert.deepEqual([seen.ready, seen.starting, seen.replicas[1].phase], [1, 0, 'stopping']);
+  const step = await reconcile({ burst: pool, policy: autoscalePolicy({ seatsPerReplica: 1, targetFill: 1, burstMax: 3 }), demand: { demand: 2 }, now: 0 });
+  assert.deepEqual(step.applied.started, ['r3'], 'a free slot starts at once instead of waiting for the stop');
+  release(); await pool.settle();
+});
+
+test('scale-down takes the idlest pod, and a busy one finishes its requests first', async () => {
+  const models = ['pa', 'pb'].map(name => fakeModel(name));
+  const pool = runpodModelsBackend({ models, keepStopped: 2 });
+  let load = { r1: 0, r2: 3 };
+  pool.useLoad(() => load);
+  await pool.scaleTo(2); await pool.settle();
+  assert.deepEqual((await pool.scaleTo(1)).stopped, ['r1'], 'r2 answers requests, r1 does not');
+  await pool.settle();
+  // r2 is not wanted either, but it is still answering: out of the front door, not stopped.
+  assert.deepEqual((await pool.scaleTo(0)).stopped, []);
+  let seen = await pool.observe();
+  assert.deepEqual([seen.ready, seen.replicas[1].leaving, seen.replicas[1].phase], [0, true, 'ready']);
+  assert.deepEqual(await pool.endpoints(), []);
+  // Wanted again before it was empty: it comes back with its warm cache, nothing new starts.
+  assert.deepEqual((await pool.scaleTo(1)).started, []);
+  assert.deepEqual((await pool.endpoints()).map(e => e.id), ['r2']);
+  await pool.scaleTo(0);
+  load = {};
+  seen = await pool.observe(); await pool.settle();
+  assert.equal(models[1].status().phase, 'stopped', 'stopped once its last request is done, without another scaleTo()');
+  assert.throws(() => pool.useLoad('r1'), TypeError);
+});

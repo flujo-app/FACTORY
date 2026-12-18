@@ -18,7 +18,7 @@ import { randomBytes } from 'node:crypto';
 import { replaceFile } from '../cloud-lite/replace-file.mjs';
 import { redact } from '../cloud-lite/protocol.mjs';
 import { validateModelProvider } from '../model-provider.mjs';
-import { createPinRegistry, startModelRouter } from '../model-router.mjs';
+import { DEFAULT_DOWN_MS, createPinRegistry, startModelRouter } from '../model-router.mjs';
 import { autoscalePolicy } from './autoscale.mjs';
 import { reconcile } from './pool.mjs';
 import { createSlowLane } from './slow-lane.mjs';
@@ -34,6 +34,10 @@ export const GPU_POOL_OPERATOR_DEFAULTS = Object.freeze({
   autoPin: true,
   tiers: Object.freeze({ default: Object.freeze({ rank: 0, heavyAt: 2_000_000 }) }),
 });
+
+// Requests that find no free seat wake the loop at once, but never more often than this: each step asks the provider.
+const WAKE_GAP_MS = 1000;
+const TASK_ID = /^[A-Za-z0-9._-]{1,128}$/;
 
 const iso = at => new Date(at).toISOString();
 const errorText = (error, secrets = []) => redact(String(error?.message ?? error), secrets).slice(0, 600);
@@ -78,6 +82,9 @@ export class GpuPoolOperator {
   #tickPromise = null;
   #wakeResolve = null;
   #wakePending = false;
+  #spacing = false;
+  #retiring = false;
+  #unwritten = null;
   #lastTidyAt = 0;
   #lastTargetIds = null;
   #lastBurstTarget = null;
@@ -167,7 +174,10 @@ export class GpuPoolOperator {
     const laneOptions = { capacity: 0, tiers, halfLifeS: halfLife, reserveForNormal, maxSlowWaitS };
     if (now) laneOptions.now = now;
     this.lane = createSlowLane(laneOptions);
-    this.registry = createPinRegistry({ gpus: [], allowEmpty: true });
+    // Nobody else watches these GPUs' health, so one that failed is tried again after a while.
+    this.registry = createPinRegistry({ gpus: [], allowEmpty: true, downMs: timeouts?.downMs ?? DEFAULT_DOWN_MS });
+    // A backend that stops replicas one by one can ask which of them still answer requests.
+    this.burst.useLoad?.(() => this.router?.inFlight() ?? null);
     this.router = null;
     this.url = null;
     this.autoscaleState = {};
@@ -213,19 +223,35 @@ export class GpuPoolOperator {
   note(type, text, body = {}) {
     const at = iso(this.clock());
     this.logger(`${at.slice(11, 19)}  ${text}`);
-    if (!this.paths) return;
-    appendFileSync(this.paths.feed, JSON.stringify({ at, type, text, ...body }) + '\n', { mode: 0o600 });
-    if (this.cfg.feedLines && statSync(this.paths.feed).size > this.cfg.feedLines * 400) {
-      const lines = readFileSync(this.paths.feed, 'utf8').split('\n').filter(Boolean);
-      if (lines.length > this.cfg.feedLines) {
-        writeFileSync(this.paths.feed, lines.slice(-Math.ceil(this.cfg.feedLines / 2)).join('\n') + '\n', { mode: 0o600 });
+    this.#write(() => {
+      appendFileSync(this.paths.feed, JSON.stringify({ at, type, text, ...body }) + '\n', { mode: 0o600 });
+      if (this.cfg.feedLines && statSync(this.paths.feed).size > this.cfg.feedLines * 400) {
+        const lines = readFileSync(this.paths.feed, 'utf8').split('\n').filter(Boolean);
+        if (lines.length > this.cfg.feedLines) {
+          writeFileSync(this.paths.feed, lines.slice(-Math.ceil(this.cfg.feedLines / 2)).join('\n') + '\n', { mode: 0o600 });
+        }
       }
+    });
+  }
+
+  // The files only report; a full disk or a locked file must not end the loop that stops paid GPUs.
+  #write(action) {
+    if (!this.paths) return;
+    try {
+      mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+      action();
+      this.#unwritten = null;
+    } catch (error) {
+      const text = `State files could not be written: ${errorText(error, this.#secrets)}`;
+      if (this.#unwritten !== text) this.logger(`${iso(this.clock()).slice(11, 19)}  ${text}`);
+      this.#unwritten = text;
     }
   }
 
-  /** Wake the run() loop early (called automatically when a queued request arrives at the router). */
+  /** Wake the run() loop early (called automatically when a request has to wait at the router). */
   wake() {
     this.#wakePending = true;
+    if (this.#spacing && !this.#stopped) return;
     const resolve = this.#wakeResolve;
     if (resolve) { this.#wakeResolve = null; resolve(); }
   }
@@ -248,7 +274,7 @@ export class GpuPoolOperator {
       allowPlainRoutes: this.cfg.allowPlainRoutes,
       onUsage: this.cfg.onUsage,
       onDemand: demand => {
-        this.wake();
+        if (demand.queued + demand.slowQueued > 0) this.wake();
         if (this.cfg.onDemand) return this.cfg.onDemand(demand);
       },
     };
@@ -259,23 +285,42 @@ export class GpuPoolOperator {
     return { url: this.url, clientKey: this.clientKey };
   }
 
-  async #resolveEndpoints() {
+  /**
+   * Where requests go now and how many seats that is. A part that lists its own addresses (`endpoints()`) counts by
+   * address; a part that does not (a fixed machine, Modal) is reached at `staticEndpoints` and counts by replicas.
+   */
+  async #resolveEndpoints({ observed, decision }, demand) {
+    const perReplica = this.policy.seatsPerReplica;
     const dynamicBurst = typeof this.burst.endpoints === 'function';
     const dynamicBase = typeof this.baseline?.endpoints === 'function';
+    const fixed = this.staticEndpoints ?? [];
+    const baseReady = observed.baseline?.ready ?? this.policy.baseline;
+    const totalDemand = demand.demand + demand.queued + demand.slowDemand + demand.slowQueued;
+    const burstReady = this.burst.servesOnDemand
+      ? Math.max(observed.burst.ready, decision.burst, totalDemand > 0 && this.policy.burstMax > 0 ? 1 : 0)
+      : observed.burst.ready;
     if (!dynamicBurst && !dynamicBase) {
-      return { dynamic: false, endpoints: this.staticEndpoints ?? [] };
+      return { endpoints: fixed, seats: fixed.length > 0 || !this.routerEnabled ? (baseReady + burstReady) * perReplica : 0 };
     }
     const list = [];
+    let replicas = 0;
     if (dynamicBase) {
       for (const ep of (await this.baseline.endpoints()) ?? []) list.push(normalizeEndpoint(ep, 'base-'));
+      replicas += list.length;
+    } else if (fixed.length && baseReady > 0) {
+      list.push(...fixed.map(ep => ({ ...ep, id: `base-${ep.id}` })));
+      replicas += baseReady;
     }
     if (dynamicBurst) {
-      for (const ep of (await this.burst.endpoints()) ?? []) list.push(normalizeEndpoint(ep));
+      const own = (await this.burst.endpoints()) ?? [];
+      list.push(...own.map(ep => normalizeEndpoint(ep)));
+      replicas += own.length;
+    } else if (fixed.length && (this.burst.servesOnDemand || burstReady > 0)) {
+      list.push(...fixed);
+      replicas += burstReady;
     }
-    const secrets = [...this.clientKeys];
-    for (const ep of list) if (ep.key) secrets.push(ep.key);
-    this.#secrets = secrets;
-    return { dynamic: true, endpoints: list };
+    this.#secrets = [...this.clientKeys, ...fixed, ...list].map(item => (typeof item === 'string' ? item : item.key)).filter(Boolean);
+    return { endpoints: list, seats: replicas * perReplica };
   }
 
   #applyTargetsAndCapacity(endpoints, seats) {
@@ -301,6 +346,7 @@ export class GpuPoolOperator {
       this.#wakePending = true;
       return this.#tickPromise;
     }
+    if (this.#retiring) return this.lastStatus;
     this.#tickPromise = this.#doTick().finally(() => { this.#tickPromise = null; });
     return this.#tickPromise;
   }
@@ -343,33 +389,16 @@ export class GpuPoolOperator {
       catch (error) { problems.push(`Tidy failed: ${errorText(error, this.#secrets)}`); }
     }
 
-    let endpoints = this.targets;
-    let dynamicEndpoints = typeof this.burst.endpoints === 'function' || typeof this.baseline?.endpoints === 'function';
     if (reconciled) {
       try {
-        const resolved = await this.#resolveEndpoints();
-        dynamicEndpoints = resolved.dynamic;
-        endpoints = resolved.endpoints;
+        const { endpoints: found, seats } = await this.#resolveEndpoints(reconciled, demand);
+        this.#applyTargetsAndCapacity(found, Math.max(0, Math.floor(seats)));
       } catch (error) {
         problems.push(`Endpoints read failed: ${errorText(error, this.#secrets)}`);
       }
     }
-
+    const endpoints = this.targets;
     if (reconciled) {
-      const seatsPerReplica = this.policy.seatsPerReplica;
-      let seats;
-      if (dynamicEndpoints) {
-        seats = endpoints.length * seatsPerReplica;
-      } else {
-        const baseReady = reconciled.observed.baseline?.ready ?? this.policy.baseline;
-        const totalDemand = demand.demand + demand.queued + demand.slowDemand + demand.slowQueued;
-        const burstEffective = this.burst.servesOnDemand
-          ? Math.max(reconciled.observed.burst.ready, reconciled.decision.burst, totalDemand > 0 && this.policy.burstMax > 0 ? 1 : 0)
-          : reconciled.observed.burst.ready;
-        seats = (endpoints.length > 0 || !this.routerEnabled) ? (baseReady + burstEffective) * seatsPerReplica : 0;
-      }
-      this.#applyTargetsAndCapacity(endpoints, Math.max(0, Math.floor(seats)));
-
       const ids = endpoints.map(ep => ep.id).join(',');
       if (this.#lastTargetIds !== null && this.#lastTargetIds !== ids) {
         this.note('pool.endpoints_changed', endpoints.length ? `GPU pool serving on ${endpoints.length} endpoint(s): ${endpoints.map(ep => ep.id).join(', ')}.` : 'GPU pool has no active endpoints (scaled to zero).',
@@ -378,11 +407,12 @@ export class GpuPoolOperator {
       this.#lastTargetIds = ids;
     }
 
+    // What every address reads, the fixed ones too: a picture sent to a text-only machine fails.
     let inputModalities = null;
-    if (typeof this.burst.inputModalities === 'function') {
-      try { inputModalities = await this.burst.inputModalities(); } catch { inputModalities = null; }
-    } else if (endpoints.length && endpoints.every(ep => Array.isArray(ep.inputModalities))) {
+    if (endpoints.length && endpoints.every(ep => Array.isArray(ep.inputModalities))) {
       inputModalities = endpoints.map(ep => ep.inputModalities).reduce((common, list) => common.filter(kind => list.includes(kind)));
+    } else if (typeof this.burst.inputModalities === 'function' && !endpoints.some(ep => ep.id.startsWith('base-'))) {
+      try { inputModalities = await this.burst.inputModalities(); } catch { inputModalities = null; }
     }
 
     this.problems = problems;
@@ -431,15 +461,14 @@ export class GpuPoolOperator {
       problems,
     };
     this.lastStatus = status;
-    if (this.paths) {
-      writeJson(this.paths.status, status);
-      this.#saveScores();
-    }
+    this.#write(() => { writeJson(this.paths.status, status); this.#saveScores(); });
+    if (this.#unwritten) problems.push(this.#unwritten);
     return status;
   }
 
+  // Keeps the process alive while it waits: without a router this timer is the loop's only hold on it.
   #wait(ms, signal) {
-    if (signal?.aborted || this.#stopped || this.#wakePending) return Promise.resolve();
+    if (signal?.aborted || this.#stopped || (this.#wakePending && !this.#spacing)) return Promise.resolve();
     return new Promise(resolve => {
       const finish = () => {
         clearTimeout(timer);
@@ -449,7 +478,6 @@ export class GpuPoolOperator {
       };
       this.#wakeResolve = finish;
       const timer = setTimeout(finish, Math.max(0, ms));
-      timer.unref?.();
       signal?.addEventListener('abort', finish, { once: true });
     });
   }
@@ -460,8 +488,10 @@ export class GpuPoolOperator {
     this.#runningLoop = true;
     try {
       while (!signal?.aborted && !this.#stopped) {
-        const started = this.clock();
+        const started = this.clock(), began = performance.now();
         const status = await this.tick();
+        this.#spacing = true;
+        try { await this.#wait(Math.min(WAKE_GAP_MS, this.cfg.startingIntervalMs) - (performance.now() - began), signal); } finally { this.#spacing = false; }
         if (this.#wakePending) continue;
         const booting = (status?.observed?.burst?.starting ?? 0) > 0
           || (status?.applied?.started?.length ?? 0) > 0
@@ -487,20 +517,24 @@ export class GpuPoolOperator {
       await router.close();
       this.note('pool.stopped', 'GPU pool front door stopped.');
     }
-    if (this.paths) {
-      try { this.#saveScores(); } catch { /* best effort */ }
-    }
+    this.#write(() => this.#saveScores());
   }
 
   /** Stops the front door, drops capacity to zero, and deletes all burst pool resources. */
   async retire() {
     this.lane.setCapacity(0);
     await this.stop();
-    const result = await this.burst.retire();
-    this.targets = [];
-    this.registry.setGpus([]);
-    this.note('pool.retired', `GPU pool retired (${result?.removed?.length ?? 0} replica(s) removed).`, { removed: result?.removed ?? [] });
-    return result;
+    this.#retiring = true;
+    try {
+      // A control step still under way could start a GPU behind our back: let it end first, and begin no other.
+      await this.#tickPromise?.catch(() => {});
+      this.lane.setCapacity(0);
+      const result = await this.burst.retire();
+      this.targets = [];
+      this.registry.setGpus([]);
+      this.note('pool.retired', `GPU pool retired (${result?.removed?.length ?? 0} replica(s) removed).`, { removed: result?.removed ?? [] });
+      return result;
+    } finally { this.#retiring = false; }
   }
 
   /** Latest status snapshot (from memory, or from status.json if not yet ticked). */
@@ -535,7 +569,9 @@ export class GpuPoolOperator {
     if (!origin) throw new Error('Start the GPU pool operator or pass publicUrl before calling modelProvider().');
     let baseUrls;
     if (Array.isArray(taskIds) && taskIds.length) {
-      baseUrls = taskIds.map(taskId => `${origin}/t/${encodeURIComponent(taskId)}/v1`);
+      // The router knows no other ids: a worker with such an address would get 404 on every call.
+      if (!taskIds.every(taskId => typeof taskId === 'string' && TASK_ID.test(taskId))) throw new TypeError('Each task id must be 1 to 128 letters, digits, dots, dashes or underscores.');
+      baseUrls = taskIds.map(taskId => `${origin}/t/${taskId}/v1`);
     } else if (Number.isSafeInteger(slots) && slots > 1) {
       baseUrls = Array.from({ length: slots }, (_, index) => `${origin}/t/slot-${index}/v1`);
     } else {

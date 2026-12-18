@@ -22,7 +22,7 @@
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import { createHash } from 'node:crypto';
-import { createPinRegistry, startModelRouter } from './model-router.mjs';
+import { DEFAULT_DOWN_MS, createPinRegistry, startModelRouter } from './model-router.mjs';
 
 export const ROUTER_CONFIG_SCHEMA = 'factory.router.config/1';
 export const ROUTER_USAGE = 'Usage: factory router --config <file | @file | ->\n'
@@ -206,7 +206,7 @@ export async function runRouterCli(argv, { env = process.env, stdin = process.st
 
     // This process is the single writer of pins: a task is pinned to its GPU on its first request.
     let registry;
-    try { registry = createPinRegistry({ gpus }); } catch (error) { throw fail('ROUTER_CONFIG', error.message); }
+    try { registry = createPinRegistry({ gpus, downMs: config.timeouts.downMs ?? DEFAULT_DOWN_MS }); } catch (error) { throw fail('ROUTER_CONFIG', error.message); }
     const reader = registry.reader();
     const pinning = { get: taskId => { try { return registry.pin(taskId); } catch { return reader.get(taskId); } }, report: reader.report };
 

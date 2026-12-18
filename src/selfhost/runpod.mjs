@@ -29,6 +29,7 @@ const MOUNT = '/workspace';
 const LOADER = 'import base64,os;exec(compile(base64.b64decode(os.environ["FACTORY_SELFHOST_BOOT_B64"]),"factory-boot","exec"))';
 const LIVE = new Set(['PROVISIONING', 'STARTING', 'RUNNING']);
 const GONE = new Set(['EXITED', 'TERMINATED']);
+const NOT_SERVING = new Set([...GONE, 'ERROR']);
 const MAX_BODY = 100_000;
 const MINUTE = 60_000;
 
@@ -487,12 +488,12 @@ export class RunPodSelfHostedModel {
     const pods = (this.record.pods ?? []).filter(pod => pod?.id);
     const states = [];
     for (const pod of pods) states.push((await this.#pod(pod.id, signal)).status);
-    if (pods.length && states.every(state => GONE.has(state))) {
-      this.#save({ ...this.record, phase: 'stopped', verification: undefined, stoppedBy: 'idle', stoppedAt: new Date(this.clock()).toISOString() });
+    if (pods.length && states.every(state => NOT_SERVING.has(state))) {
+      this.#save({ ...this.record, phase: 'stopped', verification: undefined, stoppedBy: states.includes('ERROR') ? 'error' : 'idle', stoppedAt: new Date(this.clock()).toISOString() });
     }
   }
 
-  /** Ask RunPod whether a ready model's pods still run; pods that stopped themselves when idle make it `stopped`. */
+  /** Ask RunPod whether a ready model's pods still run; pods that stopped themselves when idle, or failed, make it `stopped`. */
   async refresh({ signal } = {}) {
     if (this.busy) throw notApplied('The self-hosted model is already changing.');
     if (this.record?.phase !== 'ready') return this.status();
@@ -586,10 +587,13 @@ export class RunPodSelfHostedModel {
     }
   }
 
-  /** Stop the GPUs now; the key and the disks with the weights stay for a later deploy. */
+  /**
+   * Stop the GPUs now; the key and the disks with the weights stay for a later deploy. A journal left at `deploying` or
+   * `retiring` (the process ended in the middle) can be stopped too: its pods may be running.
+   */
   async stop({ signal } = {}) {
     if (this.busy) throw notApplied('The self-hosted model is already changing.');
-    if (!['ready', 'unverified', 'unknown'].includes(this.record?.phase) || !OWNED_NAME.test(this.record?.appName ?? '') || !this.record.pods?.some(pod => pod?.id)) {
+    if (!['ready', 'unverified', 'unknown', 'deploying', 'retiring'].includes(this.record?.phase) || !OWNED_NAME.test(this.record?.appName ?? '') || !this.record.pods?.some(pod => pod?.id)) {
       throw notApplied('No owned self-hosted model is running.');
     }
     this.busy = true;

@@ -149,6 +149,22 @@ class SupervisorChecks(unittest.TestCase):
         sup.tick(660 + 8 * 60 + boot.STOP_RETRY_SECONDS)
         self.assertEqual(stops, [True, True], 'still here: asked again')
 
+    def test_a_vllm_that_hangs_without_ending_stops_the_pod(self):
+        pages, stops = {'/health': '', '/metrics': metrics(success=1)}, []
+        sup, _ = self.supervisor(pages, stops)
+        sup.tick(30)
+        sup.tick(60)
+        pages['/metrics'] = None                           # alive, but it answers nothing any more
+        sup.tick(60 + 8 * 60 - 1)
+        self.assertEqual(stops, [])
+        pages['/metrics'] = metrics(success=2)             # a slow moment is forgiven
+        sup.tick(60 + 8 * 60)
+        pages['/metrics'] = None
+        sup.tick(60 + 2 * 8 * 60 - 1)
+        self.assertEqual(stops, [])
+        sup.tick(60 + 2 * 8 * 60)
+        self.assertEqual(stops, [True])
+
     def test_a_vllm_that_never_comes_up_stops_the_pod(self):
         pages, stops = {}, []
         sup, _ = self.supervisor(pages, stops)
