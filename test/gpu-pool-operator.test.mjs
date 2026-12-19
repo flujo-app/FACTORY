@@ -96,7 +96,6 @@ function httpReplicaModel(name, profile, startServer, { bootTicks = 0 } = {}) {
 
 test('GpuPoolOperator: cold start queues cleanly, wakes scale-up, enforces slow-lane order, rolls v1->v2 and scales back to zero', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'factory-gpu-pool-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const servers = [];
   const startServer = async id => {
@@ -121,7 +120,8 @@ test('GpuPoolOperator: cold start queues cleanly, wakes scale-up, enforces slow-
     now: () => now,
   });
   await pool.start();
-  t.after(() => pool.stop());
+  // In this order: stopping writes the pool's state once more.
+  t.after(async () => { await pool.stop(); rmSync(dir, { recursive: true, force: true }); });
 
   // 1. Pre-charge heavy user above heavyAt so priority ordering is testable on cold start.
   pool.lane.charge('heavy-user', 500);
