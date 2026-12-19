@@ -79,9 +79,10 @@ function recipientsFor(db, sender, named) {
 
 function readsTable(db) { return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_reads'").get()); }
 
-function findMessage(db, senderId, id) {
-  const rows = db.prepare('SELECT sender,message_id,recipient,payload FROM messages WHERE (recipient=? OR sender=?)').all(senderId, senderId);
-  return rows.find(row => row.message_id === id || JSON.parse(row.payload)?.groupId === id) ?? null;
+/** The messages to or from one agent with this id. Ids are only unique per sender, so there can be one from each of several. */
+function findMessages(db, agentId, id) {
+  const rows = db.prepare('SELECT sender,message_id,recipient,payload FROM messages WHERE (recipient=? OR sender=?)').all(agentId, agentId);
+  return rows.filter(row => row.message_id === id || JSON.parse(row.payload)?.groupId === id);
 }
 
 /**
@@ -100,13 +101,19 @@ export function sendTeamMessage(control, senderId, input = {}) {
   const replyTo = input.replyTo ?? nested.replyTo;
   const sender = cells(db).find(cell => cell.id === senderId);
   if (!sender) fail('MESSAGE_SCOPE', `${senderId} is not a ready agent of this team.`);
+  const explicit = input.recipient ?? input.to ?? nested.recipient ?? nested.to;
   let original = null;
   if (replyTo !== undefined && replyTo !== null && replyTo !== '') {
     if (typeof replyTo !== 'string' || !ID.test(replyTo)) fail('INVALID', 'replyTo must be the messageId of a message you received.');
-    original = findMessage(db, senderId, replyTo);
-    if (!original) fail('MESSAGE_REPLY', `There is no message ${replyTo} to or from you. See factory_inbox {unreadOnly:false} for the ids.`);
+    const found = findMessages(db, senderId, replyTo);
+    if (!found.length) fail('MESSAGE_REPLY', `There is no message ${replyTo} to or from you. See factory_inbox {unreadOnly:false} for the ids.`);
+    // The message of whoever the reply goes to; without a recipient there must be only one sender it can go back to.
+    const senders = [...new Set(found.filter(row => row.sender !== senderId).map(row => row.sender))];
+    if (explicit == null && senders.length > 1) fail('MESSAGE_REPLY', `${senders.join(' and ')} each sent you a message ${replyTo}: name the recipient of your answer.`);
+    const to = explicit == null ? senders[0] : recipientsFor(db, sender, explicit).recipients[0].id;
+    original = found.find(row => row.sender === to) ?? found[0];
   }
-  const named = input.recipient ?? input.to ?? nested.recipient ?? nested.to ?? (original ? (original.sender === senderId ? original.recipient : original.sender) : undefined);
+  const named = explicit ?? (original ? (original.sender === senderId ? original.recipient : original.sender) : undefined);
   if (named === undefined) fail('INVALID', 'Name the recipient: an agent id, "team", "lead" or "root".');
   const { audience, recipients } = recipientsFor(db, sender, named);
   if (input.taskId !== undefined && !db.prepare('SELECT 1 FROM tasks WHERE id=?').get(String(input.taskId))) fail('INVALID', `There is no task ${String(input.taskId).slice(0, 60)}.`);
@@ -158,13 +165,15 @@ export function readTeamInbox(control, cellId, { unreadOnly = true, markRead = t
     WHERE m.recipient=? ${unreadOnly && reads ? 'AND r.read_at IS NULL' : ''} ${from ? 'AND m.sender=?' : ''} ORDER BY m.created, m.message_id`).all(...[cellId, ...(from ? [from] : [])]);
   const all = rows.map(row => entry(row, cellId));
   const shown = [...all.filter(message => message.mentioned), ...all.filter(message => !message.mentioned)].slice(0, limit);
+  // Ids are only unique per sender: what is shown is marked exactly, and an id in a list stands for every message that has it.
   const marking = markRead === true ? shown.map(message => message.messageId) : Array.isArray(markRead) ? markRead : [];
   let marked = 0;
   if (marking.length && reads) control.transaction(() => {
     const at = control.clock();
-    for (const id of new Set(marking)) {
-      const row = db.prepare('SELECT sender,message_id FROM messages WHERE recipient=? AND message_id=?').get(cellId, id);
-      if (row) marked += db.prepare('INSERT OR IGNORE INTO message_reads(sender,message_id,recipient,read_at) VALUES(?,?,?,?)').run(row.sender, row.message_id, cellId, at).changes;
+    const byId = db.prepare('SELECT sender,message_id FROM messages WHERE recipient=? AND message_id=?');
+    const exact = markRead === true ? shown.map(message => ({ sender: message.from, message_id: message.messageId })) : [...new Set(marking)].flatMap(id => byId.all(cellId, id));
+    for (const row of exact) {
+      marked += db.prepare('INSERT OR IGNORE INTO message_reads(sender,message_id,recipient,read_at) VALUES(?,?,?,?)').run(row.sender, row.message_id, cellId, at).changes;
     }
     if (marked) control.event('messages_read', cellId, { count: marked, messageIds: [...new Set(marking)].slice(0, 50) });
   });

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { hasControlTables } from './control-tables.mjs';
 import { canonicalMissionPacket } from './native-mission-contract.mjs';
 import { withOriginalInferenceCapability, validateOriginalInferenceSpecification } from './original-inference-contract.mjs';
 
@@ -103,10 +104,9 @@ export function requireModelStepSchema(control) {
   const version = control.db.prepare('PRAGMA user_version').get().user_version;
   check([MODEL_STEP_DATABASE_VERSION, MODEL_PARENT_START_DATABASE_VERSION].includes(version), 'MODEL_STEP_SCHEMA_REQUIRED');
   const parentStart = version === MODEL_PARENT_START_DATABASE_VERSION;
-  const tables = new Set(control.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all().map(r => r.name));
-  const expected = ['control','cells','tasks','integrations','effects','effect_bindings','messages','events','model_step_manifests','model_step_slots','model_step_bindings','model_step_aborts','model_step_claims'];
+  const expected = ['model_step_manifests','model_step_slots','model_step_bindings','model_step_aborts','model_step_claims'];
   if (parentStart) expected.push('model_parent_starts');
-  check(tables.size === expected.length && expected.every(t => tables.has(t)), 'MODEL_STEP_SCHEMA_REQUIRED');
+  check(hasControlTables(control.db, expected), 'MODEL_STEP_SCHEMA_REQUIRED');
   const triggers = new Set(control.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger'").all().map(r => r.name));
   const expectedTriggers=['model_manifest_no_update','model_manifest_no_delete','model_slots_no_update','model_slots_no_delete',
     'model_bindings_no_update','model_bindings_no_delete','model_child_state_guard','model_effect_identity_guard','model_parent_completion_guard',

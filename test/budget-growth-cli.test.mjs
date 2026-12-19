@@ -45,3 +45,10 @@ test('explicit CLI initialization is budget-only while numeric and extra command
  const f=await fixture(t,{initialize:false});const input={mission:'Improve FLUJO',budgetCents:10000,growthMode:'budget-only'};const initialized=parse(await invoke('init',f.database,input));assert.equal(initialized.policy.schemaVersion,2);assert.equal(initialized.policy.maxCells,null);assert.equal(initialized.policy.maxDepth,null);const read=parse(await invoke('growth-policy',f.database));assert.equal(read.policyDigest,digest(initialized.policy));assert.equal(parse(await invoke('init',f.database,input)).epoch,initialized.epoch);
  const refused=await invoke('init',f.database,{...input,maxCells:5});assert.equal(refused.code,1);const extra=await invoke('budget-growth',f.database,{transitionId:'unexpected',expectedFactoryEpoch:1,expectedPolicyDigest:read.policyDigest},['--execute']);assert.equal(extra.code,1);assert.equal(JSON.parse(extra.stderr.trim().split('\n').find(s=>s.startsWith('{'))).code,'GROWTH_ARGUMENTS');
 });
+
+test('growth commands accept a database of a release before message read marks, and opening it adds them',async t=>{
+ const f=await fixture(t);f.control.pause();f.control.db.exec('DROP TABLE message_reads');
+ assert.equal(parse(await invoke('growth-policy',f.database)).policyDigest,digest(f.control.control().policy));
+ assert.equal(parse(await invoke('budget-growth',f.database,cas(f.control,'older-database'))).replayed,false);
+ assert.ok(f.control.db.prepare("SELECT 1 FROM sqlite_master WHERE name='message_reads'").get());
+});

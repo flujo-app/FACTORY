@@ -163,7 +163,8 @@ agent, who sees it first, marked `mentioned`. The inbox returns new messages onl
 read (`markRead: false` leaves them unread, a list of message ids marks just those,
 `unreadOnly: false` shows older ones too). New mail wakes a waiting worker and `factory_wait`,
 `factory_status` shows who has unread mail, and `factory_workflow {action:'next'}` tells an agent
-how many messages are waiting for it. A `messageId` makes a retry safe.
+how many messages are waiting for it. A `messageId` makes a retry safe. It belongs to its sender:
+when two senders used the same one, an answer with `replyTo` also names the `recipient`.
 
 **Checklists.** `factory_assign` takes an optional `checklist`: short items, for example the
 parts of what counts as done. The task's owner reports progress with
@@ -224,6 +225,11 @@ after a while, and only turns that changed nothing count against the limit of 30
 when nothing assigned to it, or to its lead, is left open, and keeps running if the supervisor's
 own session ends. Its record and output are kept beside the board, in `team.sqlite.workers/`;
 `factory_workers` shows the last steps of each.
+
+`factory_stop_worker` ends only a process it can prove to be that worker, and reports it as
+stopped only once it is gone; otherwise it says which process is still running. A worker that an
+older release started has no such proof. It is listed with `unproved: true`, and stopping or
+starting it says what to do: end its process yourself, delete its record, then start it again.
 
 Workers have full access to this computer and no permission prompts, like lite workers.
 
@@ -459,7 +465,9 @@ stop(); team.close();
   lead, is left open. Assign the job before you start waiting, or every member is done at once.
 - `member.waitForWork({ signal, nudgeMs })` resolves when the member has something new to do, when
   work it left undone is offered again (after `nudgeMs`, each time twice as late), or when its team
-  is finished. While it waits, tasks past their time limit (`maxTaskMinutes`) are released.
+  is finished. While it waits, tasks past their time limit (`maxTaskMinutes`) are released. An
+  aborted wait resolves with `aborted` and what the board showed last. A board that another process
+  holds for a moment is asked again; any other failure rejects the wait.
 - `member.recordTurn({ turnId })` tells the board one turn of the member ended, for the
   no-progress limit of its tasks (`maxIdleTurns`); call it after every turn you run.
   `team.enforceLimits()` releases tasks past their time limit when nobody waits.
@@ -519,6 +527,12 @@ From the command line: `factory-lite flujo board.sqlite --agent builder --model-
 `flujo` command from `npm install -g flujo-ai` must be on the path. A record from
 `POST /api/model` can stand in for a provider as `flujoModel`.
 
+The conversation belongs to one agent on one board and is kept in
+`~/.factory/lite-flujo/<agent>@<board>`, where `<board>` stands for the board file's full path: a
+board that is moved starts a new conversation. Up to 0.17 the folder was `<agent>` alone, shared by
+every board with an agent of that name, so those conversations are not picked up by themselves. To
+go on with one, pass its folder as `stateDirectory`.
+
 ## FLUJO worker dispatch
 
 ### Cloud lite workers (development)
@@ -557,7 +571,8 @@ await fleet.disconnect();
 To run the fleet inside an app that already exists (for example one whose deploy token may touch only that
 app), set `existingApp: true` in the plan. The fleet then never creates or destroys the app: `retire()` deletes
 only this run's own Machines (by run label and journal) and the volumes its journal created, and leaves everything
-else in the app alone.
+else in the app alone. When the creation of a volume had an unknown outcome and the app holds one that may be it,
+`retire()` names that volume and does not call the run retired until you have checked it.
 
 #### Changing a running fleet's reasoning effort or model endpoint
 
@@ -1009,13 +1024,18 @@ validation evidence and durable steer/stop commands. Agent-reported work status
 is distinct from independently verified GitHub delivery.
 
 Provider mutations retain durable intents. An uncertain operation blocks another
-mutation under that key rather than launching duplicate infrastructure. Stop,
+mutation under that key rather than launching duplicate infrastructure. Only a
+machine stop is sent again, since stopping twice does no harm: `stop()` tries every
+machine, counts one that is gone as stopped, and ends with an error that names those
+it could not stop; call it again to retry, or `start()` to resume. When the coordinator
+refuses a request, the error carries its HTTP `status` and its own words. Stop,
 artifact collection, owned retirement, provider billing and filesystem cleanup
 remain distinct stages. Native histories and local trace outboxes survive on
 the volumes; collect them before retirement. `quiesce()` sends durable stop
 commands and waits for every native agent to acknowledge. A new stop supersedes
 older queued messages, with separate cancellation receipts; retrying its id
-preserves later explicit messages. `collect()` quiesces the pool, copies all
+preserves later explicit messages. A stop for a session and turn that already have a
+pending or proven stop joins that one, and its receipt counts for both. `collect()` quiesces the pool, copies all
 worker data, makes consistent SQLite backups, and downloads archives with
 verified SHA-256 digests and file manifests. Each Machine retains its collection
 job receipt; incomplete JSONL tails are preserved separately as raw bytes.
@@ -1663,7 +1683,12 @@ for its next safe boundary; the receipt alone does not prove the model consumed
 it. FACTORY stores the content digest and acknowledgement, not the message body.
 The fleet instance must still hold the active task lease. Uncertain submission
 stays in the ledger for reconciliation and is never blindly sent again.
+The folder of every `outputPath` must exist: otherwise the conversation is `held` with
+`OUTPUT_FOLDER` before any call is made, and runs once the folder is there.
 The fleet renews its task leases during provisioning and conversation calls.
+A pause, or a process that ends, right after a worker or an answer was recorded leaves the task
+open; the next `run` closes it on that recorded success and does not repeat the work (after a
+crash, once the old lease has run out).
 The optional constructor settings `{leaseTtlMs, renewEveryMs}` default to ten
 minutes and one minute; keep the renewal interval below half the lease TTL.
 If a process or transport failure leaves the original call `running` or

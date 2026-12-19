@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { FactoryWorkflow, captureWorkspace } from '../src/workflows/index.mjs';
 import { writeFileSync } from 'node:fs';
-import { Factory, LocalWorkers, claudeLoginEnvironment, liteWorkerCommand, localWorkerPrompt, workerActivity } from '../src/public-sdk.mjs';
+import { Factory, LocalWorkers, claudeLoginEnvironment, liteWorkerCommand, localWorkerPrompt, startLiteWorker, workerActivity } from '../src/public-sdk.mjs';
 import { tempDir } from './support/temp-dir.mjs';
 
 const fake = fileURLToPath(new URL('./fixtures/fake-worker.mjs', import.meta.url));
@@ -218,4 +221,135 @@ test('public MCP stdio: only the supervisor\'s connection can start workers; eac
   assert.deepEqual(changed.tasks, [{ taskId: 'page', assignee: 'builder', reviewerId: 'reviewer', status: 'ready', candidate: null }]);
   const missingKey = await supervisor.callTool({ name: 'factory_start_worker', arguments: { agentId: 'builder', endpointFile: join(import.meta.dirname, 'no-such-endpoint.json') } });
   assert.equal(missingKey.isError, true);
+});
+
+/** Starts a worker that keeps running, and returns it with what the tests below need to end it themselves. */
+async function longWorker(t, prefix, options = {}) {
+  const { dir, database } = team(prefix);
+  const env = { ...process.env, FAKE_WORKER_OUT: join(dir, 'started.json'), FAKE_WORKER_WAIT: '1' };
+  delete env.CLAUDECODE;
+  const program = spec => ({ command: process.execPath, args: [fake, ...spec.args] });
+  const workers = new LocalWorkers(database, { env, program, ...options });
+  t.after(() => new LocalWorkers(database).stop('builder').catch(() => {}));
+  const started = await workers.start({ agentId: 'builder', cwd: dir, herdr: false });
+  assert.equal(started.state, 'running');
+  return { dir, database, env, program, workers, started, folder: database + '.workers' };
+}
+/** An unrelated program that now has the number of a worker's runner, as after a restart of the computer. */
+async function bystander(t) {
+  const child = spawn(process.execPath, ['-e', 'console.log("up"); setInterval(() => {}, 1000)'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => child.kill());
+  await once(child.stdout, 'data');
+  return child;
+}
+
+test('a worker whose process number now belongs to another program is lost: that program is never ended', async t => {
+  const { dir, workers, started, folder } = await longWorker(t, 'factory-local-worker-reused-');
+  // The computer stops: runner and program end without a last report.
+  for (const pid of [started.runnerPid, started.pid]) process.kill(pid, 'SIGKILL');
+  await until(() => !alive(started.runnerPid) && !alive(started.pid));
+  const other = await bystander(t);
+  for (const name of ['builder.json', 'builder.state.json']) {
+    writeFileSync(join(folder, name), JSON.stringify({ ...JSON.parse(readFileSync(join(folder, name), 'utf8')), runnerPid: other.pid }));
+  }
+  assert.equal(workers.get('builder').state, 'lost');
+  assert.equal((await workers.stop('builder')).state, 'lost');
+  assert.equal(alive(other.pid), true, 'the other program still runs');
+  const again = await workers.start({ agentId: 'builder', cwd: dir, herdr: false });
+  assert.equal(again.state, 'running', 'the agent can be started again');
+  assert.equal((await workers.stop('builder')).state, 'stopped');
+  assert.equal(alive(other.pid), true);
+});
+
+test('looking at many running workers is quick: each is proved to run without starting a program or waiting', t => {
+  const { dir, database } = team('factory-local-worker-many-'), folder = database + '.workers', locks = [];
+  t.after(() => { for (const lock of locks) lock.close(); });
+  mkdirSync(folder);
+  for (let n = 0; n < 60; n++) {
+    const id = `w${n}`;
+    const lock = new DatabaseSync(join(folder, `${id}.lock`)); lock.exec('BEGIN EXCLUSIVE'); locks.push(lock);
+    writeFileSync(join(folder, `${id}.json`), JSON.stringify({ agentId: id, cwd: dir, log: join(folder, `${id}.log`), requestedAt: Date.now(), runnerPid: process.pid, lock: true }));
+    writeFileSync(join(folder, `${id}.state.json`), JSON.stringify({ state: 'running', runnerPid: process.pid }));
+  }
+  const workers = new LocalWorkers(database), began = performance.now();
+  assert.deepEqual(new Set(workers.list().map(worker => worker.state)), new Set(['running']));
+  // Waiting for SQLite on each lock takes 30 ms a worker on Windows, starting a program far more.
+  assert.ok(performance.now() - began < 60 * 20, `${Math.round(performance.now() - began)} ms`);
+  for (const lock of locks.splice(0)) lock.close();
+  assert.deepEqual(new Set(workers.list().map(worker => worker.state)), new Set(['lost']));
+});
+
+test('a worker an older release started is not ended on a guess: stop and start say what to do', async t => {
+  const { dir, database } = team('factory-local-worker-older-');
+  const other = await bystander(t), folder = database + '.workers';
+  mkdirSync(folder);
+  // What 0.17 and before wrote: no lock.
+  const record = { agentId: 'builder', role: 'developer', provider: 'claude', model: null, cwd: dir, log: join(folder, 'builder.log'), requestedAt: Date.now(), selfHosted: false, runnerPid: other.pid };
+  writeFileSync(join(folder, 'builder.json'), JSON.stringify(record));
+  writeFileSync(join(folder, 'builder.state.json'), JSON.stringify({ state: 'waiting', pid: null, runnerPid: other.pid, turns: 1 }));
+  const workers = new LocalWorkers(database);
+  assert.deepEqual([workers.get('builder').state, workers.get('builder').unproved], ['waiting', true]);
+  await assert.rejects(workers.stop('builder'), /older FACTORY release[\s\S]*builder\.json/);
+  await assert.rejects(workers.start({ agentId: 'builder', cwd: dir, herdr: false }), /older FACTORY release/);
+  assert.equal(alive(other.pid), true, 'the program with that number still runs');
+  other.kill(); await once(other, 'exit');
+  assert.equal(workers.get('builder').state, 'lost', 'nothing has that number any more');
+  assert.equal((await workers.stop('builder')).state, 'lost');
+});
+
+test('a worker counts as stopped only once it is gone', async t => {
+  const { dir, workers, started, database, env, program } = await longWorker(t, 'factory-local-worker-kept-', { killImpl: () => {} });
+  await assert.rejects(workers.stop('builder', { graceMs: 100 }), /Could not stop builder: its process \d+ is still running/);
+  assert.equal(workers.get('builder').state, 'running', 'it is still shown as it is');
+  await assert.rejects(workers.start({ agentId: 'builder', cwd: dir, herdr: false }), /already running/, 'and no second one is started beside it');
+  assert.equal(alive(started.pid), true);
+  // The real way to end it needs nothing on the PATH.
+  const path = Object.keys(process.env).find(name => /^path$/i.test(name)), saved = process.env[path];
+  process.env[path] = dir;
+  try { assert.equal((await new LocalWorkers(database, { env, program }).stop('builder')).state, 'stopped'); } finally { process.env[path] = saved; }
+  assert.equal(await until(() => !alive(started.pid) && !alive(started.runnerPid)), true);
+});
+
+test('a worker whose runner cannot be launched is reported as failed, and the process that asked goes on', async () => {
+  const { dir, database } = team('factory-local-worker-unlaunched-');
+  const workers = new LocalWorkers(database, { spawnImpl: (command, args, options) => spawn(join(dir, 'no-such-node'), args, options) });
+  const failed = await workers.start({ agentId: 'builder', cwd: dir, herdr: false });
+  assert.equal(failed.state, 'failed');
+  assert.match(failed.error, /Could not start the worker in /);
+  assert.equal(workers.list()[0].state, 'failed');
+});
+
+/** Stands in for the FLUJO driver: one conversation per start, and what was asked of it. */
+function fakeDriver(asked, { broken = false } = {}) {
+  return settings => ({ origin: 'http://127.0.0.1:1', async initialize() { asked.push(['initialize', settings.stateDirectory]); },
+    async request(method, params) {
+      asked.push([method, params.threadId]);
+      if (broken) throw new Error('FLUJO answered nonsense.');
+      return { thread: { id: params.threadId ?? `thread-${asked.length}` } };
+    },
+    thread: () => ({ workspace: 'w', turn: null, lastTurn: null }), close() { asked.push(['close']); }, on() {}, off() {} });
+}
+const flujo = { provider: 'flujo', agentId: 'builder', flujoModel: { id: 'm', name: 'm' } };
+
+test('agents of the same name on two boards never share a FLUJO conversation; on one board it is kept', async t => {
+  const home = tempDir('factory-local-flujo-home-'), saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  t.after(() => { for (const [name, value] of Object.entries(saved)) if (value === undefined) delete process.env[name]; else process.env[name] = value; });
+  process.env.HOME = process.env.USERPROFILE = home;
+  const a = team('factory-local-flujo-a-'), b = team('factory-local-flujo-b-'), asked = [];
+  const open = async database => (await startLiteWorker({ ...flujo, database, cwd: home, origin: 'http://127.0.0.1:1', driverFactory: fakeDriver(asked) })).threadId;
+  const first = await open(a.database), other = await open(b.database);
+  assert.notEqual(other, first);
+  assert.deepEqual(asked.filter(([method]) => method === 'thread/resume'), []);
+  assert.equal(await open(a.database), first, 'the agent keeps its conversation across runs on its own board');
+  assert.equal(await open(b.database), other);
+});
+
+test('a FLUJO worker that cannot get ready stops the FLUJO it started', async () => {
+  const { dir, database } = team('factory-local-flujo-broken-');
+  const asked = [];
+  let stopped = 0;
+  const programFactory = () => ({ child: { pid: 1 }, async stop() { stopped++; } });
+  await assert.rejects(startLiteWorker({ ...flujo, database, cwd: dir, stateDirectory: join(dir, 'state'), programFactory, driverFactory: fakeDriver(asked, { broken: true }) }), /answered nonsense/);
+  assert.equal(stopped, 1);
+  assert.deepEqual(asked.at(-1), ['close']);
 });

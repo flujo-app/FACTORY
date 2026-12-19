@@ -84,6 +84,7 @@ export class FakeFlujo {
     if (path === '/api/flow') return this.json(response, 200, space.flows);
     if (path === '/api/flow/compile') {
       const flow = { id: randomUUID(), name: body.spec.name, spec: body.spec };
+      if (body.save !== true) return this.json(response, 200, { flow, validation: { errorCount: 0 }, saved: false });
       space.flows.push(flow); return this.json(response, 201, { flow });
     }
     if (path.startsWith('/api/flow/')) { space.flows = space.flows.filter(flow => flow.id !== path.split('/').at(-1)); return this.json(response, 200, { success: true }); }

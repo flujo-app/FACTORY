@@ -50,6 +50,16 @@ def settings_for(request):
         raise Refused(str(error)) from None
 
 
+def active_environment():
+    """The Modal environment of this account now ('' is the workspace's default), or None without the modal package.
+    The caller keeps it, so a later stop and retire look where this model was deployed."""
+    try:
+        from modal.config import config  # noqa: PLC0415 - describing settings must work without modal
+        return config.get('environment') or ''
+    except Exception:  # noqa: BLE001 - the deployment itself will name a broken Modal setup
+        return None
+
+
 def quiet_import_app(settings, helpers):
     os.environ[SETTINGS_ENV] = settings.to_b64()
     if helpers:
@@ -97,7 +107,7 @@ def main():
     settings = settings_for(request)
     action = request['action']
     if action == 'describe':
-        return {'settings': settings.describe(), 'hints': client_hints(settings.profile)}
+        return {'settings': settings.describe(), 'hints': client_hints(settings.profile), 'environment': active_environment()}
     if action == 'prefetch':
         return run_helper(settings, lambda app: app.download.remote())
     if action == 'check-flags':

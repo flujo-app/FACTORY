@@ -38,6 +38,8 @@ How it counts
   `firstSeenAt`, `modalStartedAt` (null while Pending), `startedAt` (when it starts to cost) and the
   rule it is counted by (`countFrom`, `allowanceS`). A missing state file starts from zero; a broken
   one, or one written for another `since`, keeps the watchdog from starting.
+- The count never goes back: when this computer's clock is set back, time goes on with the computer's
+  running time (its monotonic clock) until the clock has caught up.
 
 What it does
 ------------
@@ -102,6 +104,14 @@ What it does
   An unconfirmed one is tried again at every check, as above, while the container list stays
   unreadable (or the check keeps failing). A deadline that passes while checks keep failing still
   stops the run with the reason `deadline`.
+- Modal still lists an app for a while after it stopped. So when every watched app that ran at the
+  last check is missing from the app list at once, the reading is taken for another workspace's or
+  environment's: it is logged, the containers go on counting, and it counts as a container list that
+  cannot be read (stop after 5 minutes, as above).
+- A stop also sends one `modal app stop` to a watched app that left the app list without being seen
+  stopped (`unlisted`). Its result is in the report; the confirmation does not wait for it.
+- Its output may have nobody left to read it (the program that started it is gone): the watchdog goes
+  on, and the ledger has every record.
 
 Usage
 -----
@@ -126,7 +136,8 @@ the state. A command needs `name` (letters, digits, dots, dashes, underscores; e
 once. `modalCommand` (a list of strings; default: this Python with `-m modal`) may name another
 Modal command line. Unknown keys are refused, also in `stopLocal` and in each command, so a
 misspelt limit cannot pass unnoticed. `--once` also updates the state and the ledger, and always
-asks for a fresh billing report; it never stops anything and never runs a command.
+asks for a fresh billing report; it never stops anything and never runs a command. A state file that
+a running watchdog saved during that check stays as the watchdog wrote it.
 
 Exit codes: 0 ended by Ctrl+C or SIGTERM (also while a stop is being tried again), or `--once`
 below the limit and before the deadline; 1 bad config or state file, or `--once` could not read the
@@ -162,8 +173,9 @@ Limits: read these before relying on it
 - Times come from this computer's clock and Modal's start times: keep the clock synchronised.
 - If the watchdog is not running when a container ends, that container counts until the first check
   of the restarted watchdog (on the high side). Keep it running for the whole paid step.
-- It uses the active Modal profile and its default environment, like `factory-selfhost`; set
-  `MODAL_PROFILE` to the profile the deployment used. The start line names the profile.
+- It uses the Modal profile that is active when it starts and that profile's default environment,
+  like `factory-selfhost`; set `MODAL_PROFILE` to the profile the deployment used. The start line
+  names the profile, and all its calls keep to it, also when another one is activated later.
 - `modal app stop` is permanent: a stopped deployment needs a new deploy.
 - Run one watchdog per state file; a `--once` check beside it is fine.
 - A stop that is still being tried again lives only in the running watchdog: a restarted watchdog
@@ -811,6 +823,11 @@ class _Job:
 class SystemOps:
     """Everything that touches the world: commands, processes, clocks, output. Tests replace it."""
 
+    profile = None   # the Modal profile every command gets once it is pinned (see Watchdog.watch)
+
+    def pin_profile(self, name):
+        self.profile = name
+
     def run(self, argv, timeout):
         """Run a command: an argument list (never a shell), stdin closed, output captured.
 
@@ -819,6 +836,8 @@ class SystemOps:
         hold up a stop.
         """
         env = {**os.environ, 'PYTHONIOENCODING': 'utf-8', 'COLUMNS': '400'}
+        if self.profile is not None:
+            env['MODAL_PROFILE'] = self.profile
         try:
             process = subprocess.Popen(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, env=env, start_new_session=os.name != 'nt')
@@ -899,10 +918,19 @@ class SystemOps:
         time.sleep(seconds)
 
     def out(self, line):
-        print(line, flush=True)
+        self._print(line, sys.stdout)
 
     def err(self, line):
-        print(line, file=sys.stderr, flush=True)
+        self._print(line, sys.stderr)
+
+    @staticmethod
+    def _print(line, stream):
+        """The program that started the watchdog may be gone, and its pipes with it. A line nobody can read must not
+        end the watchdog or skip a stop; the ledger holds the same records."""
+        try:
+            print(line, file=stream, flush=True)
+        except (OSError, ValueError):
+            pass
 
 
 def _rounded(totals):
@@ -915,10 +943,15 @@ class Watchdog:
         self.ops = ops or SystemOps()
         self.modal = list(config.modal_command) or [sys.executable, '-m', 'modal']
         self.state = load_state(config, self.ops.now())
+        self.loaded_at = self.state['updatedAt']     # which save of the state file this process started from
         self.last_now = parse_iso(self.state['lastCheckAt']) if self.state['lastCheckAt'] else None
+        self.last_mono = self.ops.monotonic()
         # The fail-closed timer starts with this process: an old state never stops a run at once.
         self.last_ok = self.ops.monotonic()
         self.next_billing = None
+        self.live_apps = set()       # watched apps this process's last good app list showed as not stopped
+        self.just_ended = []         # containers the last container list no longer showed
+        self.vanished = False        # the last app list lost every one of live_apps at once: not believed
         self.reported_unmatched = set()
         self.pending_stop = None     # the reason of a stop that was not confirmed: tried again at the next check
         self.pending_commands = []   # the stop commands whose check still failed at the end of that stop
@@ -927,11 +960,12 @@ class Watchdog:
     # -- helpers
 
     def _now(self):
-        """Wall time that never goes back, so a clock step cannot shrink the count."""
-        now = self.ops.now()
+        """Wall time that never goes back, so a clock step cannot shrink the count. While the clock is behind, time
+        goes on with the monotonic clock: standing still would count nothing until the clock has caught up."""
+        now, mono = self.ops.now(), self.ops.monotonic()
         if self.last_now is not None and now < self.last_now:
-            now = self.last_now
-        self.last_now = now
+            now = self.last_now + timedelta(seconds=max(0.0, mono - self.last_mono))
+        self.last_now, self.last_mono = now, mono
         return now
 
     def _log(self, errors, call, text):
@@ -962,6 +996,16 @@ class Watchdog:
         if state is not None:
             entry['state'] = state
             entry['listedAt'] = iso(seen_at)
+
+    def save_once(self):
+        """The save of `--once`: a watchdog that saved its state meanwhile knows more (its stops above all), so its
+        file stays as it is."""
+        try:
+            if load_state(self.config, self.ops.now())['updatedAt'] != self.loaded_at:
+                return
+        except SpendWatchError:
+            return
+        self.save()
 
     def save(self):
         self.state['updatedAt'] = iso(self.ops.now())
@@ -995,7 +1039,7 @@ class Watchdog:
             self._log(errors, 'container list', f'unknown output: {error}')
             return False
         seen_at = self._now()
-        containers, listed = self.state['containers'], set()
+        containers, listed, self.just_ended = self.state['containers'], set(), []
         for row, rate, started in watched:
             container_id = row['containerId']
             listed.add(container_id)
@@ -1018,9 +1062,17 @@ class Watchdog:
         for container_id, entry in containers.items():
             if entry['endedAt'] is None and container_id not in listed:
                 entry['endedAt'] = iso(seen_at)
+                self.just_ended.append(container_id)
         return True
 
     def read_apps(self, errors):
+        """Update the watched apps; False when the list could not be read, understood or believed.
+
+        Modal goes on listing an app for a while after it stopped. So when every watched app that ran at the last
+        check is missing at once, the list is another workspace's or environment's, not a finished run: neither this
+        list nor the container list before it is used, and the fail-closed timer runs.
+        """
+        self.vanished = False
         result = self._modal(['app', 'list', '--json'], LIST_TIMEOUT_S, 'app list', errors)
         if result is None:
             return False
@@ -1029,6 +1081,14 @@ class Watchdog:
         except ModalOutputError as error:
             self._log(errors, 'app list', f'unknown output: {error}')
             return False
+        live = {app_id for app_id in self.live_apps if self.state['apps'][app_id]['state'] not in APP_DONE}
+        if live and not live & {row['appId'] for row in rows}:
+            self._log(errors, 'app list', f'every running watched app is gone from the list at once ({len(live)}); has '
+                                          'the Modal profile or environment changed? This reading is not used')
+            self.vanished = True
+            for container_id in self.just_ended:
+                self.state['containers'][container_id]['endedAt'] = None
+            return False
         seen_at, listed = self._now(), set()
         for row in rows:
             rate = self._rate(row['appName'], row['appId'])
@@ -1036,8 +1096,9 @@ class Watchdog:
                 listed.add(row['appId'])
                 self._remember_app(row['appId'], row['appName'], rate, row['state'] or 'unknown', seen_at)
         for app_id, entry in self.state['apps'].items():
-            if app_id not in listed and entry['state'] != 'stopped':
+            if app_id not in listed and entry['state'] not in ('stopped', 'disabled'):
                 entry['state'] = 'unlisted'
+        self.live_apps = {app_id for app_id in listed if self.state['apps'][app_id]['state'] not in APP_DONE}
         return True
 
     def read_billing(self, errors, force=False):
@@ -1262,13 +1323,17 @@ class Watchdog:
                 except Exception as error:  # noqa: BLE001 - keep stopping with what is known
                     self._log(errors, 'stop check', type(error).__name__)
                     results.append(False)
-            return results
+            return [results[0] and not self.vanished, results[1]]
 
         reads()                                 # find watched apps and containers started since the last check
         each(self.stop_app, self.stop_targets(), 'modal', 'appId')
         each(self.stop_docker, self.config.docker_containers, 'docker', 'name')
         # The processes end before the commands run, so nothing can start new work while the commands stop it.
         each(self.stop_pid_file, self.config.pid_files, 'pids', 'pidFile')
+        # An app that left the list without being seen stopped is most likely gone, but only Modal knows: one extra
+        # stop, which the confirmation does not wait for.
+        each(self.stop_app, sorted(app_id for app_id, entry in self.state['apps'].items()
+                                   if entry['state'] == 'unlisted'), 'modal', 'appId')
         active = []                             # the commands made for this reason
         for command in self.config.commands:
             if reason in command.reasons:
@@ -1373,6 +1438,7 @@ class Watchdog:
         errors = []
         containers_read = self.read_containers(errors)
         apps_read = self.read_apps(errors)
+        containers_read = containers_read and not self.vanished
         self.read_billing(errors, force=mode == 'once')
         deadline, deadline_from = self.deadline(errors)
         unmatched = self.unmatched_rules()
@@ -1414,7 +1480,10 @@ class Watchdog:
             self.ops.out(json.dumps(record))
         elif stop is not None:
             self.ops.out(json.dumps(record))
-        self.save()
+        if mode == 'once':
+            self.save_once()
+        else:
+            self.save()
         self._ledger(record)
         if containers_read:
             self.last_ok = self.ops.monotonic()
@@ -1437,8 +1506,13 @@ class Watchdog:
 
     def watch(self):
         config = self.config
+        # Every later call uses the profile shown here: `modal profile activate` in another terminal would
+        # otherwise make the watchdog look (and stop) in another workspace from then on.
+        profile = self.modal_profile()
+        if profile is not None:
+            self.ops.pin_profile(profile)
         self.ops.out(json.dumps({'schema': STARTED_SCHEMA, 'at': iso(self.ops.now()), 'since': iso(config.since),
-                                 'modalProfile': self.modal_profile(),
+                                 'modalProfile': profile,
                                  'limitUsd': config.limit_usd, 'warnUsd': config.warn_usd,
                                  'apps': [{'match': rule.match, 'usdPerHour': rule.usd_per_hour} for rule in config.apps],
                                  'intervalS': config.interval_s, 'billingEveryS': config.billing_every_s,
@@ -1538,5 +1612,21 @@ def main(argv=None, ops=None):
         return EXIT_OK
 
 
+def _release_output():
+    """Python ends with exit code 120 when it cannot write out what a broken pipe still holds, which would hide the
+    exit codes above. A stream that cannot be written any more goes to the null device instead."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.flush()
+        except (OSError, ValueError):
+            try:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+            except (OSError, ValueError):
+                pass
+
+
 if __name__ == '__main__':
-    sys.exit(main())
+    exit_code = main()
+    _release_output()
+    sys.exit(exit_code)

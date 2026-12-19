@@ -65,6 +65,8 @@ export class FactoryWorkflow {
   pauseTask(taskId: string, paused: boolean, actor?: string): WorkflowTask;
   checklist(taskId: string): ChecklistProgress | null;
   reportProgress(taskId: string, actor: string, items: ChecklistItem[], options?: {supervisor?: boolean}): {taskId: string; checklist: ChecklistProgress; kept?: string[]; note?: string};
+  /** The task exactly as it was given out; getTask shows how it stands now. */
+  taskSpecification(taskId: string): WorkflowTaskInput;
   reviewPacket(candidateId: string): {problem: string; acceptance: string; baseline: string; gates: VerificationGate[]; candidate: Candidate; instructions: string; contributions: {taskId:string;candidateRef:ArtifactRef}[]; checklist?: ChecklistProgress; parts?: {id: string; title: string; acceptance: string; test: string; taskId: string | null; candidateId: string | null}[]};
   checkGates(gates: VerificationGate[]): void;
   /** Splits a task into small parts (factory_plan_parts); its owner or the supervisor calls it. */
@@ -95,6 +97,7 @@ export interface WorkflowClient {
   call(name: string, args?: Record<string,unknown>): Promise<unknown>;
   tasks(): Promise<{tasks: WorkflowTask[]}>;
   task(taskId: string): Promise<WorkflowTask>;
+  taskSpecification(taskId: string): Promise<WorkflowTaskInput>;
   createTask(input: WorkflowTaskInput): Promise<WorkflowTask>;
   assignTask(input:Omit<WorkflowTaskInput,'reviewerId'>):Promise<WorkflowTask>;
   review(candidateId:string,verdict:Review):Promise<WorkflowTask>;
@@ -125,7 +128,7 @@ export function launchWorkflowComparison(manifest: ComparisonManifest, options: 
 export function summarizeWorkflowComparison(manifest: ComparisonManifest, records: {arm: string; taskId: string; outcome: 'accepted' | 'failed' | 'interrupted' | 'pending'; evidenceRef?: ArtifactRef; evaluatorRevision?: string; inputDigest?: string; [key: string]: unknown}[]): {comparisonId: string; manifestDigest: string; results: Record<string,unknown>};
 
 export interface WorkspaceManifest {schemaVersion:1;kind:'workspace-snapshot';directories:string[];omitted:string[];files:{path:string;size:number;mode:number;chunks:{ref:ArtifactRef;size:number}[]}[]}
-export function captureWorkspace(store:FactoryArtifactStore,cwd:string,options?:{paths?:string[];exclude?:string[];rootExclude?:string[];baseline?:string}):{source:WorkspaceSourceIdentity;artifact:Artifact;artifacts:Artifact[];objects:{ref:ArtifactRef;size:number}[]};
+export function captureWorkspace(store:FactoryArtifactStore,cwd:string,options?:{paths?:string[];exclude?:string[];rootExclude?:string[];omitUnsupported?:boolean;baseline?:string}):{source:WorkspaceSourceIdentity;artifact:Artifact;artifacts:Artifact[];objects:{ref:ArtifactRef;size:number}[]};
 export function materializeWorkspace(store:FactoryArtifactStore,ref:ArtifactRef,cwd:string):WorkspaceManifest;
 export function verifyWorkspaceArtifacts(store:FactoryArtifactStore,ref:ArtifactRef):WorkspaceManifest;
 export function readWorkspaceFile(store:FactoryArtifactStore,ref:ArtifactRef,path:string,options?:{offset?:number;length?:number}):{snapshot:ArtifactRef;path:string;offset:number;size:number;nextOffset:number;done:boolean;text:string;base64:string};

@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   autoscalePolicy,
   createGpuPoolOperator,
   readGpuPoolStatus,
+  rendezvousRank,
   runpodModelsBackend,
 } from '../src/pools/index.mjs';
 import { GPU_KEY, call, startFakeUpstream } from './support/fake-upstream.mjs';
@@ -94,7 +96,6 @@ function httpReplicaModel(name, profile, startServer, { bootTicks = 0 } = {}) {
 
 test('GpuPoolOperator: cold start queues cleanly, wakes scale-up, enforces slow-lane order, rolls v1->v2 and scales back to zero', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'factory-gpu-pool-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const servers = [];
   const startServer = async id => {
@@ -119,7 +120,8 @@ test('GpuPoolOperator: cold start queues cleanly, wakes scale-up, enforces slow-
     now: () => now,
   });
   await pool.start();
-  t.after(() => pool.stop());
+  // In this order: stopping writes the pool's state once more.
+  t.after(async () => { await pool.stop(); rmSync(dir, { recursive: true, force: true }); });
 
   // 1. Pre-charge heavy user above heavyAt so priority ordering is testable on cold start.
   pool.lane.charge('heavy-user', 500);
@@ -305,4 +307,138 @@ test('GpuPoolOperator: servesOnDemand backend with staticEndpoints opens capacit
   const res = await pending;
   assert.equal(res.status, 200);
   assert.equal(floor, 1);
+});
+
+// A backend that counts what is asked of it; `endpoints` gives it addresses of its own.
+function countingBurst(extra = {}) {
+  const burst = {
+    n: 0, observed: 0, scales: [],
+    async observe() { burst.observed += 1; return { ready: burst.n, starting: 0, stopped: 0, failed: 0, replicas: [] }; },
+    async scaleTo(n) { burst.scales.push(n); burst.n = n; return { ready: n, started: [], stopped: [] }; },
+    async retire() { burst.n = 0; return { removed: [] }; },
+    ...extra,
+  };
+  return burst;
+}
+const upstream = async (t, options = {}) => { const fake = await startFakeUpstream({ key: GPU_KEY, delayMs: 1, tickMs: 1, ...options }); t.after(() => fake.close()); return fake; };
+const ask = (pool, path = '/v1', extra = {}) => call(`${pool.url}${path}/chat/completions`, { headers: { authorization: `Bearer ${pool.clientKey}` }, body: chatBody(extra) });
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+test('GpuPoolOperator: retire() waits for a control step under way, so no GPU is started behind it', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const burst = countingBurst();
+  const observe = burst.observe;
+  burst.observe = async () => { const seen = await observe(); await gate; return seen; };
+  const pool = createGpuPoolOperator({ burst, policy: { seatsPerReplica: 1, burstMin: 1, burstMax: 2 }, router: false });
+  const tick = pool.tick(), retired = pool.retire();
+  const during = pool.tick();
+  release();
+  await Promise.all([tick, retired, during]);
+  assert.equal(burst.n, 0);
+  assert.deepEqual(burst.scales, [1]);
+});
+
+test('GpuPoolOperator: requests a warm pool serves at once do not each cost a control step', async t => {
+  const fake = await upstream(t);
+  const burst = countingBurst({ async endpoints() { return burst.n ? [{ id: 'r1', baseUrl: fake.url, key: GPU_KEY }] : []; } });
+  const pool = createGpuPoolOperator({ burst, policy: { seatsPerReplica: 50, burstMin: 1, burstMax: 1 }, intervalMs: 60_000 });
+  await pool.start();
+  const ac = new AbortController(), loop = pool.run({ signal: ac.signal });
+  t.after(async () => { ac.abort(); await loop; });
+  for (let i = 0; i < 100 && pool.lane.snapshot().capacity === 0; i++) await pause(10);
+  const before = burst.observed;
+  for (let i = 0; i < 20; i++) assert.equal((await ask(pool)).status, 200);
+  assert.ok(burst.observed - before <= 1, `${burst.observed - before} steps for 20 requests`);
+});
+
+test('GpuPoolOperator: a fixed machine serves from its static address while no burst pod is up yet', async t => {
+  const fixed = await upstream(t), pod = await upstream(t);
+  let up = false; // the burst pod is wanted from the start, but not serving yet
+  const burst = countingBurst({ async endpoints() { return up ? [{ id: 'r1', baseUrl: pod.url, key: GPU_KEY, inputModalities: ['text', 'image'] }] : []; },
+    async inputModalities() { return up ? ['text', 'image'] : null; } });
+  const pool = createGpuPoolOperator({ burst, staticEndpoints: [{ id: 'own', url: fixed.url, key: GPU_KEY, inputModalities: ['text'] }],
+    policy: { seatsPerReplica: 4, targetFill: 1, baseline: 1, burstMin: 1, burstMax: 2 } });
+  await pool.start();
+  t.after(() => pool.stop());
+  let status = await pool.tick();
+  assert.deepEqual([status.lane.capacity, status.endpoints.map(e => e.id)], [4, ['base-own']]);
+  assert.equal((await ask(pool)).status, 200);
+  assert.equal(fixed.requests.length, 1);
+  up = true;
+  status = await pool.tick();
+  assert.deepEqual([status.lane.capacity, status.endpoints.map(e => e.id)], [8, ['base-own', 'r1']]);
+  assert.deepEqual(status.inputModalities, ['text'], 'what every machine reads');
+});
+
+test('GpuPoolOperator: state files that cannot be written are a reported problem, not the end of the loop', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'factory-gpu-pool-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const burst = countingBurst(), lines = [];
+  const pool = createGpuPoolOperator({ burst, directory: dir, router: false, policy: { seatsPerReplica: 1, burstMin: 1, burstMax: 1 }, log: line => lines.push(line) });
+  await pool.tick();
+  rmSync(join(dir, 'pool'), { recursive: true, force: true });
+  await pool.tick();
+  assert.equal(readGpuPoolStatus(dir).ticks, 2, 'a deleted folder is made again');
+  rmSync(join(dir, 'pool'), { recursive: true, force: true });
+  writeFileSync(join(dir, 'pool'), 'a file where the folder was');
+  for (let i = 0; i < 2; i++) assert.match((await pool.tick()).problems.join(), /State files could not be written/);
+  assert.equal(lines.filter(line => /could not be written/.test(line)).length, 1, 'said once');
+  await pool.stop();
+});
+
+test('GpuPoolOperator: run() without a router keeps the process alive between steps', () => {
+  const script = `import { createGpuPoolOperator } from ${JSON.stringify(new URL('../src/pools/index.mjs', import.meta.url).href)};
+    const none = { ready: 0, starting: 0, stopped: 0, failed: 0, replicas: [] };
+    const pool = createGpuPoolOperator({ router: false, intervalMs: 50, startingIntervalMs: 10, policy: { seatsPerReplica: 1, burstMax: 1 },
+      burst: { async observe() { if (pool.ticks >= 3) pool.stop(); return none; }, async scaleTo() {}, async retire() {} } });
+    await pool.run(); console.log('steps ' + pool.ticks);`;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 30_000 });
+  assert.equal(result.stdout.trim(), 'steps 3', result.stderr);
+});
+
+test('GpuPoolOperator: one failed answer takes a GPU out for a moment, not for good, and never refuses a pool with one GPU', async t => {
+  const a = await upstream(t), b = await upstream(t);
+  const burst = countingBurst({ async endpoints() { return [{ id: 'r1', baseUrl: a.url, key: GPU_KEY }, { id: 'r2', baseUrl: b.url, key: GPU_KEY }].slice(0, burst.n); } });
+  burst.n = 2;
+  const pool = createGpuPoolOperator({ burst, policy: { seatsPerReplica: 8, burstMin: 2, burstMax: 2 }, timeouts: { downMs: 40 } });
+  await pool.start();
+  t.after(() => pool.stop());
+  await pool.tick();
+  a.options.status = 500;
+  for (let i = 0; i < 6; i++) assert.equal((await ask(pool, `/t/warm-${i}/v1`)).status, 200);
+  a.options.status = 200;
+  const before = a.requests.length;
+  await pause(60);
+  for (let i = 0; i < 30; i++) assert.equal((await ask(pool, `/t/new-${i}/v1`)).status, 200);
+  assert.ok(a.requests.length - before > 3, `r1 got ${a.requests.length - before} of 30 new tasks after it recovered`);
+
+  const lonely = createGpuPoolOperator({ burst: countingBurst({ n: 1, async endpoints() { return [{ id: 'r1', baseUrl: a.url, key: GPU_KEY }]; } }), policy: { seatsPerReplica: 8, burstMin: 1, burstMax: 1 } });
+  await lonely.start();
+  t.after(() => lonely.stop());
+  await lonely.tick();
+  a.options.status = 500;
+  assert.equal((await ask(lonely)).status, 502);
+  a.options.status = 200;
+  assert.equal((await ask(lonely)).status, 200, 'the only GPU is tried again at once');
+  assert.throws(() => lonely.modelProvider({ taskIds: ['has space'] }), /task id/);
+});
+
+test('GpuPoolOperator: scaling down never cuts an answer short', async t => {
+  let now = 0;
+  const models = ['pod-a', 'pod-b'].map(id => httpReplicaModel(id, { version: 'v1' }, () => upstream(t, { delayMs: 600, tickMs: 20 })));
+  for (const model of models) { const stop = model.stop; model.stop = async () => { await model.server.close(); return stop.call(model); }; }
+  const burst = runpodModelsBackend({ models, keepStopped: 2, clock: () => now });
+  const pool = createGpuPoolOperator({ burst, policy: { seatsPerReplica: 4, targetFill: 1, burstMax: 2, scaleDownAfterS: 60 }, now: () => now });
+  await pool.start();
+  t.after(() => pool.stop());
+  await burst.scaleTo(2); await burst.settle(); await pool.tick();
+  const task = Array.from({ length: 50 }, (_, i) => `t${i}`).find(id => rendezvousRank(id, ['r1', 'r2'])[0] === 'r2');
+  const answer = ask(pool, `/t/${task}/v1`);
+  for (let i = 0; i < 100 && !models[1].server.requests.length; i++) await pause(5);
+  await pool.tick(); now += 61_000;
+  assert.deepEqual((await pool.tick()).applied.stopped, ['r1'], 'the pod without work goes');
+  await burst.settle();
+  assert.equal((await answer).status, 200);
+  assert.equal(models[1].status().phase, 'ready');
 });

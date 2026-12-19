@@ -1,11 +1,12 @@
-import { isAbsolute, resolve } from 'node:path';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { dirname, isAbsolute, resolve } from 'node:path';
+import { accessSync, constants, existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { FactoryControl, FactoryError, digest } from './control.mjs';
 import { executeEffect } from './gateway.mjs';
 
-function completedEffect(control, lease, key, kind, request) {
+/** The recorded success of exactly this operation of this task, from whichever attempt, or null while there is none. */
+export function completedEffect(control, lease, key, kind, request) {
   let effect;
   try { effect = control.effect(key); }
   catch (error) { if (error.code === 'EFFECT') return null; throw error; }
@@ -14,6 +15,14 @@ function completedEffect(control, lease, key, kind, request) {
     throw new FactoryError('CONFLICT', 'Effect identity belongs to another operation.');
   }
   return effect.state === 'succeeded' ? effect : null;
+}
+
+/** Refuses an output path whose folder cannot take the answer, before the call that would produce it is made. */
+export function requireOutputFolder(outputPath) {
+  const folder = dirname(outputPath);
+  let usable = false;
+  try { accessSync(folder, constants.W_OK); usable = statSync(folder).isDirectory(); } catch {}
+  if (!usable) throw new FactoryError('OUTPUT_FOLDER', `The output folder ${folder} does not exist or cannot be written to. Create it first.`);
 }
 
 export function conversationEffectKey(worker, conversationId) {
@@ -105,6 +114,7 @@ export class FactorySwarmEngine {
         return { dispatched: false, effect: previous };
       }
       if (existsSync(outputPath)) throw new FactoryError('OUTPUT', 'Output path already exists before dispatch.');
+      requireOutputFolder(outputPath);
       return executeEffect(control, lease,
         { key, kind: 'flow_call', request },
         () => this.adapter.call(worker, input), { outputPath });

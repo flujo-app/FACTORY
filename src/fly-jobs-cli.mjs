@@ -12,7 +12,8 @@ export const FLY_JOBS_USAGE = `Usage: factory fly-jobs <ensure-app|list|sweep|st
   sweep        delete machines past their deadline and volumes no machine uses (--dry-run only reports)
   stop-all     delete every machine and volume of the app (or of --run); exit 0 only when nothing is left;
                with --check delete nothing: exit 0 when nothing is left, 1 otherwise
-  meter        cost so far from a prices file (--prices, format factory.fly-prices/1)
+  meter        cost so far from a prices file (--prices, format factory.fly-prices/1); needs the run's
+               --directory to count machines that are already gone
 Options: [--org <org>] [--run <id>] [--all] [--check] [--dry-run] [--older-than-s N] [--prices <file>]
          [--directory <absolute folder for the journal>] [--flujo-cloud <absolute folder>] [--json]
 The app pattern is a regular expression that starts with ^ and ends with $ (for example '^tmp-[a-z0-9-]+$');
@@ -68,11 +69,12 @@ function describe(command, result, { app, org }) {
       ...result.errors.map(e => `not done: ${e.id}: ${e.message}`)].join('\n');
   }
   if (command === 'stop-all') {
-    const { machines, volumes } = result.left;
-    const left = machines.length || volumes.length ? `Left: ${plural(machines.length, 'machine')} and ${plural(volumes.length, 'volume')}: ${[...machines, ...volumes].join(' ')}` : 'Nothing is left.';
-    return [left, ...(result.errors ?? []).map(e => `not done: ${e.id}: ${e.message}`)].join('\n');
+    const { machines, volumes } = result.left, open = result.openCreates;
+    const left = machines.length || volumes.length ? `Left: ${plural(machines.length, 'machine')} and ${plural(volumes.length, 'volume')}: ${[...machines, ...volumes].join(' ')}` : open.length ? 'Nothing is listed.' : 'Nothing is left.';
+    return [left, ...open.map(c => `still open: the create of ${c.name} asked for at ${c.requestedAt} may still appear; run this again`), ...(result.errors ?? []).map(e => `not done: ${e.id}: ${e.message}`)].join('\n');
   }
-  return `${result.usd} USD for ${plural(result.machines.length, 'machine')} and ${plural(result.volumes.length, 'volume')} (from the prices file).`;
+  return `${result.usd} USD for ${plural(result.machines.length, 'machine')} and ${plural(result.volumes.length, 'volume')} (from the prices file).${
+    result.existingOnly ? ' Only what exists now is counted: machines already gone are in the journal of their run, so give its --directory.' : ''}`;
 }
 
 /**
@@ -116,7 +118,8 @@ export async function runFlyJobsCli(argv, { stdout = process.stdout, stderr = pr
       if (!result.ok) exitCode = 1;
     } else {
       await jobs.list({ all: true });
-      result = jobs.meter({ prices, all });
+      // A temporary journal knows only what the list just showed, never what was deleted before.
+      result = { ...jobs.meter({ prices, all }), existingOnly: Boolean(temporary) };
     }
     stdout.write(`${options['--json'] ? JSON.stringify({ schema: FLY_JOBS_SCHEMA, command, app: scope.app, run: scope.runId, result }) : describe(command, result, scope)}\n`);
     return exitCode;

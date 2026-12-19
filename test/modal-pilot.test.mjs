@@ -17,7 +17,8 @@ async function fixture(t, settings = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'factory-modal-test-'));
   const runDirectory = path.join(directory, 'run'), sourceEvidencePath = path.join(directory, 'source.json');
   await writeFile(sourceEvidencePath, JSON.stringify({ source: SOURCE, fixtureAlreadyExists: false }));
-  const options = { runId: 'offline-modal', runDirectory, sourceEvidencePath, spendingPath: path.join(directory, 'spending.sqlite') };
+  const options = { runId: 'offline-modal', runDirectory, sourceEvidencePath, spendingPath: path.join(directory, 'spending.sqlite'),
+    modulePath: path.join(directory, 'managed.mjs'), pythonPath: path.join(directory, 'python') };
   const calls = [], payloads = [], httpCalls = [], notifications = [], protections = [], models = [], flows = [];
   let resourceState = {};
   const persist = async () => writeFile(path.join(runDirectory, 'resources.private.json'), JSON.stringify(resourceState));

@@ -6,7 +6,7 @@ import { LocalWorkers, localWorkerPrompt } from './local-workers.mjs';
 import { localBoard, localBoardInstructions } from './local-board.mjs';
 import { memberBoard } from './member-board.mjs';
 import { FactoryWorkflow } from './workflows/engine.mjs';
-import { TeamFeed } from './team-feed.mjs';
+import { TeamFeed, locked } from './team-feed.mjs';
 
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 
@@ -172,33 +172,46 @@ export class FactoryTeamMember {
    * Waits, without using any AI, until this agent has something new to do (reason "work"), work it left undone is
    * offered again (reason "nudge", after `nudgeMs`, each time twice as late), or its team is finished (reason
    * "done"). Resolves at once when something new is already waiting. `signal` ends the wait (reason "aborted").
-   * While it waits, tasks past their time limit are released every `limitCheckMs`.
+   * While it waits, tasks past their time limit are released every `limitCheckMs`. A board another process holds for a
+   * moment never ends the wait: it looks again, and an aborted wait then reports what it saw last.
    */
   waitForWork({ signal, nudgeMs = 60000, limitCheckMs = 30000 } = {}) {
     const enforce = () => { try { this.#team.enforceLimits(); } catch { /* a passing lock: the next check tries again */ } };
     enforce();
+    let last;
+    const look = () => last = this.pending();
     const check = () => {
-      const now = this.pending();
+      const now = look();
+      // With nothing left to do, whatever comes next is new, even if it looks like something offered before.
+      if (!now.actions.length) this.#seen = undefined;
       if (now.done) return { reason: 'done', ...now };
       if (now.actions.length && now.fingerprint !== this.#seen) { this.#seen = now.fingerprint; this.#nudges = 0; return { reason: 'work', ...now }; }
       return null;
     };
     const ready = check();
     if (ready) return Promise.resolve(ready);
-    const waiting = this.pending().actions.length > 0;
-    return new Promise(resolveWait => {
+    const waiting = last.actions.length > 0;
+    return new Promise((resolveWait, rejectWait) => {
       let timer = null, settled = false;
       const limits = setInterval(enforce, limitCheckMs);
       limits.unref?.();
-      const finish = value => {
+      const finish = (value, settle = resolveWait) => {
         if (settled) return; settled = true;
-        stop(); clearTimeout(timer); clearInterval(limits); signal?.removeEventListener('abort', onAbort); resolveWait(value);
+        stop(); clearTimeout(timer); clearInterval(limits); signal?.removeEventListener('abort', onAbort); settle(value);
       };
-      const onAbort = () => finish({ reason: 'aborted', ...this.pending() });
+      const onAbort = () => { try { look(); } catch { /* The board cannot be read now: what was seen last has to do. */ } finish({ reason: 'aborted', ...last }); };
+      const nudge = () => {
+        try { look(); }
+        catch (error) {
+          if (!locked(error)) { finish(error, rejectWait); return; }
+          timer = setTimeout(nudge, Math.min(nudgeMs, 1000)); timer.unref?.();
+          return;
+        }
+        this.#nudges++; this.#seen = last.fingerprint; finish({ reason: 'nudge', ...last });
+      };
       const stop = this.#team.subscribe(() => { try { const value = check(); if (value) finish(value); } catch { /* A passing lock: the next change looks again. */ } });
       if (waiting) {
-        timer = setTimeout(() => { this.#nudges++; const now = this.pending(); this.#seen = now.fingerprint; finish({ reason: 'nudge', ...now }); },
-          Math.min(1800000, nudgeMs * 2 ** this.#nudges));
+        timer = setTimeout(nudge, Math.min(1800000, nudgeMs * 2 ** this.#nudges));
         timer.unref?.();
       }
       signal?.addEventListener('abort', onAbort, { once: true });

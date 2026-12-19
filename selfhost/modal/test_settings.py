@@ -4,8 +4,10 @@
 """
 import base64
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -211,9 +213,11 @@ class Discovery(unittest.TestCase):
 
 
 class DeployScript(unittest.TestCase):
-    def run_script(self, request):
+    def run_script(self, request, **env):
         return subprocess.run([sys.executable, '-B', str(HERE / 'deploy.py')], input=json.dumps(request), capture_output=True,
-                              text=True, check=False)
+                              text=True, check=False,
+                              # Never the real account file of this computer.
+                              env={**os.environ, 'MODAL_CONFIG_PATH': str(HERE / 'no-such-file.toml'), **env})
 
     def test_describe_needs_no_modal_and_prints_one_json_line(self):
         result = self.run_script({'action': 'describe', 'appName': NEMOTRON, 'profile': 'nemotron', 'overrides': {'variant': 'fast'}})
@@ -224,6 +228,19 @@ class DeployScript(unittest.TestCase):
         self.assertEqual(described['settings']['model'], 'nemotron-3.5-super-vl')
         self.assertEqual(described['settings']['variant'], 'fast')
         self.assertEqual(described['hints']['compact_tokens'], 80000)
+
+    def test_describe_names_the_modal_environment(self):
+        # The caller keeps it, so `stop` and `retire` look where the model was deployed. A stand-in package: no account.
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / 'modal').mkdir()
+            (Path(folder) / 'modal' / '__init__.py').write_text('', encoding='utf-8')
+            for value, expected in (("'staging'", 'staging'), ('None', '')):
+                (Path(folder) / 'modal' / 'config.py').write_text(f'config = {{"environment": {value}}}\n', encoding='utf-8')
+                described = self.run_script({'action': 'describe', 'appName': QWEN, 'profile': 'qwen'}, PYTHONPATH=folder)
+                self.assertEqual(json.loads(described.stdout)['environment'], expected)
+            (Path(folder) / 'modal' / 'config.py').write_text('raise RuntimeError("no profile")\n', encoding='utf-8')
+            described = self.run_script({'action': 'describe', 'appName': QWEN, 'profile': 'qwen'}, PYTHONPATH=folder)
+            self.assertIsNone(json.loads(described.stdout)['environment'])
 
     def test_refusals_are_one_safe_json_line(self):
         result = self.run_script({'action': 'describe', 'appName': QWEN, 'profile': 'qwen', 'overrides': {'gpu': 'TPU'}})

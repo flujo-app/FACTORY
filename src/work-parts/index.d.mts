@@ -21,7 +21,7 @@ export type Amounts = Record<string, number>;
 export interface PlannedPart { id: string; dependsOn: string[]; wave: number; [key: string]: unknown }
 export interface PartPlan { parts: PlannedPart[]; stages: string[]; digest: string; createdAt: number; [key: string]: unknown }
 export interface PartAttempt { attempt: number; outcome: 'done' | 'failed'; reason?: string | null; startedAt: number | null; endedAt: number; spent: Amounts; output?: string }
-export interface PartState { id: string; status: PartStatus; attempt: number; stage: string | null; inputs: Record<string, string>; output: string | null; spent: Amounts; reserved: Amounts; history: PartAttempt[]; why?: string | null; staleBecause?: string[]; startedAt?: number; finishedAt?: number; updatedAt?: number }
+export interface PartState { id: string; status: PartStatus; attempt: number; stage: string | null; inputs: Record<string, string>; output: string | null; spent: Amounts; reserved: Amounts; history: PartAttempt[]; why?: string | null; staleBecause?: string[]; /** While running: the inputs that were delivered in another version since it started. */ changed?: Record<string, string>; startedAt?: number; finishedAt?: number; updatedAt?: number }
 /** Where a ledger keeps its records; every call is synchronous. */
 export interface LedgerStore { readPlan(): PartPlan | null; writePlan(plan: PartPlan): void; readPart(id: string): PartState | null; writePart(state: PartState): void }
 /** plan.json and parts/<id>.json in a folder, each written atomically. */

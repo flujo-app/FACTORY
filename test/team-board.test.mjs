@@ -2,11 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { FactoryWorkflow, captureWorkspace } from '../src/workflows/index.mjs';
+import { memberBoard } from '../src/member-board.mjs';
+import { callWorkflowTool } from '../src/workflows/tools.mjs';
 import { Factory, FactoryControl, FactoryTeam, LocalWorkers, jobBoardGuide, localBoard, localWorkerPrompt } from '../src/public-sdk.mjs';
 import { startPresentationServer } from '../src/presentation.mjs';
 import { tempDir } from './support/temp-dir.mjs';
@@ -279,4 +283,179 @@ test('a worker\'s instructions always keep the job-board part, whatever text rep
   const prompt = JSON.parse(readFileSync(out, 'utf8')).args[1];
   assert.ok(prompt.startsWith(guide));
   assert.ok(prompt.endsWith('Only my own words.'));
+});
+
+test('a member is woken by every new message, also when it looks just like one it already read', async t => {
+  const { team } = teamBoard('factory-team-second-mail-');
+  t.after(() => team.close());
+  const root = team.supervisor(), b1 = team.member('b1');
+  await root.call('factory_assign', { taskId: 'guide', assignee: 'lead', problem: 'Write the guide', acceptance: 'One section', verificationPolicy: policy });
+  const tell = text => root.call('factory_message', { recipient: 'b1', text });
+  await tell('first');
+  assert.equal((await b1.waitForWork()).reason, 'work');
+  await b1.call('factory_inbox', {});
+  // While it waits with nothing to do.
+  const waiting = b1.waitForWork({ signal: AbortSignal.timeout(5000) });
+  await tell('second');
+  assert.equal((await waiting).reason, 'work');
+  // And when it came in before the wait, in the place of the one just read: at once, not after a nudge.
+  await b1.call('factory_inbox', {});
+  await tell('third');
+  assert.equal((await b1.waitForWork({ signal: AbortSignal.timeout(5000) })).reason, 'work');
+});
+
+test('a board another process holds for a moment never takes the host app down', async t => {
+  const { team } = teamBoard('factory-team-held-');
+  t.after(() => team.close());
+  const root = team.supervisor(), b1 = team.member('b1');
+  await root.call('factory_assign', { taskId: 'guide', assignee: 'lead', problem: 'Write the guide', acceptance: 'One section', verificationPolicy: policy });
+  await root.call('factory_message', { recipient: 'b1', text: 'hello' });
+  assert.equal((await b1.waitForWork()).reason, 'work');
+  const pending = b1.pending.bind(b1);
+  let held = 0;
+  const hold = () => { b1.pending = () => { held++; throw Object.assign(new Error('database is locked'), { errcode: 5 }); }; };
+
+  const stop = new AbortController(), aborted = b1.waitForWork({ signal: stop.signal });
+  hold(); stop.abort();
+  const last = await aborted;
+  assert.deepEqual([last.reason, last.unread], ['aborted', 1], 'it reports what it saw last');
+  assert.equal(held, 1);
+
+  b1.pending = pending;
+  const nudged = b1.waitForWork({ nudgeMs: 20 });
+  hold();
+  await until(() => held >= 3);
+  b1.pending = pending;
+  assert.equal((await nudged).reason, 'nudge', 'the work is offered again once the board is free');
+
+  const broken = b1.waitForWork({ nudgeMs: 20 });
+  b1.pending = () => { throw new Error('the board is gone'); };
+  await assert.rejects(broken, /the board is gone/, 'any other failure ends the wait, not the process');
+});
+
+test('two senders may use the same message id: both are read, and an answer goes to the right one', async t => {
+  const { team } = teamBoard('factory-team-same-id-');
+  t.after(() => team.close());
+  const lead = team.member('lead'), b1 = team.member('b1'), b2 = team.member('b2');
+  await b1.call('factory_message', { recipient: 'lead', text: 'from b1', messageId: 'q1' });
+  await b2.call('factory_message', { recipient: 'lead', text: 'from b2', messageId: 'q1' });
+  await assert.rejects(lead.call('factory_message', { replyTo: 'q1', text: 'Which?' }), /b1 and b2 each sent you a message q1: name the recipient/);
+  await lead.call('factory_message', { recipient: 'b2', replyTo: 'q1', text: 'For b2' });
+  assert.deepEqual((await b1.call('factory_inbox', {})).messages, []);
+  assert.deepEqual((await b2.call('factory_inbox', {})).messages.map(message => [message.text, message.replyTo]), [['For b2', 'q1']]);
+  // One page at a time marks exactly what it shows.
+  const page = await lead.call('factory_inbox', { limit: 1 });
+  assert.deepEqual([page.messages.length, page.unread], [1, 1]);
+  const rest = await lead.call('factory_inbox', {});
+  assert.deepEqual([rest.messages.length, rest.unread], [1, 0]);
+  assert.notEqual(rest.messages[0].from, page.messages[0].from);
+  // An id in a list stands for every message that has it.
+  await b1.call('factory_message', { recipient: 'lead', text: 'more', messageId: 'q2' });
+  await b2.call('factory_message', { recipient: 'lead', text: 'more', messageId: 'q2' });
+  assert.equal((await lead.call('factory_inbox', { markRead: ['q2'] })).unread, 0);
+});
+
+test('looking at a board writes nothing and does not wait for its writers; a board that lacks something is still completed', () => {
+  const database = join(tempDir('factory-team-look-'), 'team.sqlite');
+  new Factory(database).createSwarm({ mission: 'Look', agents: [{ id: 'a' }] });
+  const look = () => { const workflow = new FactoryWorkflow(database); try { return memberBoard(workflow, 'a'); } finally { workflow.close(); } };
+  look();
+  const writer = new DatabaseSync(database);
+  try {
+    writer.exec('PRAGMA user_version=1'); // opens its write-ahead log
+    const before = statSync(database + '-wal').size;
+    for (let n = 0; n < 3; n++) look();
+    assert.equal(statSync(database + '-wal').size, before, 'nothing was written');
+    writer.exec('BEGIN IMMEDIATE');
+    assert.equal(look().open, 0, 'a writer at work does not hold up a look');
+    writer.exec('COMMIT');
+    // A board of an older release lacks the newer tables, whichever they are.
+    const stream = writer.prepare('SELECT stream FROM workflow_meta').get().stream;
+    writer.exec('DROP TABLE message_reads; DROP TABLE workflow_turns; DROP TABLE workflow_part_tasks; DROP INDEX active_branch;');
+    look();
+    const names = writer.prepare('SELECT name FROM sqlite_master').all().map(row => row.name);
+    for (const name of ['message_reads', 'workflow_turns', 'workflow_part_tasks', 'active_branch']) assert.ok(names.includes(name), name);
+    assert.equal(writer.prepare('SELECT stream FROM workflow_meta').get().stream, stream, 'it is still the same board');
+  } finally { writer.close(); }
+});
+
+test('several processes opening a brand-new board at the same moment all get a whole one', async () => {
+  const dir = tempDir('factory-team-new-board-'), engine = new URL('../src/workflows/engine.mjs', import.meta.url).href;
+  const children = Array.from({ length: 6 }, () => spawn(process.execPath, ['--input-type=module', '-e', `
+    const { FactoryWorkflow } = await import(${JSON.stringify(engine)});
+    process.stdin.on('data', line => {
+      const { database, at } = JSON.parse(line);
+      while (Date.now() < at);
+      try {
+        const workflow = new FactoryWorkflow(database);
+        console.log(workflow.db.prepare('SELECT stream FROM workflow_meta').get().stream, workflow.db.prepare('SELECT count(*) AS n FROM sqlite_master').get().n > 20);
+        workflow.close();
+      } catch (error) { console.log(error.message); }
+    });
+    console.log('ready');`], { stdio: ['pipe', 'pipe', 'inherit'] }));
+  const said = child => once(child.stdout, 'data').then(([text]) => String(text).trim());
+  try {
+    await Promise.all(children.map(said));
+    // One meeting may miss the moment, twenty do not.
+    for (let round = 0; round < 20; round++) {
+      const line = JSON.stringify({ database: join(dir, `board-${round}.sqlite`), at: Date.now() + 40 });
+      const boards = await Promise.all(children.map(child => { const answer = said(child); child.stdin.write(line); return answer; }));
+      assert.match(boards[0], /^[0-9a-f-]{36} true$/);
+      assert.deepEqual(new Set(boards), new Set([boards[0]]), 'one whole board, the same for all');
+    }
+  } finally { await Promise.all(children.map(child => { const ended = once(child, 'close'); child.stdin.end(); return ended; })); }
+});
+
+test('a hand-in by another process halfway through a look at the board never breaks that look', async t => {
+  const { dir, database, team } = teamBoard('factory-team-halfway-');
+  writeFileSync(join(dir, 'part.md'), '# Part\n');
+  t.after(() => team.close());
+  const b1 = team.member('b1');
+  await team.supervisor().call('factory_assign', { taskId: 'part', assignee: 'b1', problem: 'Write a section', acceptance: 'A section', verificationPolicy: policy });
+  await b1.call('factory_workflow', { action: 'claim', taskId: 'part' });
+  const reader = new FactoryWorkflow(database), writer = new FactoryWorkflow(database);
+  try {
+    const { reviewerId } = writer.getTask('part');
+    // The look has read the task's own row; before it reads the rest, the builder hands in.
+    const task = reader.control.task.bind(reader.control);
+    let handedIn = false;
+    reader.control.task = id => {
+      if (!handedIn) {
+        handedIn = true;
+        const { source, artifacts } = captureWorkspace(writer.artifacts, dir, { paths: ['part.md'] });
+        writer.submit('part', 'b1', { submissionId: 'part-v1', source, artifacts, summary: 'The section.' });
+      }
+      return task(id);
+    };
+    const during = memberBoard(reader, reviewerId);
+    assert.deepEqual([handedIn, during.actions], [true, []], 'the look shows the board as it was when it began');
+    assert.deepEqual(memberBoard(reader, reviewerId).actions, [{ taskId: 'part', action: 'review', candidateId: 'part-v1' }]);
+  } finally { reader.close(); writer.close(); }
+});
+
+test('factory_workflow get, list and next show one moment of the board, also when a hand-in lands halfway', async t => {
+  for (const action of ['get', 'list', 'next']) {
+    const { dir, database, team } = teamBoard(`factory-team-moment-${action}-`);
+    writeFileSync(join(dir, 'part.md'), '# Part\n');
+    t.after(() => team.close());
+    const b1 = team.member('b1');
+    await team.supervisor().call('factory_assign', { taskId: 'part', assignee: 'b1', problem: 'Write a section', acceptance: 'A section', verificationPolicy: policy });
+    await b1.call('factory_workflow', { action: 'claim', taskId: 'part' });
+    const reader = new FactoryWorkflow(database), writer = new FactoryWorkflow(database);
+    try {
+      const { reviewerId } = writer.getTask('part'), task = reader.control.task.bind(reader.control);
+      let handedIn = false;
+      reader.control.task = id => {
+        if (!handedIn) {
+          handedIn = true;
+          const { source, artifacts } = captureWorkspace(writer.artifacts, dir, { paths: ['part.md'] });
+          writer.submit('part', 'b1', { submissionId: 'part-v1', source, artifacts, summary: 'The section.' });
+        }
+        return task(id);
+      };
+      const look = () => { const seen = callWorkflowTool(reader, reviewerId, 'factory_workflow', { action, taskId: 'part' }); return seen.actions ?? (seen.tasks ?? [seen]).map(shown => [shown.status, shown.candidate?.id ?? null]); };
+      assert.deepEqual([look(), handedIn], [action === 'next' ? [] : [['running', null]], true], action);
+      assert.deepEqual(look(), action === 'next' ? [{ taskId: 'part', action: 'review', candidateId: 'part-v1' }] : [['review', 'part-v1']], action);
+    } finally { reader.close(); writer.close(); }
+  }
 });

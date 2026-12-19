@@ -552,6 +552,32 @@ test('a FLUJO that cannot start is reported, and a stop ends it', async () => {
   assert.ok(program.child.exitCode !== null || program.child.signalCode !== null);
 });
 
+test('stopping FLUJO in the moment it becomes ready still comes to an end', async () => {
+  const program = new FlujoProgram(await programOptions()), ready = program.waitUntilReady.bind(program);
+  let stopped;
+  program.waitUntilReady = async child => { await ready(child); stopped = program.stop(); };
+  await program.start();
+  let timer;
+  const late = new Promise(resolve => { timer = setTimeout(resolve, 15000, 'still waiting'); });
+  assert.equal(await Promise.race([stopped.then(() => 'stopped'), late]), 'stopped');
+  clearTimeout(timer);
+});
+
+test('a FLUJO that runs but never becomes ready is ended, at the first start and at a restart', async () => {
+  // Only the caller got the error; the process went on and kept its port.
+  const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const hanging = { command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)', '--'], startTimeoutMs: 300, stopGraceMs: 300, restartLimit: 1 };
+  const program = new FlujoProgram({ ...hanging, port: await freePort() }), children = [];
+  const spawnProcess = program.spawnProcess.bind(program); program.spawnProcess = () => { const child = spawnProcess(); children.push(child); return child; };
+  await assert.rejects(program.start(), /did not become ready/);
+  assert.equal(children.length, 1); assert.equal(children[0].exitCode !== null || children[0].signalCode !== null, true); assert.equal(alive(children[0].pid), false);
+  // A running one that dies, whose replacement hangs.
+  const exited = new Promise(resolve => program.once('exit', resolve)), first = program.spawnProcess();
+  program.watch(first); program.signal('SIGKILL');
+  await exited;
+  assert.equal(children.length, 3); assert.equal(alive(children[2].pid), false);
+});
+
 test('a driver owns its FLUJO process: it starts it, reports its version and ends with it', async () => {
   const root = fresh();
   const driver = new FlujoSessionDriver({ program: new FlujoProgram(await programOptions()), stateDirectory: join(root, 'state'), modelRecord: () => flujoProviderModel(provider(), { key }), pollMs: 20 });

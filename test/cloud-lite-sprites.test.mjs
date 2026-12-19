@@ -307,3 +307,44 @@ test('the start script is valid bash, keeps the Sprite awake only while the work
   assert.equal(servicePath(''), '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin');
   assert.equal(servicePath('/home/sprite/bin:relative:/opt/tools:/usr/local/bin'), '/usr/local/sbin:/usr/local/bin:/opt/tools');
 });
+
+test('a Sprite whose creation got no answer, or that could not be removed, stays on record until retire deletes it', async () => {
+  // The record was written after the create call and erased after a failed delete: the Sprite went on and nothing knew of it.
+  for (const failure of ['lost answer', 'lost connection']) {
+    const sprites = fakeSprites(), directory = fresh(); let down = false;
+    const fetch = async (url, init = {}) => {
+      if (down) throw new TypeError('fetch failed');
+      const creates = (init.method === 'POST') && new URL(url).pathname === '/v1/sprites', answer = await sprites.fetch(url, init);
+      if (creates && failure === 'lost connection') down = true;
+      if (creates && failure === 'lost answer') { down = true; throw new TypeError('fetch failed'); }
+      return answer;
+    };
+    const fleet = new FactorySpriteLiteFleet({ directory, token: sprites.token, api: API, fetch, auth: auth() });
+    await assert.rejects(fleet.deploy(plan({ machines: 1 }), { bundlePath: bundle(directory) }), /fetch failed/);
+    down = false;
+    const recorded = () => Object.keys(JSON.parse(readFileSync(join(directory, 'sprites-state.json'), 'utf8')).apps[APP]?.machines ?? {});
+    assert.deepEqual([...sprites.state.sprites.keys()], [`${APP}-m0`]); assert.deepEqual(recorded(), [`${APP}-m0`]);
+    await fleet.retire();
+    assert.equal(sprites.state.sprites.size, 0); assert.deepEqual(recorded(), []);
+  }
+  // A create call that is clearly refused made nothing: nothing is recorded, and nothing of that name is deleted.
+  const sprites = fakeSprites(), directory = fresh();
+  const fleet = new FactorySpriteLiteFleet({ directory, token: sprites.token, api: API, auth: auth(),
+    fetch: async (url, init = {}) => init.method === 'POST' && new URL(url).pathname === '/v1/sprites' ? new Response('{"error":"limit"}', { status: 403 }) : sprites.fetch(url, init) });
+  await assert.rejects(fleet.deploy(plan({ machines: 1 }), { bundlePath: bundle(directory) }), /returned 403/);
+  assert.equal(sprites.state.calls.some(call => call.method === 'DELETE'), false);
+  assert.deepEqual(JSON.parse(readFileSync(join(directory, 'sprites-state.json'), 'utf8')).apps[APP].machines, {});
+});
+
+test('an update restarts a Sprite that is still starting, and leaves a stopped one stopped', async () => {
+  // Only "running" counted, so an update during the start stopped the worker and left it stopped.
+  for (const [before, after] of [['starting', 'running'], ['stopped', 'stopped']]) {
+    const { directory, sprites, fleet } = await deployed({ machines: 1 });
+    const service = [...sprites.state.sprites.values()][0].services.get('factory'); service.state.status = before;
+    // The fake keeps the state when the fleet writes the service again, as Sprites do.
+    const fetch = sprites.fetch; fleet.infrastructure = createSpritesInfrastructure({ directory, token: sprites.token, api: API, fetch: async (url, init = {}) => {
+      const answer = await fetch(url, init); if (init.method === 'PUT' && new URL(url).pathname.endsWith('/services/factory')) [...sprites.state.sprites.values()][0].services.get('factory').state.status = before; return answer; } });
+    await fleet.updateRuntime({ bundlePath: bundle(directory, 'next.tgz', `next-${before}`) });
+    assert.equal([...sprites.state.sprites.values()][0].services.get('factory').state.status, after);
+  }
+});

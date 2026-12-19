@@ -37,6 +37,9 @@ process.on('message',async message=>{
             if(old.length)await remove(old);
           }catch(error){process.send?.({type:'evidence.cleanup_pending',error:error.message});}
         },onEvent:event=>process.send?.(event)});
+      // Earlier versions kept the repository's private key in /data/factory. Excluded only now, like the databases above:
+      // the collector binds its first list of exclusions, and a collection that began before this one must still resume.
+      roots[3].exclude.push('deploy_key');
       collector.start();
     }
     if(message.action==='finalize' && collector && !finalizing){

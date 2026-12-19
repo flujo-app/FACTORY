@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, fsync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, fsync, readdirSync, rmSync, symlinkSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { request } from 'node:http';
 import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
@@ -10,6 +12,7 @@ import { FactoryCloudLiteFleet } from '../src/cloud-lite/fleet.mjs';
 import { startCloudLiteCoordinator } from '../src/cloud-lite/server.mjs';
 import { CloudLiteTrace } from '../src/cloud-lite/trace.mjs';
 import { NativeOperatorStop } from '../src/cloud-lite/operator-stop.mjs';
+import { cloudLiteBootstrap } from '../src/cloud-lite/bootstrap.mjs';
 import { collectCloudLiteSnapshot } from '../src/cloud-lite/collect.mjs';
 import { finalizeNativeStopCommand, isCurrentNativeTurn, nativeStopTurn, resumedNativeTurn, resumeRetainedThread, THREAD_RESUME_TIMEOUT_MS } from '../src/cloud-lite/runtime.mjs';
 import { CodexRpc, REQUEST_TIMEOUT_MS, isRequestTimeout } from '../src/cloud-lite/rpc.mjs';
@@ -1244,4 +1247,119 @@ test('thread/resume has its own longer limit and the runtime resumes every agent
   const runtime = readFileSync(new URL('../src/cloud-lite/runtime.mjs', import.meta.url), 'utf8');
   assert.equal(runtime.split("'thread/resume'").length - 1, 1, 'thread/resume is requested only inside resumeRetainedThread');
   assert.match(runtime, /await resumeRetainedThread\(\{ rpc, sessionFile,/);
+});
+
+test('a stop for the same session and turn joins the one that is pending or proven, and only an exact match does', async () => {
+  // At the plan's deadline the host and each machine ask for the same stop. The later one cancelled the earlier one, and
+  // whoever waited for the earlier id waited forever.
+  const p = validateCloudLitePlan({ ...plan(), machines: 1, agentsPerMachine: 1 }), credentials = { 'm0-a0': secret() }, operatorToken = secret(), agent = 'm0-a0';
+  const coordinator = await startCloudLiteCoordinator({ database: join(fresh(), 'board.sqlite'), plan: p, credentials, operatorToken,
+    auth: { accessToken: secret(), chatgptAccountId: 'account' }, githubToken: secret(), host: '127.0.0.1', port: 0 });
+  const post = async (path, body, token = operatorToken) => {
+    const response = await fetch(`http://127.0.0.1:${coordinator.server.address().port}${path}`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const answer = await response.json(); assert.equal(response.status, 200, answer.error); return answer;
+  };
+  const pending = async () => (await post('/commands', {}, credentials[agent])).commands.map(command => command.id);
+  try {
+    const threadId = '01a13940-1da9-76a1-0a6e-af0c060ec3a4', turnId = '01a13941-1da9-76a1-0a6e-af0c060ec3a4', target = { recipient: agent, action: 'stop', expectedThreadId: threadId, expectedTurnId: turnId };
+    coordinator.board.registerSession(agent, threadId);
+    let seq = 0; const trace = (kind, body) => post('/trace', { events: [{ seq: ++seq, kind, body: { threadId, ...body } }] }, credentials[agent]);
+    await trace('native.thread.started', { threadStatus: 'active' }); await trace('native.turn.started', { turn: { id: turnId } });
+    // The machine asks with the session only, as its runtime does; the board fills in the turn.
+    assert.deepEqual(await post('/operator/command', { id: 'deadline', recipient: agent, action: 'stop', expectedThreadId: threadId }), { recorded: true });
+    const fleet = new FactoryCloudLiteFleet({ directory: fresh() }); fleet.state = { plan: p, operations: {} };
+    fleet.request = (path, body) => body === undefined ? Promise.resolve(coordinator.board.snapshot()) : post(path, body);
+    const quiesced = fleet.quiesce({ attempt: 'host', timeoutMs: 5000 });
+    while (!coordinator.board.db.prepare("SELECT 1 FROM cloud_lite_commands WHERE id LIKE 'quiesce-%'").get()) await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(await pending(), ['deadline']);
+    await trace('native.turn.completed', { turn: { id: turnId, status: 'interrupted' } }); await trace('thread/status/changed', { status: { type: 'idle' } });
+    const proof = { expectedThreadId: threadId, expectedTurnId: turnId, threadStatus: 'idle', turn: { id: turnId, status: 'interrupted' } };
+    await trace('native.operator.stop.completed', { commandId: 'deadline', ...proof });
+    assert.equal((await post('/commands', { acknowledge: 'deadline' }, credentials[agent])).acknowledged, true);
+    assert.equal((await quiesced).agents, 1);
+    // Proven and acknowledged: still the same stop, also when the request is repeated, and nothing is left to do for the machine.
+    assert.deepEqual(await post('/operator/command', { id: 'again', ...target }), { recorded: true, stopId: 'deadline' });
+    assert.deepEqual(await post('/operator/command', { id: 'again', ...target }), { recorded: true, stopId: 'deadline' });
+    assert.deepEqual(await pending(), []);
+    assert.equal(coordinator.board.snapshot().agents[0].nativeRuntime.operatorStopReceipt.commandId, 'deadline');
+    // Another turn is another stop, and it replaces the old one as before.
+    assert.deepEqual(await post('/operator/command', { id: 'other-turn', ...target, expectedTurnId: null }), { recorded: true });
+    assert.deepEqual(await pending(), ['other-turn']);
+    // A message ends every standing stop; the same target then needs a new one.
+    await post('/operator/command', { id: 'go-on', recipient: agent, action: 'message', message: 'Go on' });
+    assert.deepEqual(await post('/operator/command', { id: 'again', ...target }), { recorded: true });
+    assert.deepEqual(await post('/operator/command', { id: 'new-stop', ...target }), { recorded: true });
+    assert.deepEqual(await pending(), ['new-stop']);
+  } finally { await coordinator.close(); }
+});
+
+test('the final shutdown stops only agents without a proof and accepts the machine\'s own stop, never one of another session', async () => {
+  const p = { ...validateCloudLitePlan({ ...plan(), machines: 1, agentsPerMachine: 2 }), collection: { url: 'https://archive.invalid' } };
+  const id = (agent, kind) => `01a1394${agent}-1da9-76a1-0a6e-${kind}f0c060ec3a4`;
+  const stopped = (agent, native = {}, receipt = {}) => { const base = { threadId: id(agent, 'a'), threadStatus: 'idle', turnId: id(agent, 'b'), turnStatus: 'interrupted' };
+    return { id: `m0-a${agent}`, nativeRuntime: { ...base, ...native, operatorStopReceipt: { ...base, commandId: `deadline-lite-test-m0-a${agent}`, ...receipt } } }; };
+  const running = agent => ({ id: `m0-a${agent}`, nativeRuntime: { threadId: id(agent, 'a'), threadStatus: 'active', turnId: id(agent, 'b'), turnStatus: 'inProgress' } });
+  const shutdown = async after => {
+    const fleet = new FactoryCloudLiteFleet({ directory: fresh() }); fleet.state = { plan: p, machines: [], operations: {}, status: 'provisioned' };
+    const sent = []; let reads = 0;
+    fleet.command = async agent => { sent.push(agent); return { recorded: true }; };
+    fleet.request = async path => { if (path === '/operator/evidence-seal') throw new Error('all proven'); return { agents: [stopped(0), reads++ < 2 ? running(1) : after] }; };
+    await fleet.verifiedShutdown({ timeoutMs: 0 }).catch(error => { fleet.outcome = error.message; });
+    return { sent, outcome: fleet.outcome };
+  };
+  assert.deepEqual(await shutdown(stopped(1)), { sent: ['m0-a1'], outcome: 'all proven' });
+  for (const wrong of [stopped(1, {}, { threadId: id(2, 'a') }), stopped(1, {}, { turnId: id(2, 'b') }), stopped(1, { threadId: id(2, 'a') }, { threadId: id(2, 'a') }), stopped(1, { turnStatus: 'inProgress' })]) {
+    assert.match((await shutdown(wrong)).outcome, /not all acknowledged stop/);
+  }
+});
+
+test('text that is split in the middle of a character between two chunks arrives unchanged', async () => {
+  const p = plan(), credentials = Object.fromEntries(agentInventory(p).map(agent => [agent.id, secret()]));
+  const coordinator = await startCloudLiteCoordinator({ database: join(fresh(), 'board.sqlite'), plan: p, credentials, operatorToken: secret(), auth: { accessToken: secret(), chatgptAccountId: 'account' }, githubToken: secret(), host: '127.0.0.1', port: 0 });
+  try {
+    const text = 'Größe 🚀 日本', body = Buffer.from(JSON.stringify({ events: [{ seq: 1, kind: 'note', body: { text } }] }));
+    const send = (chunks, end = true) => new Promise((resolve, reject) => {
+      const sending = request({ host: '127.0.0.1', port: coordinator.server.address().port, path: '/trace', method: 'POST', headers: { Authorization: `Bearer ${credentials['m0-a0']}`, 'Content-Type': 'application/json' } }, response => { response.resume(); response.on('end', () => resolve(response.statusCode)); });
+      sending.setNoDelay(true); sending.on('error', reject);
+      void (async () => { for (const chunk of chunks) { sending.write(chunk); await new Promise(next => setTimeout(next, 20)); } if (end) sending.end(); })();
+    });
+    const cut = body.indexOf(Buffer.from('🚀')) + 2;
+    assert.equal(await send([body.subarray(0, cut), body.subarray(cut)]), 200);
+    assert.equal(coordinator.board.events(0, 1)[0].body.text, text);
+    assert.equal(await send([Buffer.alloc(2 * 1024 * 1024, 'x'), Buffer.from('x')]), 400, 'the size limit counts bytes');
+  } finally { coordinator.server.closeAllConnections(); await coordinator.close(); }
+});
+
+test('a capture goes on past a link whose target is gone, and never holds a repository key', async () => {
+  const root = fresh(); mkdirSync(join(root, 'work')); mkdirSync(join(root, 'factory'));
+  writeFileSync(join(root, 'work', 'result.txt'), 'kept'); writeFileSync(join(root, 'factory', 'deploy_key'), 'PRIVATE KEY');
+  // A junction needs no rights on Windows; elsewhere the type is ignored.
+  mkdirSync(join(root, 'gone')); symlinkSync(join(root, 'gone'), join(root, 'work', 'dangling'), 'junction'); rmSync(join(root, 'gone'), { recursive: true });
+  const destination = join(root, '.factory-export-links');
+  await collectCloudLiteSnapshot({ root, runId: 'lite-test', destination });
+  const manifest = JSON.parse(readFileSync(join(destination, 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.files.map(file => file.path), [join('work', 'result.txt')]);
+  assert.deepEqual(manifest.omitted.filter(name => !name.startsWith('.factory-export-')).sort(), [join('factory', 'deploy_key'), join('work', 'dangling')]);
+});
+
+test('writing to a Codex that just ended is no crash of the runtime', async () => {
+  const rpc = new CodexRpc({ command: process.execPath, args: ['-e', ''] });
+  const pending = assert.rejects(rpc.request('thread/read'), /Codex exited/);
+  // What Linux reports for a write after the program ended; nobody listened, which ended the whole process.
+  rpc.child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+  await pending;
+});
+
+test('a prepared machine that restarts keeps its workspaces and does not clone again', () => {
+  const data = fresh().replaceAll('\\', '/'), revision = 'a'.repeat(40);
+  const script = /<<'FACTORY_PIN_SOURCE'\r?\n([\s\S]*?)\r?\nFACTORY_PIN_SOURCE/.exec(cloudLiteBootstrap('b'.repeat(64)))[1].replaceAll("'/data/", `'${data}/`);
+  const run = settings => spawnSync(process.execPath, ['--input-type=module', '-'], { input: script, encoding: 'utf8', env: { SystemRoot: process.env.SystemRoot, PATH: '',
+    FACTORY_CLOUD_BOOTSTRAP_B64: Buffer.from(JSON.stringify({ plan: { repository: 'owner/repo', repositoryRevision: revision, ...settings } })).toString('base64') } });
+  mkdirSync(join(data, 'factory')); mkdirSync(join(data, 'repository')); writeFileSync(join(data, 'repository', 'kept.txt'), 'prepared');
+  // There is no git here, so a set-up that would clone or check the repository fails.
+  assert.notEqual(run({ prepare: { argv: ['prepare'] } }).status, 0, 'not prepared yet');
+  writeFileSync(join(data, 'factory', 'prepare-result.json'), '{}');
+  const prepared = run({ prepare: { argv: ['prepare'] } });
+  assert.equal(prepared.status, 0, prepared.stderr);
+  assert.notEqual(run({}).status, 0, 'without a prepare hook the source is still pinned');
 });

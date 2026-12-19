@@ -13,7 +13,9 @@ What the operator does, every round (default: once a minute):
    `no`) is started again. Since FACTORY#135 a runtime that cannot resume one agent's session starts that agent
    fresh instead of stopping, so a start usually holds. A machine that stops again and again (by default the
    third stop within 60 minutes) is not started in a loop: it is reported as failing, with its last exit code,
-   and left stopped until someone clears it. A fleet stopped on purpose (`fleet.stop()`, a shutdown) is left alone.
+   and left stopped until someone clears it. A start the provider refuses (no capacity) does not count as a stop: the
+   operator asks again after 1, 2 and 4 minutes and then every `retryMinutes`, and shows it as a problem until it
+   works. A fleet stopped on purpose (`fleet.stop()`, a shutdown) is left alone.
 3. **Reads the board** on m0 (`fleet.observe()`), which also keeps the fleet folder's `observation.json` and
    `traces.jsonl` current for `factory-herdr fleet`.
 4. **Runs the issue intake** (FACTORY#136, [ISSUE_INTAKE.md](ISSUE_INTAKE.md)) with that observation. The intake
@@ -24,7 +26,8 @@ What the operator does, every round (default: once a minute):
 A paused fleet does light rounds: requests (1), the machines' states without starting any (2) and the status (5),
 with the board as last seen. See *Pause and resume*.
 
-One fleet has one operator: it holds a lock file in the fleet folder, and a second one refuses to start.
+One fleet has one operator: it holds a lock file in the fleet folder, and a second one refuses to start. The lock of
+an operator that is gone is taken over, also when the new one got the same process id (a container that starts again).
 
 ## Changes, one call each
 
@@ -44,7 +47,7 @@ One fleet has one operator: it holds a lock file in the fleet folder, and a seco
 | Stop one piece | `cancel-task { taskId }` request | the intake pauses it; it waits for a person |
 | Try one piece again | `retry-task { taskId, freshTeam }` request | the intake sends it round as a new try |
 
-Every request may name who sends it (`by`, one line of up to 80 characters); it is kept with the request and on
+Requests are carried out in the order they were filed. Every request may name who sends it (`by`, one line of up to 80 characters); it is kept with the request and on
 every feed line the request causes.
 
 Both kinds of rollout go through every machine one at a time, workers first and m0 last. A machine counts as done
@@ -60,11 +63,33 @@ and the status and waits for a person.
 
 **Fewer machines.** A fleet never shrinks in its plan (its run, board and credentials stay); machines are
 *parked*. A parked machine's team gets no new work from the intake at once, and the machine is stopped once its
-team's pieces are done, or after `drainMinutes` (120) at the latest; its volume and sessions stay. A later
-`resize` to more machines starts parked machines before it creates new ones. m0 is never parked.
+team's pieces and open board tasks are done, or after `drainMinutes` (120) at the latest; its volume and sessions
+stay. Pieces of the intake that were still open then go to the other teams, as a new try that does not count against
+`maxTeams`. Board tasks the intake did not hand out stay where they are, and the status names them as a problem. A
+later `resize` to more machines starts parked machines before it creates new ones. m0 is never parked. A grow the
+provider refused half way does not stand in the way of a resize to fewer machines.
 
 After a rollout or resize the operator writes the fleet's plan to `planFile`, when given, so the app's copy of the
 plan still matches the fleet (`deploy()` compares plans exactly).
+
+## Autoscale
+
+With `autoscale: { maxMachines, minMachines, tasksPerMachine, targetFill, scaleDownAfterS, idlePauseAfterS }` the operator
+sizes the fleet itself: as many machines as the open work needs (pieces in progress or open tasks on the board, plus the
+intake's queue). Paused tasks and the child tasks of a paused task are no work. More machines come at once, fewer
+once less work was there for `scaleDownAfterS` (600), and after `idlePauseAfterS` without any work (0: never) the fleet
+is paused until an issue comes in. What it does not do:
+
+- **Work against a person.** After a person's resize the fleet does not grow past it, and does not get smaller, until
+  `scaleDownAfterS` passed or the work needs another number of machines. A pause by a person is never ended, and after
+  any pause or resume, and when the operator starts, the idle time counts from zero.
+- **Decide without knowing.** While the board, GitHub or the claims of other fleets cannot be read, the fleet may grow
+  for the work that is known, but it never gets smaller or pauses. The status then shows the queue as unknown (`null`)
+  with the reason under its problems.
+- **Stop a team at work.** A machine it parks stops once its team is done. Only when every open task of the team belongs
+  to a piece of the intake, which another team can take, does it stop after `drainMinutes`.
+- **Ask over and over.** When its own resize failed for good, it asks for that size again after `scaleDownAfterS` or when
+  the work changes.
 
 ## Pause and resume
 
@@ -81,7 +106,7 @@ the same request, with its reason). The operator lets a running rollout or resiz
 
 `resume` starts every machine again (`fleet.start()`); a parked machine that came up with them stops again once its
 team has no work. A pause or a resume that fails (the provider refused a call) is tried again in the next round and
-shown as a problem until it works. This replaces app-side pause files: an app that had one files `pause` instead.
+shown as a problem until it works; a resume also starts the machines a half-finished pause had stopped. This replaces app-side pause files: an app that had one files `pause` instead.
 
 ## Goal and priority
 
@@ -101,7 +126,8 @@ issues the fleet works on at all stays a GitHub label (the view's `controls.addW
 is closed, and the piece waits for a person (putting the label back on its issue hands it over again). A retried piece
 goes round again as a new try; with `freshTeam: true` a team that has not tried it takes it. `taskId` is the board
 task (`velita-412`, `velita-412-a2`) or the piece's key. A piece the intake does not know, or one already finished, is
-refused with the reason. The status lists the pieces that can be acted on (`intake.pieces`).
+refused with the reason. When GitHub does not close the piece's PR, nothing has changed yet: the request stays `queued` with
+that reason, the PR does not merge, and the operator tries again every round. The status lists the pieces that can be acted on (`intake.pieces`).
 
 ## The control door
 

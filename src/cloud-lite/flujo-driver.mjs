@@ -64,25 +64,26 @@ export class FlujoProgram extends EventEmitter {
 
   async start() {
     const child = this.spawnProcess();
-    await this.waitUntilReady(child);
+    // A FLUJO that did not become ready may still run and hold its port; it must not outlive the failed start.
+    try { await this.waitUntilReady(child); } catch (error) { await this.end(child); throw error; }
     this.watch(child);
   }
 
   watch(child) {
-    child.removeAllListeners('exit');
     child.once('exit', async (code, signal) => {
       if (this.stopping || this.child !== child) { this.emit('exit', { code, signal }); return; }
       for (;;) {
         this.restarts = [...this.restarts.filter(at => Date.now() - at < this.restartWindowMs), Date.now()];
         this.emit('restarting', { code, signal, restarts: this.restarts.length });
-        if (this.restarts.length > this.restartLimit) { this.emit('exit', { code, signal }); return; }
+        if (this.stopping || this.restarts.length > this.restartLimit) { this.emit('exit', { code, signal }); return; }
+        let next;
         try {
-          const next = this.spawnProcess();
+          next = this.spawnProcess();
           await this.waitUntilReady(next);
           this.watch(next);
           this.emit('restarted', { restarts: this.restarts.length });
           return;
-        } catch { /* Counted above; the next attempt or the limit decides. */ }
+        } catch { if (next) await this.end(next); /* Counted above; the next attempt or the limit decides. */ }
       }
     });
   }
@@ -97,8 +98,12 @@ export class FlujoProgram extends EventEmitter {
 
   stop() {
     this.stopping = true;
-    const child = this.child;
-    if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    return this.end(this.child);
+  }
+
+  /** Ends the current FLUJO process and waits until it is gone. */
+  end(child) {
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
     return new Promise(resolve => {
       const timer = setTimeout(() => this.signal('SIGKILL'), this.stopGraceMs);
       child.once('exit', () => { clearTimeout(timer); resolve(); });

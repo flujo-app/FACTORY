@@ -5,6 +5,7 @@
 //   status: planned | running | done | needs-check | failed
 //   stage (while running): the last finished stage of the plan's `stages`, or null
 //   inputs: { key: digest } of everything the part read when it started (other parts' outputs, files, objects)
+//   changed (while running): { key: digest } of the inputs that were delivered in another version since it started
 //   output: the digest of what the part delivered
 //
 // Re-checks are incremental: a part whose recorded input has another digest now needs a new check; a delivery with the
@@ -98,6 +99,13 @@ export class PartLedger {
       const ledger = new PartLedger(store);
       if (!replace || ledger.parts().some((state) => state.status !== 'planned' || state.attempt > 0)) throw new Error('This job already has another plan, and a plan never changes once a part has started.');
     }
+    // Windows and macOS keep parts/Readme.json and parts/readme.json in one file. Only a new plan is refused for it.
+    const lower = new Map();
+    for (const { id } of parts) {
+      const other = lower.get(id.toLowerCase());
+      if (other) throw new TypeError(`Part ids ${other} and ${id} differ only in upper and lower case; give them different names.`);
+      lower.set(id.toLowerCase(), id);
+    }
     store.writePlan({ ...body, digest, createdAt: clock() });
     for (const part of parts) store.writePart(PartLedger.fresh(part.id));
     return new PartLedger(store);
@@ -128,7 +136,8 @@ export class PartLedger {
     const state = this.part(id);
     if (!['planned', 'needs-check', 'failed'].includes(state.status)) throw new Error(`Part ${id} is ${STATUS_WORDS[state.status]}; it cannot start again now.`);
     if (typeof inputs !== 'object' || Array.isArray(inputs) || Object.values(inputs).some((digest) => typeof digest !== 'string' || !digest)) throw new TypeError('inputs maps what the part reads to its digest.');
-    return this.#write({ ...state, status: 'running', attempt: state.attempt + 1, stage: null, inputs: { ...inputs }, reserved: amounts(reserve, 'reserve'),
+    const { changed: _, ...kept } = state;
+    return this.#write({ ...kept, status: 'running', attempt: state.attempt + 1, stage: null, inputs: { ...inputs }, reserved: amounts(reserve, 'reserve'),
       startedAt: at, why: note ?? (state.status === 'needs-check' ? 'a new check' : state.status === 'failed' ? 'another try' : null) }, at);
   }
   /** The part finished `stage` (one of the plan's stages, in order); after a restart it goes on from the next one. */
@@ -151,9 +160,9 @@ export class PartLedger {
    */
   finish(id, { output, spent = {}, at = Date.now() } = {}) {
     if (typeof output !== 'string' || !output) throw new TypeError('output is the digest of what the part delivered.');
-    const state = this.part(id);
+    const { changed: delivered = {}, ...state } = this.part(id);
     if (state.status !== 'running') throw new Error(`Part ${id} is ${STATUS_WORDS[state.status]}; only a part being worked on can finish.`);
-    const changed = Object.entries(state.inputs).filter(([key, digest]) => this.#current(key) !== undefined && this.#current(key) !== digest).map(([key]) => key);
+    const changed = Object.entries(state.inputs).filter(([key, digest]) => (this.#current(key) ?? delivered[key] ?? digest) !== digest).map(([key]) => key);
     const cost = amounts(spent, 'spent');
     const done = this.#write({ ...state, status: changed.length ? 'needs-check' : 'done', stage: null, output, spent: add(state.spent, cost), reserved: {}, finishedAt: at,
       staleBecause: changed.length ? changed : undefined,
@@ -162,7 +171,7 @@ export class PartLedger {
   }
   /** The attempt ended without a result. What it spent is counted; the part waits for `retry` or a new start. */
   fail(id, { reason, spent = {}, at = Date.now() } = {}) {
-    const state = this.part(id);
+    const { changed: _, ...state } = this.part(id);
     if (state.status !== 'running') throw new Error(`Part ${id} is ${STATUS_WORDS[state.status]}; only a part being worked on can fail.`);
     const cost = amounts(spent, 'spent');
     return this.#write({ ...state, status: 'failed', stage: null, spent: add(state.spent, cost), reserved: {}, why: reason ?? null,
@@ -176,11 +185,18 @@ export class PartLedger {
   }
   /**
    * Something with this key now has this digest (a part's output, a file, an object). Every finished part that read
-   * another digest of it needs a new check; parts that read the same digest stay as they are. Returns their ids.
+   * another digest of it needs a new check; parts that read the same digest stay as they are. Returns their ids. A part
+   * still being worked on is not one of them: the change is kept with it, and it needs its new check when it finishes.
    */
   delivered(key, digest, { at = Date.now(), except } = {}) {
     const marked = [];
     for (const state of this.parts()) {
+      if (state.status === 'running' && state.id !== except && key in state.inputs) {
+        const { changed = {}, ...rest } = state, { [key]: before, ...others } = changed;
+        if (state.inputs[key] !== digest) this.#write({ ...rest, changed: { ...others, [key]: digest } }, at);
+        else if (before !== undefined) this.#write(Object.keys(others).length ? { ...rest, changed: others } : rest, at); // back to what it read
+        continue;
+      }
       if (state.id === except || !['done', 'needs-check'].includes(state.status) || !(key in state.inputs) || state.inputs[key] === digest) continue;
       const because = [...new Set([...(state.staleBecause ?? []), key])].slice(-50);
       this.#write({ ...state, status: 'needs-check', staleBecause: because }, at);

@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import { FlujoClient } from '../src/flujo-swarm/flujo-client.mjs';
 import { buildFactoryTeamSpecs, CASE_SPECIALISTS_V1, FACTORY_FLOW_NAMES } from '../src/public-sdk.mjs';
 
 test('SAVIA profile builds one lead plus nine local specialist slots without fleet authority claims', () => {
@@ -55,4 +57,28 @@ test('generic team keeps observed connected tools and one aggregate native gate'
     environment: { token: 42 } }), /environment/);
   assert.throws(() => buildFactoryTeamSpecs({ model: 'installed-model',
     availableTools: { github: ['get_issue', 'get_issue'] } }), /Invalid observed tool names/);
+});
+
+test('a flow spec FLUJO refuses leaves the saved flow of that name in place', async t => {
+  // The answers of FLUJO's own routes: 422 for a spec that makes no flow, 200 without saving, 201 once saved.
+  let flows = [{ id: 'old', name: 'Team' }];
+  const server = http.createServer(async (request, response) => {
+    let text = ''; for await (const chunk of request) text += chunk;
+    const reply = (status, body) => { response.writeHead(status, { 'Content-Type': 'application/json' }); response.end(JSON.stringify(body)); };
+    if (request.method === 'GET') return reply(200, flows);
+    if (request.method === 'DELETE') { flows = flows.filter(flow => !new URL(request.url, 'http://x').pathname.endsWith('/' + flow.id)); return reply(200, {}); }
+    const { spec, save } = JSON.parse(text);
+    if (spec.broken === 'no flow') return reply(422, { error: 'The spec could not be compiled into a flow' });
+    const flow = { id: 'new', name: spec.name }, errorCount = spec.broken ? 1 : 0, saved = save && !errorCount;
+    if (saved) flows.push(flow);
+    reply(saved ? 201 : 200, { flow, validation: { errorCount }, saved });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const client = new FlujoClient({ origin: `http://127.0.0.1:${server.address().port}`, workspace: 'work' });
+  for (const broken of ['no flow', 'validation']) await assert.rejects(client.saveFlowSpec({ name: 'Team', broken }), /Team did not compile cleanly.*was kept/);
+  assert.deepEqual(flows, [{ id: 'old', name: 'Team' }]);
+  assert.equal((await client.saveFlowSpec({ name: 'Team' })).id, 'new');
+  assert.deepEqual(flows, [{ id: 'new', name: 'Team' }]);
+  assert.equal((await client.saveFlowSpec({ name: 'Other' })).name, 'Other', 'a new name needs no check first');
 });

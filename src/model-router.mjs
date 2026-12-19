@@ -13,7 +13,9 @@ const monotonic = () => performance.now();
 const TASK_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const GPU_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const BODY_CAP = 32 * 1024 * 1024;
-const DEFAULT_TIMEOUTS = { connectMs: 10_000, firstByteMs: 1_800_000, idleMs: 600_000, downMs: 30_000 };
+/** How long a GPU that failed stays out before new work tries it again. */
+export const DEFAULT_DOWN_MS = 30_000;
+const DEFAULT_TIMEOUTS = { connectMs: 10_000, firstByteMs: 1_800_000, idleMs: 600_000, downMs: DEFAULT_DOWN_MS };
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const ROUTES = {
   'chat/completions': { method: 'POST', api: 'chat' },
@@ -50,12 +52,19 @@ function checkGpuIds(gpus, allowEmpty = false) {
   return ids;
 }
 
-/** The single writer of task pins, in memory. Routers get only reader(). Supports dynamic GPU changes via setGpus(). */
-export function createPinRegistry({ gpus, allowEmpty = false } = {}) {
+/**
+ * The single writer of task pins, in memory. Routers get only reader(). Supports dynamic GPU changes via setGpus().
+ * Without downMs a GPU marked down stays down until markUp (something else checks its health). With downMs it is tried
+ * again after that time, one new task per downMs, until an answer marks it up; else one failed answer loses it for good.
+ */
+export function createPinRegistry({ gpus, allowEmpty = false, downMs = null, now = monotonic } = {}) {
+  if (downMs !== null && (!Number.isSafeInteger(downMs) || downMs < 1)) throw new TypeError('downMs must be a whole number of milliseconds of at least 1, or null.');
   let ids = checkGpuIds(gpus, allowEmpty);
-  const down = new Set(), pins = new Map();
+  const down = new Map(), pins = new Map(); // down: GPU id -> when it failed or was last tried
   const known = gpuId => { if (!ids.includes(gpuId)) throw new TypeError('Unknown GPU id.'); };
-  const firstHealthy = taskId => rendezvousRank(taskId, ids).find(id => !down.has(id)) ?? null;
+  const isDown = id => down.has(id) && (downMs === null || now() - down.get(id) < downMs);
+  const firstHealthy = taskId => rendezvousRank(taskId, ids).find(id => !isDown(id)) ?? null;
+  const use = (taskId, gpuId) => { pins.set(taskId, gpuId); if (down.has(gpuId)) down.set(gpuId, now()); };
   const registry = {
     // At admission: the first healthy GPU in the task's own ranking. A pinned task keeps its GPU.
     pin(taskId) {
@@ -63,18 +72,18 @@ export function createPinRegistry({ gpus, allowEmpty = false } = {}) {
       if (pins.has(taskId)) return pins.get(taskId);
       const gpuId = firstHealthy(taskId);
       if (!gpuId) throw failure('ROUTER_NO_UPSTREAM', 'No healthy GPU is left to pin the task to.');
-      pins.set(taskId, gpuId);
+      use(taskId, gpuId);
       return gpuId;
     },
     // Moves each task pinned to this GPU to the next healthy GPU in its own ranking. Returns the moved task ids.
     markDown(gpuId) {
       known(gpuId);
-      down.add(gpuId);
+      down.set(gpuId, now());
       const moved = [];
       for (const [taskId, pinned] of pins) {
         if (pinned !== gpuId) continue;
         const next = firstHealthy(taskId);
-        if (next) { pins.set(taskId, next); moved.push(taskId); }
+        if (next) { use(taskId, next); moved.push(taskId); }
       }
       return moved.sort();
     },
@@ -88,19 +97,19 @@ export function createPinRegistry({ gpus, allowEmpty = false } = {}) {
       const added = next.filter(id => !prevSet.has(id));
       const removed = ids.filter(id => !nextSet.has(id));
       ids = next;
-      for (const id of [...down]) if (!nextSet.has(id)) down.delete(id);
+      for (const id of [...down.keys()]) if (!nextSet.has(id)) down.delete(id);
       const moved = [];
       for (const [taskId, pinned] of [...pins]) {
         if (nextSet.has(pinned)) continue;
         const replacement = firstHealthy(taskId);
-        if (replacement) pins.set(taskId, replacement);
+        if (replacement) use(taskId, replacement);
         else pins.delete(taskId);
         moved.push(taskId);
       }
       return { added, removed, moved: moved.sort() };
     },
     snapshot() {
-      return { gpus: ids.map(id => ({ id, up: !down.has(id) })), pins: Object.fromEntries([...pins].sort(([a], [b]) => (a < b ? -1 : 1))) };
+      return { gpus: ids.map(id => ({ id, up: !isDown(id) })), pins: Object.fromEntries([...pins].sort(([a], [b]) => (a < b ? -1 : 1))) };
     },
     reader({ autoPin = false } = {}) {
       return {
@@ -444,7 +453,10 @@ export async function startModelRouter({ gpus = [], allowEmpty = false, registry
       if (typeof pinned === 'string' && byId.has(pinned) && !tried.has(pinned)) return { gpu: byId.get(pinned), pinned: true };
     }
     const now = monotonic();
-    const open = list.map(gpu => gpu.id).filter(id => !tried.has(id) && !(now - (down.get(id) ?? -Infinity) < limits.downMs));
+    const untried = list.map(gpu => gpu.id).filter(id => !tried.has(id));
+    let open = untried.filter(id => !(now - (down.get(id) ?? -Infinity) < limits.downMs));
+    // Behind a slow lane nothing is refused: when every GPU has just failed, the one that failed longest ago is tried.
+    if (!open.length && slowLane) open = untried.sort((a, b) => down.get(a) - down.get(b)).slice(0, 1);
     if (!open.length) return null;
     if (!explicit) {
       let best = null, bestLoad = Infinity;
@@ -662,6 +674,7 @@ export async function startModelRouter({ gpus = [], allowEmpty = false, registry
     url: `http://${host.includes(':') ? '[' + host + ']' : host}:${server.address().port}`,
     setGpus,
     gpus: () => list.map(gpu => ({ id: gpu.id, url: gpu.base })),
+    inFlight: () => Object.fromEntries(inFlightByGpu),
     close: () => new Promise((resolve, reject) => {
       server.close(error => {
         for (const gpu of list) gpu.agent.destroy();

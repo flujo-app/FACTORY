@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, utimesSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -531,4 +531,281 @@ test('githubCli.checks waits when ciWorkflows are expected or the PR is inside t
   // When the expected CI workflow appears and succeeds -> ok: true.
   runs = [{ name: 'CI', status: 'completed', conclusion: 'success', html_url: 'https://github.test/run/1' }];
   assert.deepEqual(await ghWithWorkflows.checks('abc123', { openedAt, now: tEarly, minWaitMs: 30_000 }), { ok: true });
+});
+
+/* ---------------- when GitHub, the board or this process fails half way ---------------- */
+const CHANGE = { 'SWARM.patch': patchOf('src/a.mjs', 'test/a.test.mjs') };
+const issue = (number, body = 'x') => ({ number, title: `T${number}`, body });
+/** Lets the next call of one fake fail. */
+function failOnce(target, name, message = 'HTTP 502', { after = false } = {}) {
+  const real = target[name];
+  target[name] = async (...args) => { target[name] = real; if (after) await real(...args); throw new Error(message); };
+}
+
+test('a PR from a fork never counts as a piece\'s PR, whatever its branch is called', async () => {
+  const { intake, github, tick } = rig({ issues: [issue(5), issue(6)] });
+  const listed = [{ number: 90, headRefName: 'swarm/velita-5', isCrossRepository: true, url: 'u90' }];
+  const gh = githubCli({ repo: 'o/r', run: async args => {
+    // gh gives only the fields it is asked for
+    const fields = args.at(-1).split(',');
+    return JSON.stringify(listed.map(pr => Object.fromEntries(Object.entries(pr).filter(([name]) => fields.includes(name)))));
+  } });
+  github.listOpenPrs = gh.listOpenPrs;
+  await tick();
+  assert.equal(intake.records['5'].status, 'assigned', 'the stranger\'s PR does not take the issue off the queue');
+  listed.push({ number: 91, headRefName: 'swarm/velita-6', isCrossRepository: true, url: 'u91' });
+  await tick();
+  assert.equal(intake.records['6'].status, 'assigned', 'nor does it stop a piece that is being built');
+  // A person's own PR from a branch of the repository still does.
+  listed.push({ number: 92, headRefName: 'swarm/velita-6', isCrossRepository: false, url: 'u92' });
+  await tick();
+  assert.equal(intake.records['6'].status, 'dropped');
+});
+
+test('githubCli.checks reads every page of runs and jobs; a page it cannot read means wait, never green', async () => {
+  const page = (url, all, field) => { const size = Number(url.searchParams.get('per_page') ?? 30), n = Number(url.searchParams.get('page') ?? 1); return { total_count: all.length, [field]: all.slice((n - 1) * size, n * size) }; };
+  const runsOf = red => Array.from({ length: 130 }, (_, i) => ({ id: i + 1, name: 'CI', status: 'completed', conclusion: i === red ? 'failure' : 'success', html_url: `run ${i + 1}` }));
+  const jobs = Array.from({ length: 140 }, (_, i) => ({ conclusion: i === 135 ? 'failure' : 'success', steps: [{}] }));
+  const github = (runs, { broken = () => false } = {}) => githubCli({ repo: 'o/r', run: async args => {
+    const url = new URL(`https://api.test/${args[1]}`);
+    if (broken(url)) throw new Error('HTTP 502');
+    return JSON.stringify(url.pathname.endsWith('/jobs') ? page(url, jobs, 'jobs') : page(url, runs, 'workflow_runs'));
+  } });
+  assert.deepEqual(await github(runsOf(0)).checks('abc'), { ok: false, reason: 'GitHub CI failed: run 1' }, 'job 136 failed');
+  assert.equal((await github(runsOf(120)).checks('abc')).ok, false, 'run 121 failed');
+  const secondPage = part => url => url.pathname.endsWith(part) && url.searchParams.get('page') === '2';
+  for (const part of ['/jobs', '/runs']) {
+    const answer = await github(runsOf(0), { broken: secondPage(part) }).checks('abc');
+    assert.deepEqual([answer.ok, answer.wait], [false, true], part);
+  }
+  // Fewer entries than GitHub says there are: not all of them were read.
+  const short = await githubCli({ repo: 'o/r', run: async () => JSON.stringify({ total_count: 3, workflow_runs: [] }) }).checks('abc');
+  assert.deepEqual([short.ok, short.wait], [false, true]);
+});
+
+test('gitWorkspace names every changed file as it is: renames under both names, names git would quote, files that are not UTF-8', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'factory-intake-names-'));
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const config = cwd => { for (const [k, v] of [['user.name', 'test'], ['user.email', 'test@example.invalid'], ['commit.gpgsign', 'false'], ['core.autocrlf', 'false']]) git(cwd, 'config', k, v); };
+  try {
+    const remote = join(dir, 'remote.git'), seed = join(dir, 'seed'), clone = join(dir, 'clone');
+    git(dir, 'init', '-q', '--bare', '-b', 'main', remote); git(dir, 'init', '-q', '-b', 'main', seed); config(seed);
+    mkdirSync(join(seed, 'payments'));
+    writeFileSync(join(seed, 'payments', 'charge.mjs'), 'one\ntwo\nthree\nfour\nfive\n');
+    writeFileSync(join(seed, 'old.txt'), Buffer.from('Gr\u00fc\u00dfe\n', 'latin1'));
+    git(seed, 'add', '.'); git(seed, 'commit', '-q', '-m', 'seed'); git(seed, 'remote', 'add', 'origin', remote); git(seed, 'push', '-q', 'origin', 'main');
+    git(dir, 'clone', '-q', remote, clone); config(clone);
+    mkdirSync(join(seed, 'lib'));
+    git(seed, 'mv', 'payments/charge.mjs', 'lib/charge.mjs');
+    writeFileSync(join(seed, 'pr\u00fcfung.yml'), 'on: push\n');
+    writeFileSync(join(seed, 'old.txt'), Buffer.from('Gr\u00fc\u00dfe, sch\u00f6n\n', 'latin1'));
+    git(seed, 'add', '.'); git(seed, 'commit', '-q', '-m', 'work');
+    const patch = git(seed, 'diff', '-M', 'HEAD~1', 'HEAD');
+    // The way the intake gets it: in base64 pieces from the board.
+    const board = fleetBoard({ request: async () => ({ base64: patch.toString('base64'), done: true }) });
+    const patchBytes = await board.readBytes?.('c', 'SWARM.patch');
+    const staged = await gitWorkspace({ clone, workRoot: join(dir, 'work') })
+      .stage({ branch: 'swarm/velita-5', patch: await board.readFile('c', 'SWARM.patch'), patchBytes, isHandIn: handInMatcher() });
+    assert.equal(staged.status, 'ok', staged.detail);
+    const sha = await staged.commit('T', 'B');
+    await staged.discard();
+    assert.deepEqual(staged.changed.sort(), ['lib/charge.mjs', 'old.txt', 'payments/charge.mjs', 'pr\u00fcfung.yml']);
+    assert.deepEqual(git(remote, 'show', `${sha}:old.txt`), Buffer.from('Gr\u00fc\u00dfe, sch\u00f6n\n', 'latin1'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('records that cannot be read fail one round, not every later one', async () => {
+  const store = memoryStateStore(), read = store.read;
+  store.read = () => { store.read = read; throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }); };
+  const { intake, tick } = rig({ issues: [issue(5)], store });
+  await assert.rejects(tick(), /EBUSY/);
+  assert.equal((await tick()).skipped, undefined);
+  assert.equal(intake.records['5'].status, 'assigned');
+});
+
+test('a PR that was opened although the answer was lost is this piece\'s own: it goes on, and a held one stays held', async () => {
+  const { intake, board, github, tick } = rig({ issues: [issue(5), issue(6)], settings: { heldPaths: ['^deploy/'] } });
+  await tick();
+  board.accept('velita-5', CHANGE);
+  failOnce(github, 'createPr', 'timeout', { after: true });
+  await tick();
+  assert.equal(intake.records['5'].pr ?? null, null);
+  await tick();
+  assert.deepEqual([intake.records['5'].status, intake.records['5'].pr, github.prs.get(100).state], ['merged', 100, 'MERGED']);
+  board.accept('velita-6', { 'SWARM.patch': patchOf('deploy/a.yml', 'test/a.test.mjs') });
+  failOnce(github, 'createPr', 'timeout', { after: true });
+  await tick(); await tick();
+  assert.deepEqual([intake.records['6'].status, intake.records['6'].pr, github.prs.get(101).state], ['held', 101, 'OPEN']);
+  assert.equal(github.prs.size, 2, 'no second PR');
+  // A PR of another branch is not adopted: it covers the piece, as before.
+  const other = rig({ issues: [issue(7)] });
+  await other.tick();
+  other.board.accept('velita-7', CHANGE);
+  failOnce(other.github, 'createPr', 'timeout');
+  await other.tick();
+  other.github.prs.set(50, { number: 50, branch: 'swarm/velita-7-a2', state: 'OPEN' });
+  await other.tick();
+  assert.equal(other.intake.records['7'].status, 'dropped');
+});
+
+test('a piece goes back only once its PR is really closed; until then the record stays and nothing is said twice', async () => {
+  const ci = { start: async () => ({ what: 'tests' }), poll: async () => ({ status: 'failed', summary: 'red' }) };
+  const { intake, board, github, tick } = rig({ issues: [issue(5)], settings: { ci } });
+  await tick(); board.accept('velita-5', CHANGE); await tick(); await tick();
+  failOnce(github, 'closePr');
+  await tick();
+  assert.deepEqual([intake.records['5'].status, intake.records['5'].pr, github.prs.get(100).state], ['ci', 100, 'OPEN']);
+  await tick();
+  assert.deepEqual([intake.records['5'].taskId, github.prs.get(100).state], ['velita-5-r2', 'CLOSED']);
+  assert.equal(github.comments.filter(([n, body]) => n === 100 && /CI failed/.test(body)).length, 1);
+  await tick();
+  assert.equal(intake.records['5'].status, 'assigned', 'the new try is not taken for a duplicate');
+  // GitHub closed it and only the answer was lost: that is closed.
+  board.accept('velita-5-r2', CHANGE); await tick(); await tick();
+  failOnce(github, 'closePr', 'timeout', { after: true });
+  await tick();
+  assert.equal(intake.records['5'].status, 'handed-back');
+});
+
+test('cancel-task and retry-task do not report success while the PR is open, and it does not merge meanwhile', async () => {
+  for (const [call, after] of [['cancelTask', 'handed-back'], ['retryTask', 'requeued']]) {
+    const { intake, board, github, tick } = rig({ issues: [issue(5)] });
+    await tick(); github.checksResult = { wait: true }; board.accept('velita-5', CHANGE); await tick();
+    failOnce(github, 'closePr');
+    await assert.rejects(intake[call]('velita-5', { by: 'mario' }), error => error.busy === true && /Could not close PR #100/.test(error.message));
+    assert.equal(github.comments.filter(([n]) => n === 5).length, 0);
+    github.checksResult = { ok: true };
+    await tick();
+    assert.deepEqual([intake.records['5'].status, github.prs.get(100).state], ['ci', 'OPEN'], 'not merged under the person\'s hands');
+    await intake[call]('velita-5', { by: 'mario' });
+    assert.deepEqual([intake.records['5'].status, github.prs.get(100).state], [after, 'CLOSED']);
+  }
+});
+
+test('one piece the board refuses does not hold up the others; when its id is used up it goes out as a new try', async () => {
+  const { intake, board, tick } = rig({ issues: [issue(1), issue(2), issue(3)] });
+  const assign = board.assign, refuse = message => { throw Object.assign(new Error(message), { status: 400 }); };
+  // The board has velita-1 from a call whose answer was lost, with another text.
+  board.tasks.set('velita-1', { taskId: 'velita-1', status: 'ready' });
+  board.assign = async args => args.taskId === 'velita-1' ? refuse('Fleet coordinator returned 400: Task identity has different immutable input.')
+    : args.taskId === 'velita-2' ? refuse('Reviewer does not exist.') : assign(args);
+  const { queue } = await tick();
+  assert.deepEqual(queue.map(piece => piece.key), ['1', '2']);
+  assert.equal(intake.records['3'].status, 'assigned');
+  await tick();
+  assert.deepEqual([intake.records['1'].taskId, intake.records['1'].status], ['velita-1-a2', 'assigned']);
+  assert.ok(board.paused.includes('velita-1'), 'the task nobody follows is paused');
+  assert.equal(intake.records['2'], undefined, 'refused for another reason: asked again, not counted as assigned');
+  // No connection: nothing else is tried this round.
+  const down = rig({ issues: [issue(1), issue(2)] }); let calls = 0;
+  down.board.assign = async () => { calls++; throw new Error('fetch failed'); };
+  await down.tick();
+  assert.equal(calls, 1);
+});
+
+test('the commit names its issue without closing it: closing is the gold check\'s job', async () => {
+  const { board, workspace, tick } = rig({ issues: [issue(5)] }), bodies = [], stage = workspace.stage;
+  workspace.stage = async input => { const staged = await stage(input), commit = staged.commit; return { ...staged, commit: async (title, body) => { bodies.push(title + '\n\n' + body); return commit(); } }; };
+  await tick(); board.accept('velita-5', CHANGE); await tick();
+  assert.match(bodies[0], /Refs #5\./);
+  assert.doesNotMatch(bodies[0], /\b(close[sd]?|fix(e[sd])?|resolve[sd]?):? +#\d/i);
+});
+
+test('an issue GitHub did not close after its gold check is closed in the next round, with the evidence once', async () => {
+  const { intake, board, github, tick } = rig({ issues: [issue(5)], settings: { verify: true } });
+  await tick(); board.accept('velita-5', CHANGE); await tick(); await tick(); await tick();
+  board.accept('velita-5-gold', { 'SWARM_VERIFY.md': '- point: met' });
+  failOnce(github, 'closeIssue');
+  await tick();
+  assert.equal(github.issues.get(5).state, 'OPEN');
+  await tick(); await tick();
+  assert.equal(github.issues.get(5).state, 'CLOSED');
+  assert.ok(intake.records['5:verify'].closedAt);
+  assert.equal(github.comments.filter(([n, body]) => n === 5 && /- point: met/.test(body ?? '')).length, 1);
+});
+
+test('checks that never finish: a PR a person merged or closed counts at once, and after ciTimeoutMinutes a person is told once', async () => {
+  for (const [state, status] of [['MERGED', 'merged'], ['CLOSED', 'handed-back']]) {
+    const { intake, board, github, tick, advance } = rig({ issues: [issue(5)], settings: { ciTimeoutMinutes: 90 } });
+    await tick(); github.checksResult = { wait: true }; board.accept('velita-5', CHANGE); await tick(); await tick();
+    const told = () => github.comments.filter(([n, body]) => n === 5 && /checks on #100 have not finished/.test(body)).length;
+    assert.equal(told(), 0);
+    advance(91 * 60000);
+    await tick(); await tick();
+    assert.equal(told(), 1);
+    assert.equal(intake.records['5'].status, 'ci', 'it still merges by itself when they turn green');
+    github.prs.get(100).state = state;
+    await tick();
+    assert.equal(intake.records['5'].status, status);
+  }
+});
+
+test('when GitHub or the claims cannot be read, the round says that it does not know the queue, and why', async () => {
+  const down = async () => { throw new Error('HTTP 403: rate limit'); };
+  for (const [break_, problem] of [[rigged => { rigged.github.listIssues = down; }, /list the issues/], [rigged => { rigged.github.listOpenPrs = down; }, /open pull requests/], [rigged => { rigged.intake.claims = { publish() {}, read: down }; }, /claims/]]) {
+    const rigged = rig({ issues: [issue(5)] });
+    assert.deepEqual([(await rigged.intake.tick()).queueKnown, (await rigged.intake.tick()).problems], [true, []]);
+    break_(rigged);
+    const round = await rigged.intake.tick();
+    assert.deepEqual([round.queueKnown, round.queue], [false, []]);
+    assert.match(round.problems.join('\n'), problem);
+  }
+});
+
+test('pieces the board no longer knows (a new run) are handed out again after five good readings in a row', async () => {
+  const { intake, board, tick } = rig({ issues: [issue(1), issue(2), issue(3)], teams: 1, settings: { tasksPerTeam: 2 } });
+  await tick();
+  // Readings that fail or say nothing about tasks do not count, however many there are.
+  for (let i = 0; i < 10; i++) { await intake.tick(); await intake.tick({ observation: { plan: { machines: 1, agentsPerMachine: 4 }, agents: [] } }); }
+  const kept = new Map(board.tasks);
+  board.tasks.clear();
+  for (let i = 0; i < 4; i++) await tick();
+  for (const [id, task] of kept) board.tasks.set(id, task);
+  await tick(); // seen again: the count starts over
+  board.tasks.clear();
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual([intake.records['1'].taskId, intake.records['1'].status], ['velita-1', 'assigned']);
+  // A dropped piece of the old run cannot be paused either, which stops nothing.
+  board.pause = async () => { throw Object.assign(new Error('Workflow task not found.'), { status: 400 }); };
+  intake.state.toPause = ['velita-90', 'velita-91'];
+  intake.save();
+  for (let i = 0; i < 3; i++) await tick();
+  assert.deepEqual(intake.state.toPause, []);
+  assert.deepEqual([intake.records['1'].taskId, intake.records['1'].status], ['velita-1-a2', 'assigned']);
+  assert.equal(board.tasks.size, 2, 'both places of the team are in use again');
+});
+
+test('what is written on GitHub is on disk first: a process that ends in the same round does not write it again', async () => {
+  const store = memoryStateStore(), { board, github, workspace, tick } = rig({ issues: [issue(5), issue(6)], store });
+  await tick();
+  board.rejectionsOf.set('velita-5', 2); board.tasks.get('velita-5').status = 'revision_required';
+  let disk; const rejections = board.rejections;
+  board.rejections = async id => { if (id === 'velita-6') disk ??= structuredClone(store.read()); return rejections(id); };
+  await tick();
+  const about5 = () => github.comments.filter(([n]) => n === 5).length;
+  assert.equal(about5(), 1);
+  const next = createIssueIntake({ github, board, workspace, label: 'swarm', taskPrefix: 'velita-', branchPrefix: 'swarm/', store: memoryStateStore(disk) });
+  await next.tick({ observation: board.observation() });
+  assert.equal(about5(), 1);
+});
+
+test('a peer\'s claims file that exists but cannot be read is an error, not an empty claim', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'factory-intake-peer-'));
+  try {
+    writeFileSync(join(dir, 'b.json'), '{"at":"2026-12-');
+    assert.throws(() => fileClaims({ peerFiles: [join(dir, 'b.json')] }).read(), /b\.json/);
+    assert.equal(fileClaims({ peerFiles: [join(dir, 'missing.json')] }).read().size, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('releaseTeam puts the open pieces of a stopped team back on the queue, without counting it as a failed try', async () => {
+  const { intake, board, tick } = rig({ issues: [issue(1), issue(2)], settings: { maxTeams: 2 } });
+  await tick();
+  const mine = Object.values(intake.records).find(task => task.team === 1);
+  assert.deepEqual(intake.releaseTeam(1, 'm1 is parked'), [mine.taskId]);
+  assert.deepEqual([intake.records[mine.key].status, intake.records[mine.key].roundTeams], ['requeued', []]);
+  intake.teamsOf = observation => teamsOf(observation).filter(team => team.id !== 1);
+  await tick();
+  assert.deepEqual([intake.records[mine.key].taskId, intake.records[mine.key].team], [`${mine.taskId}-a2`, 0]);
+  assert.ok(board.paused.includes(mine.taskId));
 });

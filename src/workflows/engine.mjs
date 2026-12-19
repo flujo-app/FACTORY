@@ -1,5 +1,5 @@
 import { resolve, dirname } from 'node:path';
-import { FactoryControl } from '../control.mjs';
+import { FactoryControl, hasSchema } from '../control.mjs';
 import { FactoryArtifactStore, contentDigest } from './artifacts.mjs';
 import { getWorkflowTemplate } from './templates.mjs';
 import { interpretVerification } from './verifier.mjs';
@@ -26,7 +26,7 @@ export class FactoryWorkflow {
     this.ownedControl = !control; this.control = control ?? new FactoryControl(database, { clock }); this.db = this.control.db;
     this.artifacts = new FactoryArtifactStore(artifactDirectory ?? resolve(dirname(database), 'workflow-artifacts'));
     this.clock = this.control.clock;
-    this.db.exec(`
+    const schema = `
       CREATE TABLE IF NOT EXISTS workflow_tasks(id TEXT PRIMARY KEY REFERENCES tasks(id), body TEXT NOT NULL, current TEXT, paused INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS workflow_leases(task TEXT PRIMARY KEY REFERENCES tasks(id), body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_candidates(id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), round INTEGER NOT NULL, body TEXT NOT NULL, UNIQUE(task,round));
@@ -43,8 +43,10 @@ export class FactoryWorkflow {
       CREATE TABLE IF NOT EXISTS workflow_part_plans(parent TEXT PRIMARY KEY REFERENCES tasks(id), body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_parts(parent TEXT NOT NULL REFERENCES tasks(id), part TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(parent,part));
       CREATE TABLE IF NOT EXISTS workflow_part_tasks(task TEXT PRIMARY KEY REFERENCES tasks(id), parent TEXT NOT NULL, part TEXT NOT NULL, attempt INTEGER NOT NULL);
-    `);
-    this.db.prepare('INSERT OR IGNORE INTO workflow_meta VALUES(1,?)').run(randomUUID());
+    `;
+    // Only a board that lacks something is written to: looking at one must not wait for its writers.
+    if (!hasSchema(this.db, schema)) this.db.exec(schema);
+    if (!this.db.prepare('SELECT 1 FROM workflow_meta WHERE id=1').get()) this.db.prepare('INSERT OR IGNORE INTO workflow_meta VALUES(1,?)').run(randomUUID());
   }
   close() { if (this.ownedControl) this.control.close(); }
   event(type, task, actor, body = {}) {
@@ -88,6 +90,7 @@ export class FactoryWorkflow {
       if (old && contentDigest(parse(old)) !== contentDigest(body)) throw new Error('Task identity has different immutable input.');
       this.control.createTask({ taskId, projectId, branch, specification: { problem, acceptance, baseline, workflow: body } });
       if (!old) {
+        if (parentTask && this.#waitsFor(dependencies, parentTask)) throw new Error(`${taskId} cannot depend on ${parentTask}, directly or through other tasks: ${parentTask} itself waits for this part of its work, so neither could ever finish.`);
         this.db.prepare('INSERT INTO workflow_tasks(id,body) VALUES(?,?)').run(taskId, JSON.stringify(body));
         // The clock of a limited task starts now; one waiting for a dependency starts again once it can begin.
         if (hasLimits(body)) this.#saveLimitState(taskId, { since: this.clock(), idleTurns: 0, bestDone: 0 });
@@ -97,6 +100,17 @@ export class FactoryWorkflow {
       }
       return this.getTask(taskId);
     });
+  }
+  /** Whether one of these tasks can only finish after `target`: a task waits for its dependencies and for its child tasks. */
+  #waitsFor(taskIds, target) {
+    if (!taskIds.length) return false;
+    const tasks = this.db.prepare('SELECT body FROM workflow_tasks').all().map(parse), seen = new Set(), open = [...taskIds];
+    while (open.length) {
+      const next = open.pop(); if (next === target) return true;
+      if (seen.has(next)) continue; seen.add(next);
+      for (const task of tasks) if (task.taskId === next) open.push(...task.dependencies); else if (task.parentTask === next) open.push(task.taskId);
+    }
+    return false;
   }
   /** The board's own check of executable gates, also used for the gates of planned parts. */
   checkGates(gates) {
@@ -116,6 +130,12 @@ export class FactoryWorkflow {
     this.artifacts.get(value.manifestRef); for (const artifact of value.artifacts) this.artifacts.get(artifact.ref);
     if(value.source.kind==='workspace')verifyWorkspaceArtifacts(this.artifacts,value.source.snapshot);
     return value;
+  }
+  /** The task exactly as it was given out. `getTask` shows how it stands now: another owner, the checklist's progress. */
+  taskSpecification(taskId) {
+    const body = parse(this.db.prepare('SELECT body FROM workflow_tasks WHERE id=?').get(id(taskId)));
+    if (!body) throw new Error('Workflow task not found.');
+    return body;
   }
   getTask(taskId) {
     const row = this.db.prepare('SELECT * FROM workflow_tasks WHERE id=?').get(id(taskId));

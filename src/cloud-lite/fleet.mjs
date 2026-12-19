@@ -31,6 +31,13 @@ function nativeStopTarget(agentId, native) {
   return { expectedThreadId: native.threadId, expectedTurnId: native.turnId ?? null };
 }
 
+/** Whether the board holds a valid stop receipt for this agent's current native session and turn. */
+function provenStopped(agent) {
+  const native = agent?.nativeRuntime, receipt = native?.operatorStopReceipt;
+  return Boolean(receipt) && receipt.threadId === native.threadId && ['idle', 'archived'].includes(native.threadStatus) && ['idle', 'archived'].includes(receipt.threadStatus)
+    && native.turnStatus !== 'inProgress' && (receipt.turnId ?? null) === (native.turnId ?? null) && (receipt.turnStatus ?? null) === (native.turnStatus ?? null);
+}
+
 function lastPersistedTraceSequence(file) {
   if (!existsSync(file)) return 0;
   const fd = openSync(file, 'r+');
@@ -384,46 +391,66 @@ export class FactoryCloudLiteFleet {
     if (!this.state.machines.some(x => x.id === machine.id)) { this.state.machines.push(machine); this.save(); }
     return machine;
   }
+  /**
+   * Ask the coordinator through the fleet's one private connection, opened on first use and shared by calls at the same
+   * time. When the coordinator refuses, the error carries the HTTP `status` and the coordinator's own words.
+   */
   async request(path, body) {
-    if (!this.connection) {
-      // A fleet being stopped or retired has no coordinator to reach: never open a proxy for it (a caller's late status
-      // read would otherwise leave a private proxy process running after the fleet is gone).
-      if (this.closed()) throw new Error('The fleet is being stopped or is retired: no connection to its coordinator is opened.');
-      const upstream = await this.upstream();
-      const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']));
-      const first = this.state.machines[0];
-      const owned = inventory.find(x => x.id === first?.id);
-      if (!owned || owned.config?.metadata?.['factory.run'] !== this.state.plan.runId || owned.config?.metadata?.['factory.machine'] !== 'm0') {
-        throw new Error('Coordinator Machine ownership differs from the original fleet journal.');
-      }
-      if (owned.state !== 'started') throw new Error('Original coordinator Machine is not started.');
-      this.connection = await upstream.proxy({ app: this.state.plan.app, org: this.state.plan.org ?? 'personal', machineId: first.id, localPort: await upstream.unusedLoopbackPort() });
-      // the fleet was stopped while this proxy was being opened: close it again at once
-      if (this.closed()) { await this.disconnect(); throw new Error('The fleet was stopped while its connection was being opened.'); }
-      const deadline = Date.now() + 30000;
-      try {
-        for (;;) {
-          this.connection.check();
-          try {
-            const response = await fetch(this.connection.origin + '/health', { signal: AbortSignal.timeout(2000), redirect: 'error' });
-            const health = await response.json();
-            if (response.ok && health.runId === this.state.plan.runId && health.runtime === 'factory-cloud-lite') break;
-          } catch { /* flujo-cloud starts the owned proxy asynchronously. */ }
-          if (Date.now() >= deadline) throw new Error('Original coordinator did not become ready through the upstream private proxy.');
-          await new Promise(resolve => setTimeout(resolve, 500));
-        }
-      } catch (error) { await this.disconnect(); throw error; }
-    }
-    try { this.connection.check(); } catch (error) { await this.disconnect(); throw error; }
+    const connection = this.connection ?? await this.#connect();
+    // Only a broken connection is dropped, and only by a caller that still uses it: others may already have a new one.
+    const drop = async error => { if (this.connection === connection) await this.disconnect(); throw error; };
+    try { connection.check(); } catch (error) { return drop(error); }
     const { operatorToken } = JSON.parse(readFileSync(join(this.directory, 'credentials.json')));
+    let response, text;
     try {
-      const response = await fetch(`${this.connection.origin}${path}`, { method: body === undefined ? 'GET' : 'POST',
+      response = await fetch(`${connection.origin}${path}`, { method: body === undefined ? 'GET' : 'POST',
         headers: { Authorization: `Bearer ${operatorToken}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
         redirect: 'error', signal: AbortSignal.timeout(30000) });
-      if (!response.ok) throw new Error(`Fleet coordinator ${path} returned ${response.status}.`); return await response.json();
-    } catch (error) { await this.disconnect(); throw error; }
+      if (response.ok) return await response.json();
+      text = await response.text();
+    } catch (error) { return drop(error); }
+    let reason; try { reason = JSON.parse(text).error; } catch { /* not the coordinator's own answer */ }
+    throw Object.assign(new Error(`Fleet coordinator ${path} returned ${response.status}${typeof reason === 'string' && reason ? `: ${reason.slice(0, 2000)}` : '.'}`), { status: response.status });
   }
-  async disconnect() { if (this.connection) { const connection = this.connection; this.connection = null; await connection.stop(); } }
+  /** Calls that need a connection at the same time open one together; it is the fleet's connection only once it answers. */
+  async #connect() {
+    // A fleet being stopped or retired has no coordinator to reach: never open a proxy for it (a caller's late status
+    // read would otherwise leave a private proxy process running after the fleet is gone).
+    if (this.closed()) throw new Error('The fleet is being stopped or is retired: no connection to its coordinator is opened.');
+    return this.connecting ??= this.#openConnection().finally(() => { this.connecting = null; });
+  }
+  async #openConnection() {
+    const upstream = await this.upstream();
+    const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']));
+    const first = this.state.machines[0];
+    const owned = inventory.find(x => x.id === first?.id);
+    if (!owned || owned.config?.metadata?.['factory.run'] !== this.state.plan.runId || owned.config?.metadata?.['factory.machine'] !== 'm0') {
+      throw new Error('Coordinator Machine ownership differs from the original fleet journal.');
+    }
+    if (owned.state !== 'started') throw new Error('Original coordinator Machine is not started.');
+    const connection = this.opening = await upstream.proxy({ app: this.state.plan.app, org: this.state.plan.org ?? 'personal', machineId: first.id, localPort: await upstream.unusedLoopbackPort() });
+    const deadline = Date.now() + 30000;
+    try {
+      for (;;) {
+        // the fleet was stopped or disconnected while this proxy was being opened: close it again at once
+        if (this.closed() || this.opening !== connection) throw new Error('The fleet was stopped while its connection was being opened.');
+        connection.check();
+        try {
+          const response = await fetch(connection.origin + '/health', { signal: AbortSignal.timeout(2000), redirect: 'error' });
+          const health = await response.json();
+          if (response.ok && health.runId === this.state.plan.runId && health.runtime === 'factory-cloud-lite' && this.opening === connection && !this.closed()) break;
+        } catch { /* flujo-cloud starts the owned proxy asynchronously. */ }
+        if (Date.now() >= deadline) throw new Error('Original coordinator did not become ready through the upstream private proxy.');
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+    } catch (error) { if (this.opening === connection) { this.opening = null; await connection.stop(); } throw error; }
+    this.opening = null; this.connection = connection;
+    return connection;
+  }
+  async disconnect() {
+    const open = [this.connection, this.opening].filter(Boolean); this.connection = null; this.opening = null;
+    for (const connection of open) await connection.stop();
+  }
   /** Being stopped here, or retired: from then on no new connection to the coordinator is opened (start() opens it up again). */
   closed() { return !!this.closing || this.state?.status === 'retired'; }
   async start({ attempt, exclude = [], includeParked = false } = {}) {
@@ -887,18 +914,26 @@ export class FactoryCloudLiteFleet {
       await new Promise(resolve => setTimeout(resolve, pollMs));
     }
   }
-  async quiesce({ timeoutMs = 120000, attempt = 'default' } = {}) {
+  async quiesce({ timeoutMs = 120000, attempt = 'default' } = {}) { return this.#stopAgents({ timeoutMs, attempt }); }
+  /**
+   * Send every agent a durable stop and wait for the proof. With `anyReceipt` an agent that already proved its current
+   * session and turn stopped gets no new stop, and whichever stop command proves it counts: at the plan's deadline each
+   * machine stops its own agents at the same moment as the host does.
+   */
+  async #stopAgents({ timeoutMs, attempt, anyReceipt = false }) {
     if (!/^[a-z0-9-]{3,48}$/.test(attempt)) throw new Error('Select a stable stop attempt identity.');
     const inventory = agentInventory(this.state.plan);
     const initial = await this.request('/operator/status');
     const initialById = new Map(initial.agents.map(agent => [agent.id, agent]));
     const stopCommands = new Map();
     for (const agent of inventory) {
+      if (anyReceipt && provenStopped(initialById.get(agent.id))) continue;
       const observed = initialById.get(agent.id)?.nativeRuntime;
       const target = nativeStopTarget(agent.id, observed);
       const commandId = `quiesce-${this.state.plan.runId}-${attempt}-${agent.id}`;
-      stopCommands.set(agent.id, commandId);
-      await this.command(agent.id, { id: commandId, action: 'stop', ...target });
+      const sent = await this.command(agent.id, { id: commandId, action: 'stop', ...target });
+      // The board may already hold a stop for exactly this session and turn; then that one brings the receipt.
+      stopCommands.set(agent.id, sent?.stopId ?? commandId);
     }
     const deadline = Date.now() + timeoutMs;
     for (;;) {
@@ -908,6 +943,7 @@ export class FactoryCloudLiteFleet {
         const agent = byId.get(expected.id);
         const native = agent?.nativeRuntime;
         const receipt = native?.operatorStopReceipt;
+        if (anyReceipt) return provenStopped(agent) && native.threadId === initialById.get(expected.id)?.nativeRuntime?.threadId;
         if (!native || !receipt || receipt.commandId !== stopCommands.get(expected.id) || receipt.threadId !== native.threadId
           || !['idle','archived'].includes(receipt.threadStatus) || !['idle','archived'].includes(native.threadStatus)
           || native.turnStatus === 'inProgress') return false;
@@ -998,6 +1034,8 @@ export class FactoryCloudLiteFleet {
    * Stop every machine of the fleet (m0 last); volumes, sessions and the board stay, and start() brings them back.
    * `cycle` names this stop (letters, digits, dashes) when the caller stops one fleet more than once without start():
    * the fleet operator's pause does, so a pause after machines were started one by one still stops them.
+   * Every machine is tried, and one that is already stopped or gone counts as stopped. When some could not be stopped,
+   * the error names them; calling stop() again tries those again, and start() resumes the fleet instead.
    */
   async stop({ cycle: name } = {}) {
     if (name !== undefined && !/^[a-z0-9-]{3,64}$/.test(name)) throw new TypeError('A stop cycle is 3 to 64 lower-case letters, digits or dashes.');
@@ -1006,12 +1044,41 @@ export class FactoryCloudLiteFleet {
     // One journal entry per machine and start, so a fleet that was started again can be stopped again;
     // repeating a stop without a start in between still sends nothing.
     const cycle = name ? `.${name}` : this.state.startAttempt ? `.${this.state.startAttempt}` : '';
+    const failed = [];
     try {
-      for (const machine of [...this.state.machines].reverse()) await this.stage(`${machine.id}.stop${cycle}`, async () => {
-        await this.fly(['machine', 'stop', machine.id, '--app', this.state.plan.app]); return { stopped: true, machineId: machine.id };
-      });
+      for (const machine of [...this.state.machines].reverse()) {
+        try { await this.#stopMachineOnce(machine, `${machine.id}.stop${cycle}`); } catch (error) { failed.push({ machine, error }); }
+      }
+      if (failed.length) {
+        throw Object.assign(new Error(`Could not stop ${failed.map(({ machine, error }) => `${machine.name ?? machine.id} (${redact(error.message, this.knownSecrets)})`).join(', ')}. Every other machine is stopped; call stop() again to retry.`,
+          { cause: failed[0].error }), { machineIds: failed.map(({ machine }) => machine.id) });
+      }
       this.state.status = 'stopped'; this.save();
     } finally { await this.disconnect().catch(() => {}); }
+  }
+  /**
+   * Stop one machine under its journal entry. Stopping twice does no harm, so unlike a creation, a stop whose outcome
+   * is unknown (a lost answer, a host that died) is sent again, under an entry of its own.
+   */
+  async #stopMachineOnce(machine, key) {
+    if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
+    const open = entry => { const prior = this.state.operations[entry]; return prior ? prior.state !== 'succeeded' : existsSync(join(this.directory, 'intents', `${hash(entry)}.json`)); };
+    let entry = key;
+    for (let attempt = 2; open(entry); attempt++) entry = `${key}.retry-${attempt}`;
+    return this.stage(entry, async () => {
+      try { await this.fly(['machine', 'stop', machine.id, '--app', this.state.plan.app]); }
+      catch (error) {
+        let found;
+        try { found = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']) || '[]').find(value => value.id === machine.id); } catch { throw error; }
+        if (found && !['stopped', 'destroyed', 'destroying'].includes(found.state)) throw error;
+        return { stopped: true, machineId: machine.id, observed: found?.state ?? 'missing' };
+      }
+      return { stopped: true, machineId: machine.id };
+    });
+  }
+  /** The machines that count for this fleet: in an app shared with others only those with its run label, else all of them. */
+  #counted(inventory) {
+    return this.state.plan.existingApp ? inventory.filter(value => value.config?.metadata?.['factory.run'] === this.state.plan.runId) : inventory;
   }
   /** Quiesce original sessions, verify remote immutable evidence, then stop exactly the owned machines. */
   async verifiedShutdown({ attempt = 'final', timeoutMs = 120000, evidenceTimeoutMs = 300000, providerTimeoutMs = 120000, retire = false } = {}) {
@@ -1020,14 +1087,10 @@ export class FactoryCloudLiteFleet {
     // Sealed native runtimes cannot resume work. Reconcile the same stop intent after a lost provider acknowledgement.
     if(this.state.shutdownIntent && this.state.status!=='retired'){await this.recheckEvidence();await this.stopVerifiedResources({timeoutMs:providerTimeoutMs});}
     const expected=agentInventory(this.state.plan);
-    const stopped=snapshot=>snapshot.agents.length===expected.length && expected.every(wanted=>{
-      const agent=snapshot.agents.find(a=>a.id===wanted.id),native=agent?.nativeRuntime,receipt=native?.operatorStopReceipt;
-      return receipt && receipt.threadId===native.threadId && ['idle','archived'].includes(native.threadStatus) && ['idle','archived'].includes(receipt.threadStatus)
-        && native.turnStatus!=='inProgress' && (receipt.turnId??null)===(native.turnId??null) && (receipt.turnStatus??null)===(native.turnStatus??null);
-    });
+    const stopped=snapshot=>snapshot.agents.length===expected.length && expected.every(wanted=>provenStopped(snapshot.agents.find(a=>a.id===wanted.id)));
     if(this.state.status!=='stopped' && this.state.status!=='retired'){
       let snapshot=await this.request('/operator/status');
-      if(!stopped(snapshot)){await this.quiesce({attempt,timeoutMs});snapshot=await this.request('/operator/status');}
+      if(!stopped(snapshot)){await this.#stopAgents({attempt,timeoutMs,anyReceipt:true});snapshot=await this.request('/operator/status');}
       if(!stopped(snapshot))throw new Error('Native stop proof is incomplete. Preserve original machines.');
       const seal=await this.request('/operator/evidence-seal',{runId:this.state.plan.runId});
       if(!seal.sealed)throw new Error('Final collection seal is unconfirmed.');
@@ -1051,13 +1114,13 @@ export class FactoryCloudLiteFleet {
       const readback=await this.request('/operator/status');
       if(!stopped(readback) || this.state.shutdownSessions.some(s=>{const native=readback.agents.find(a=>a.id===s.agentId)?.nativeRuntime;return native?.threadId!==s.threadId || native.operatorStopReceipt?.commandId!==s.stopId;}))throw new Error('Sessions changed while evidence was being verified. Preserve the fleet.');
       this.state.verifiedEvidence={verifiedAt:new Date().toISOString(),receipts};this.save();
-      const owned=JSON.parse(await this.fly(['machine','list','--app',this.state.plan.app,'--json']));
+      const owned=this.#counted(JSON.parse(await this.fly(['machine','list','--app',this.state.plan.app,'--json'])));
       if(owned.length!==this.state.machines.length || this.state.machines.some(machine=>!owned.some(m=>m.id===machine.id && m.config?.metadata?.['factory.run']===this.state.plan.runId && m.config?.mounts?.some(mount=>mount.volume===machine.volumeId))))throw new Error('Provider ownership changed; preserve resources.');
       this.state.shutdownIntent={createdAt:new Date().toISOString(),evidence:this.state.verifiedEvidence.receipts.map(receipt=>receipt.digest)};this.save();
       await this.stopVerifiedResources({timeoutMs:providerTimeoutMs});
     }
     if(this.state.status!=='retired'){
-      const machines=JSON.parse(await this.fly(['machine','list','--app',this.state.plan.app,'--json']));
+      const machines=this.#counted(JSON.parse(await this.fly(['machine','list','--app',this.state.plan.app,'--json'])));
       if(machines.length!==this.state.machines.length || this.state.machines.some(owned=>!machines.some(m=>m.id===owned.id && m.state==='stopped' && m.config?.metadata?.['factory.run']===this.state.plan.runId && m.config?.mounts?.some(mount=>mount.volume===owned.volumeId))))throw new Error('Provider has not confirmed all original machines stopped.');
       this.state.shutdownVerifiedAt=new Date().toISOString();this.save();
       if(retire)await this.retire();
@@ -1078,7 +1141,7 @@ export class FactoryCloudLiteFleet {
     const owned=inventory=>inventory.length===this.state.machines.length && this.state.machines.every(machine=>inventory.some(m=>m.id===machine.id && m.config?.metadata?.['factory.run']===this.state.plan.runId && m.config?.mounts?.some(mount=>mount.volume===machine.volumeId)));
     const readback=async()=>{
       let inventory;
-      try{inventory=JSON.parse(await this.fly(['machine','list','--app',this.state.plan.app,'--json']));}
+      try{inventory=this.#counted(JSON.parse(await this.fly(['machine','list','--app',this.state.plan.app,'--json'])));}
       catch(cause){throw Object.assign(new Error('Provider state is unconfirmed; retain the original stop intent.',{cause}),{code:'SHUTDOWN_PENDING'});}
       if(!owned(inventory))throw new Error('Provider ownership changed; preserve resources.');return inventory;
     };
@@ -1153,6 +1216,11 @@ export class FactoryCloudLiteFleet {
       const volumes = JSON.parse(await this.fly(['volumes', 'list', '--app', plan.app, '--json']) || '[]');
       const journaled = new Set(Object.entries(this.state.operations).filter(([key, operation]) => /^m\d+\.volume$/.test(key) && operation.state === 'succeeded').map(([, operation]) => operation.result?.id));
       for (const volume of volumes.filter(value => journaled.has(value.id))) await this.stage(`${volume.id}.destroy`, async () => { await this.fly(['volumes', 'destroy', volume.id, '--app', plan.app, '--yes']); return { volumeId: volume.id, destroyed: true }; });
+      // A volume whose creation had an unknown outcome may exist. Its name alone does not prove it is this run's in a shared
+      // app, so it is not deleted here, but the run is not called retired while one that may be its own is still there.
+      const unclear = new Set(Object.entries(this.state.operations).filter(([key, operation]) => /^m\d+\.volume$/.test(key) && operation.state !== 'succeeded').map(([key]) => `factory_${key.split('.')[0]}`));
+      const left = volumes.filter(value => unclear.has(value.name) && !journaled.has(value.id) && !value.attached_machine_id);
+      if (left.length) throw new Error(`The creation of a volume had an unknown outcome, and ${left.map(value => `${value.id} (${value.name})`).join(', ')} may be this run's. Check it, delete it by hand if it is, then retire again.`);
       this.state.status = 'retired'; this.save();
       return { app: plan.app, kept: true };
     } finally { await this.disconnect().catch(() => {}); }

@@ -223,3 +223,31 @@ test('one budget for all parts: each may spend its share of what is left, with w
   assert.deepEqual(state, { minutes: { limit: 240, spent: 30, reserved: 0, left: 210 } });
   assert.equal(budgetText(state), '30 of 240 minutes used, 210 left');
 });
+
+test('an input that changes while a part works on it is remembered: the part needs a new check when it finishes', () => {
+  const ledger = PartLedger.create(memoryLedgerStore(), { parts: [{ id: 'usage' }] });
+  const read = { inputs: { 'docs/style.md': 'style-1' } };
+  ledger.start('usage', read);
+  assert.deepEqual(ledger.delivered('docs/style.md', 'style-2'), [], 'a running part is not marked yet');
+  assert.equal(ledger.part('usage').status, 'running');
+  const { state, stale } = ledger.finish('usage', { output: 'usage-1' });
+  assert.deepEqual([state.status, state.staleBecause, stale], ['needs-check', ['docs/style.md'], ['usage']]);
+  assert.equal('changed' in ledger.part('usage'), false);
+  // Back to what the part read: nothing to check.
+  ledger.start('usage', read);
+  ledger.delivered('docs/style.md', 'style-2'); ledger.delivered('docs/style.md', 'style-1');
+  assert.equal(ledger.finish('usage', { output: 'usage-2' }).state.status, 'done');
+  // A try that failed takes its changes with it: the next one reads the new version.
+  ledger.retry('usage'); ledger.start('usage', read); ledger.delivered('docs/style.md', 'style-2'); ledger.fail('usage', { reason: 'x' });
+  ledger.start('usage', { inputs: { 'docs/style.md': 'style-2' } });
+  assert.equal(ledger.finish('usage', { output: 'usage-3' }).state.status, 'done');
+});
+
+test('part ids that differ only in upper and lower case are refused in a new plan; a ledger that has them still opens', () => {
+  const parts = [{ id: 'Readme' }, { id: 'readme' }];
+  assert.throws(() => PartLedger.create(memoryLedgerStore(), { parts }), /Readme and readme differ only in upper and lower case/);
+  const store = memoryLedgerStore();
+  PartLedger.create(store, { parts: [{ id: 'a' }] });
+  store.writePlan({ ...store.readPlan(), parts: parts.map(part => ({ ...part, dependsOn: [], wave: 1 })) });
+  assert.deepEqual(new PartLedger(store).ids(), ['Readme', 'readme']);
+});

@@ -97,8 +97,11 @@ export function flyMachinesBackend(options) {
       const resting = machines.filter(m => ['stopped', 'suspended'].includes(m.state));
       const started = [], stopped = [], created = [], removed = [];
       if (running.length < n) {
-        for (const machine of resting.slice(0, n - running.length)) {
-          await call('POST', `/apps/${app}/machines/${machine.id}/start`);
+        for (const machine of resting) {
+          if (running.length + started.length >= n) break;
+          // A parked machine is tied to its host, and a full host refuses the start: try the next one, else make a new one.
+          try { await call('POST', `/apps/${app}/machines/${machine.id}/start`); }
+          catch (error) { if (error instanceof FlyMachinesError) continue; throw error; }
           started.push(machine.id);
         }
         for (let i = running.length + started.length; i < n; i++) {
@@ -132,7 +135,9 @@ export function flyMachinesBackend(options) {
         await call('DELETE', `/apps/${app}/machines/${machine.id}?force=true`);
         removed.push(machine.id);
       }
-      for (let i = 0; i < 30 && (await list()).length; i++) await sleep(2000);
+      let left = await list();
+      for (let i = 0; i < 30 && left.length; i++) { await sleep(2000); left = await list(); }
+      if (left.length) throw new FlyMachinesError(`${left.length} machine(s) of pool ${pool} are still there a minute after they were deleted.`);
       if (deleteApp) await call('DELETE', `/apps/${app}`, undefined, { okStatuses: [200, 202, 204, 404] });
       return { removed, appDeleted: deleteApp };
     },

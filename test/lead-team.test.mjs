@@ -2,18 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { FactoryControl, LocalWorkers } from '../src/public-sdk.mjs';
 import { tempDir } from './support/temp-dir.mjs';
+import { watchTeam } from './support/watch-team.mjs';
 
 const agent = fileURLToPath(new URL('./fixtures/lead-team-agent.mjs', import.meta.url));
 const mcp = process.env.FACTORY_TEST_MCP ?? fileURLToPath(new URL('../bin/factory-mcp.mjs', import.meta.url));
 const builders = Array.from({ length: 8 }, (_, index) => `b${index + 1}`);
 const team = ['lead', ...builders, 'rev'];
+/** The whole job is finished: the book is accepted and every worker has ended on its own. */
+const done = now => now.tasks.find(task => task.taskId === 'book')?.status === 'accepted'
+  && now.workers.length === team.length && now.workers.every(worker => worker.state === 'exited');
+/** What a working team changes: its tasks, and every worker's state and turns. */
+const changes = now => [now.tasks, now.workers.map(worker => [worker.agentId, worker.state, worker.turns])];
 
 test('a lead with eight builders and one reviewer, all started at once, finishes the whole job on its own', async t => {
   const dir = tempDir('factory-lead-team-');
@@ -47,14 +53,12 @@ test('a lead with eight builders and one reviewer, all started at once, finishes
   }));
 
   // Root watches with factory_wait until the book is accepted and every worker has ended on its own.
-  const deadline = Date.now() + 60000;
-  let now;
-  do {
-    now = await tool('factory_wait', { seconds: 5 });
-    const stuck = now.workers.find(worker => ['failed', 'lost'].includes(worker.state));
+  const now = await watchTeam({ database, done, changes, look: async () => {
+    const seen = await tool('factory_wait', { seconds: 5 });
+    const stuck = seen.workers.find(worker => ['failed', 'lost'].includes(worker.state));
     assert.equal(stuck, undefined, `a worker stopped working: ${JSON.stringify(stuck)}`);
-  } while (Date.now() < deadline && !(now.tasks.find(task => task.taskId === 'book')?.status === 'accepted'
-    && now.workers.length === team.length && now.workers.every(worker => worker.state === 'exited')));
+    return seen;
+  } });
   const report = JSON.stringify(now);
   assert.deepEqual(now.tasks.map(task => [task.taskId, task.status]).sort(),
     [['book', 'accepted'], ...builders.map((_, index) => [`chapter${index + 1}`, 'accepted'])].sort(), report);
@@ -103,12 +107,7 @@ test('a lead whose whole job is sent back hands out one more chapter and is woke
     mkdirSync(cwd);
     return workers.start({ agentId: id, cwd, pollMs: 100, maxTurns: 5, nudgeMs: 500, herdr: false });
   }));
-  const deadline = Date.now() + 90000;
-  let now;
-  do {
-    now = await tool('factory_wait', { seconds: 5 });
-  } while (Date.now() < deadline && !(now.tasks.find(task => task.taskId === 'book')?.status === 'accepted'
-    && now.workers.length === team.length && now.workers.every(worker => worker.state === 'exited')));
+  const now = await watchTeam({ database, done, changes, look: () => tool('factory_wait', { seconds: 5 }) });
   const report = JSON.stringify(now);
   assert.equal(now.tasks.find(task => task.taskId === 'book')?.status, 'accepted', report);
   assert.equal(now.tasks.find(task => task.taskId === 'chapter9')?.status, 'accepted', report);
@@ -117,6 +116,19 @@ test('a lead whose whole job is sent back hands out one more chapter and is woke
   assert.equal(finished.candidate.id, 'book-v2');
   assert.equal(finished.candidate.contributions.length, 9);
   assert.match(readFileSync(join(dir, 'lead', 'book.md'), 'utf8'), /# Chapter 9\b/);
+});
+
+test('a slow team is given its time; one that stands still fails with what its workers did last', async () => {
+  const dir = tempDir('factory-lead-team-watch-'), database = join(dir, 'team.sqlite');
+  mkdirSync(database + '.workers');
+  writeFileSync(join(database + '.workers', 'b1.log'), 'Usage limit reached.\n');
+  const pause = () => new Promise(resolve => setTimeout(resolve, 20));
+  let step = 0;
+  const started = Date.now();
+  // Far longer than it may stand still, but something changes all the time.
+  assert.equal(await watchTeam({ database, quietMs: 2000, look: async () => { await pause(); return Math.floor((Date.now() - started) / 100); }, done: now => (step = now) >= 25 }), step);
+  await assert.rejects(watchTeam({ database, quietMs: 60, look: async () => { await pause(); return 'same'; }, done: () => false }), /nothing changed for[\s\S]*b1\.log\nUsage limit reached\./);
+  await assert.rejects(watchTeam({ database, overallMs: 60, look: async () => { await pause(); return ++step; }, done: () => false }), /still at work after/);
 });
 
 test('opening the board waits out another process\'s brief lock instead of failing with "database is locked"', async () => {

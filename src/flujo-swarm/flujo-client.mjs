@@ -157,7 +157,15 @@ export class FlujoClient {
 
   /** Compile and save a FlowSpec; an existing flow of the same name is replaced. */
   async saveFlowSpec(spec) {
-    for (const flow of (await this.flows()).filter((entry) => entry.name === spec.name)) {
+    const existing = (await this.flows()).filter((entry) => entry.name === spec.name);
+    if (existing.length) {
+      // FLUJO compiles without saving first: a spec it refuses must not cost the flow that works now.
+      const check = await this.api('POST', '/api/flow/compile', { spec, save: false });
+      if (check.status >= 300 || check.body?.validation?.errorCount) {
+        throw new Error(`Flow ${spec.name} did not compile cleanly (HTTP ${check.status}), so the saved flow of that name was kept: ${JSON.stringify(check.body).slice(0, 1200)}`);
+      }
+    }
+    for (const flow of existing) {
       await this.expect('DELETE', `/api/flow/${encodeURIComponent(flow.id)}`);
     }
     const result = await this.api('POST', '/api/flow/compile', { spec, save: true });

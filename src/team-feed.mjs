@@ -7,7 +7,8 @@ const REVIEW = new Set(['review_recorded', 'candidate_accepted', 'revision_requi
 const CONTROL = ['message_recorded', 'messages_read', 'paused', 'resumed'];
 const PAGE = 500;
 const iso = ms => new Date(ms).toISOString();
-const locked = error => /database is (locked|busy)/i.test(error?.message ?? '') || [5, 6].includes((error?.errcode ?? 0) & 0xff);
+/** Whether an error only says that another process holds the board for a moment. */
+export const locked = error => /database is (locked|busy)/i.test(error?.message ?? '') || [5, 6].includes((error?.errcode ?? 0) & 0xff);
 
 /**
  * Changes on one local board as they happen: task, review, message and worker events, for live screens and for waking

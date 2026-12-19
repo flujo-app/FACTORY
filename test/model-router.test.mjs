@@ -601,3 +601,23 @@ test('model router queues on a cold slowLane, wakes when setGpus + capacity arri
   await Promise.all(Array.from({ length: 4 }, () => call(`${router.url}/v1/chat/completions`, { headers: auth, body: chatBody() })));
   assert.ok(fakeA.requests.length > 0 && fakeB.requests.length > 0, 'anonymous plain routes balance across GPUs');
 });
+
+test('a registry with downMs tries a failed GPU again, one new task at a time until it answers', () => {
+  const ids = ['g0', 'g1'];
+  let now = 0;
+  const registry = createPinRegistry({ gpus: ids.map(id => ({ id })), downMs: 1000, now: () => now });
+  const reader = registry.reader({ autoPin: true });
+  const task = taskFor(ids, 'g0');
+  assert.equal(registry.pin(task), 'g0');
+  reader.report('g0', false);
+  assert.equal(reader.get(task), 'g1');
+  assert.equal(reader.get(taskFor(ids, 'g0', 1)), 'g1', 'out for now');
+  now = 1000;
+  assert.equal(reader.get(taskFor(ids, 'g0', 2)), 'g0', 'tried again with a new task');
+  assert.equal(reader.get(taskFor(ids, 'g0', 3)), 'g1', 'only one until it has answered');
+  assert.equal(reader.get(task), 'g1', 'a task that moved does not move back');
+  reader.report('g0', true);
+  assert.equal(reader.get(taskFor(ids, 'g0', 4)), 'g0');
+  assert.deepEqual(registry.snapshot().gpus, [{ id: 'g0', up: true }, { id: 'g1', up: true }]);
+  assert.throws(() => createPinRegistry({ gpus: [{ id: 'g0' }], downMs: 0 }), TypeError);
+});

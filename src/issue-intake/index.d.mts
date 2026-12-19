@@ -14,7 +14,9 @@ export interface Issue { number: number; title: string; body?: string; url?: str
 export interface Piece { key: string; kind?: 'build' | 'verify'; issue: number; title: string; body: string; url: string | null; item: string | null; severity: string | null; summary: string; attempt?: number; roundTeams?: number[]; avoid?: number[] }
 /** One piece's record in the intake's state. */
 export interface PieceRecord {
-  key: string; kind: 'build' | 'verify'; issue: number; item: string | null; summary: string; team: number; assignee: string;
+  key: string; kind: 'build' | 'verify'; issue: number; item: string | null; summary: string;
+  /** Both null while no team has it (its board task id was already used). */
+  team: number | null; assignee: string | null;
   taskId: string; baseTaskId: string; status: PieceStatus; attempt: number; rejections: number; ciFailures: number;
   roundTeams: number[]; avoid: number[]; unlabelledAt: string | null; pr?: number | null; prUrl?: string | null; sha?: string | null;
   branch?: string | null; hold?: string[] | null; evidence?: string; note?: string; [key: string]: unknown;
@@ -24,27 +26,32 @@ export interface OpenPr { number: number; branch: string; key: string }
 export interface GitHub {
   listIssues(query: { label: string; limit: number }): Promise<Issue[]>;
   viewIssue(number: number): Promise<{ state: 'OPEN' | 'CLOSED'; labels: string[] }>;
-  listOpenPrs(): Promise<{ number: number; branch: string }[]>;
+  /** The open PRs from branches of this repository. Leave out the ones from forks: anyone can name a fork's branch. */
+  listOpenPrs(): Promise<{ number: number; branch: string; url?: string | null }[]>;
   viewPr(number: number): Promise<{ state: 'OPEN' | 'CLOSED' | 'MERGED'; mergeable: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN'; head: string }>;
   createPr(input: { branch: string; base: string; title: string; body: string; labels?: string[]; draft?: boolean }): Promise<{ number: number; url: string }>;
   mergePr(number: number, sha: string): Promise<unknown>;
   closePr(number: number, comment?: string): Promise<unknown>;
   comment(number: number, body: string): Promise<unknown>;
   labels(number: number, change: { add?: string[]; remove?: string[] }): Promise<unknown>;
-  closeIssue(number: number, comment: string): Promise<unknown>;
+  closeIssue(number: number, comment?: string): Promise<unknown>;
   setStatus(sha: string, state: 'pending' | 'success' | 'failure', description: string): Promise<unknown>;
-  checks(sha: string): Promise<{ ok: boolean; wait?: boolean; reason?: string }>;
+  /** `wait`: not finished, or not fully known; never `ok` then. `openedAt` and `minWaitMs` give checks time to register. */
+  checks(sha: string, options?: { openedAt?: string | null; now?: number; minWaitMs?: number }): Promise<{ ok: boolean; wait?: boolean; reason?: string }>;
 }
+/** An error that carries `status` 400, 404, 409 or 422 is the board's refusal of that one call; any other means it cannot be reached. */
 export interface Board {
   assign(args: Record<string, unknown>): Promise<unknown>;
   pause(taskId: string): Promise<unknown>;
   rejections(taskId: string): Promise<number>;
   candidateFiles(candidateId: string): Promise<{ path: string; [key: string]: unknown }[]>;
   readFile(candidateId: string, path: string): Promise<string>;
+  /** The same file as it is; used for the patch when it is there, so files that are not UTF-8 stay whole. */
+  readBytes?(candidateId: string, path: string): Promise<Buffer>;
   message(agent: string, message: { id: string; text: string }): Promise<unknown>;
 }
 export interface StagedChange { status: 'ok'; changed: string[]; lines: number; commit(title: string, message: string): Promise<string>; discard(): Promise<void> }
-export interface Workspace { stage(input: { branch: string; patch: string; isHandIn: (path: string) => boolean }): Promise<StagedChange | { status: 'conflict'; detail: string }> }
+export interface Workspace { stage(input: { branch: string; patch: string; patchBytes?: Buffer; isHandIn: (path: string) => boolean }): Promise<StagedChange | { status: 'conflict'; detail: string }> }
 /** The app's own CI steps. start() returns a handle (JSON) or null when no machine can run it now. */
 export interface Ci {
   start(change: { key: string; issue: number; pr: number; branch: string; sha: string; changed: string[] }): Promise<({ what?: string; [key: string]: unknown }) | null>;
@@ -68,17 +75,34 @@ export interface IntakeOptions {
   verify?: boolean; direct?: boolean; maxTeams?: number; maxRejections?: number; maxCiFailures?: number; maxChangedLines?: number;
   requireTests?: RegExp | null; heldPaths?: (string | RegExp)[]; handInFiles?: string[]; tasksPerTeam?: number; issueLimit?: number;
   bigIssueChars?: number; parts?: boolean; partDefaults?: Record<string, unknown> | null; maxTaskMinutes?: number; maxIdleTurns?: number;
-  priority?: number[]; order?: (queue: Piece[]) => Piece[]; ciTimeoutMinutes?: number; heldCheckMinutes?: number; itemPattern?: RegExp;
+  priority?: number[]; order?: (queue: Piece[]) => Piece[];
+  /** The app's CI starts again after this long (90); GitHub's checks that take longer are reported to a person, once. */
+  ciTimeoutMinutes?: number;
+  /** How long a new PR without any check waits for one to appear (30). */
+  ciGraceSeconds?: number; heldCheckMinutes?: number; itemPattern?: RegExp;
   texts?: IntakeTexts; teams?: (observation: unknown) => Team[]; log?: (line: string) => void; now?: () => number;
 }
 export const INTAKE_DEFAULTS: Readonly<Partial<IntakeOptions>>;
 export function teamsOf(observation: unknown): Team[];
 export class IssueIntake {
   constructor(options: IntakeOptions);
-  /** One round; pass the board's observation when its machines run. */
-  tick(input?: { observation?: unknown }): Promise<{ skipped?: true; queue?: { key: string; issue: number; item: string | null; kind: 'build' | 'verify'; summary: string }[]; events?: string[] }>;
+  /**
+   * One round; pass the board's observation when its machines run. `queueKnown` is false when GitHub or the other
+   * fleets' claims could not be read (`problems` says why): an empty queue then does not mean there is no work.
+   */
+  tick(input?: { observation?: unknown }): Promise<{ skipped?: true; queueKnown?: boolean; problems?: string[]; queue?: { key: string; issue: number; item: string | null; kind: 'build' | 'verify'; summary: string }[]; events?: string[] }>;
   load(): IntakeState;
   claimsNow(): Record<string, PieceStatus>;
+  /** The piece behind a board task id (any try of it) or a piece key. */
+  pieceOf(taskId: string): PieceRecord | null;
+  /**
+   * A person stops a piece, or sends it round again as a new try. Both return what happened in plain words. An error
+   * with `busy: true` means nothing changed yet (a round runs, or its PR could not be closed): call again later.
+   */
+  cancelTask(taskId: string, options?: { by?: string | null }): Promise<string>;
+  retryTask(taskId: string, options?: { freshTeam?: boolean; by?: string | null }): Promise<string>;
+  /** The machine of a team stopped for good: its open pieces go back on the queue. Returns their board tasks. */
+  releaseTeam(team: number, why: string): string[];
   readonly records: Record<string, PieceRecord>;
 }
 export function createIssueIntake(options: IntakeOptions): IssueIntake;

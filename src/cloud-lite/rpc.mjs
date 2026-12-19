@@ -15,6 +15,8 @@ export class CodexRpc extends EventEmitter {
     this.child.stderr.on('data', chunk => onStderr?.(chunk.toString()));
     createInterface({ input: this.child.stdout }).on('line', line => this.receive(line));
     this.child.on('error', error => this.fail(error));
+    // Writing to a program that just ended fails on its input too; its exit already fails every pending request.
+    this.child.stdin.on('error', () => {});
     this.child.on('exit', (code, signal) => { this.fail(new Error(`Codex exited (${code}/${signal}).`)); this.emit('exit', { code, signal }); });
   }
   fail(error) { for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(error); } this.pending.clear(); }

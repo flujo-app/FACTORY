@@ -3,6 +3,9 @@
 // A fleet being stopped or retired opens no new connection, and stop and retire close the one that is open.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { FactoryCloudLiteFleet } from '../src/cloud-lite/fleet.mjs';
 import { validateCloudLitePlan } from '../src/cloud-lite/protocol.mjs';
 import { tempDir } from './support/temp-dir.mjs';
@@ -105,4 +108,127 @@ test('a fleet that was started again can be stopped again', async () => {
   fleet.state.shutdownIntent = { createdAt: new Date().toISOString(), evidence: [] }; fleet.save();
   await fleet.start({ attempt: 'again-3' });
   assert.equal(fleet.state.status, 'stopped');
+});
+
+/** A fleet whose proxy leads to a coordinator that answers what `answer` says, so requests really travel. */
+async function fleetWithCoordinator(t, answer) {
+  const server = createServer((request, response) => {
+    const { status = 200, body, drop } = request.url === '/health' ? { body: { runtime: 'factory-cloud-lite', runId: 'lite-conn' } } : answer(request);
+    if (drop) return request.socket.destroy();
+    response.writeHead(status, { 'Content-Type': 'application/json' }); response.end(typeof body === 'string' ? body : JSON.stringify(body));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const { fleet, proxies } = fleetWithProxy();
+  writeFileSync(join(fleet.directory, 'credentials.json'), JSON.stringify({ operatorToken: 'operator' }));
+  fleet.infrastructure.proxy = async () => { proxies.opened++; return { origin: `http://127.0.0.1:${server.address().port}`, check() {}, stop: async () => { proxies.stopped++; } }; };
+  return { fleet, proxies };
+}
+
+test('calls at the same time share one connection, and none is left behind', async t => {
+  // Each opened its own proxy; the first one was forgotten and kept running.
+  const { fleet, proxies } = await fleetWithCoordinator(t, () => ({ body: { ok: true } }));
+  assert.deepEqual(await Promise.all([1, 2, 3].map(() => fleet.request('/operator/status'))), [{ ok: true }, { ok: true }, { ok: true }]);
+  assert.deepEqual(proxies, { opened: 1, stopped: 0 });
+  await fleet.disconnect();
+  assert.deepEqual(proxies, { opened: 1, stopped: 1 });
+});
+
+test('an error the coordinator answers carries its status and words and keeps the connection; a broken connection is dropped', async t => {
+  const { fleet, proxies } = await fleetWithCoordinator(t, request => request.url === '/operator/command' ? { status: 400, body: { error: 'This run is sealed.' } }
+    : request.url === '/html' ? { status: 502, body: '<html>bad gateway</html>' } : request.url === '/drop' ? { drop: true } : { body: {} });
+  await assert.rejects(fleet.request('/operator/command', {}), error => error.status === 400 && error.message === 'Fleet coordinator /operator/command returned 400: This run is sealed.');
+  await assert.rejects(fleet.request('/html'), error => error.status === 502 && error.message === 'Fleet coordinator /html returned 502.');
+  assert.deepEqual(proxies, { opened: 1, stopped: 0 });
+  await assert.rejects(fleet.request('/drop'), error => error.status === undefined);
+  assert.deepEqual(proxies, { opened: 1, stopped: 1 });
+  await fleet.request('/operator/status');
+  assert.equal(proxies.opened, 2);
+  await fleet.disconnect();
+});
+
+/** Three machines at a provider where a stop can fail and a machine can be gone. */
+function threeMachines(overrides = {}) {
+  const fleet = new FactoryCloudLiteFleet({ directory: tempDir('factory-cloud-lite-stop-') });
+  const names = ['id0', 'id1', 'id2'], states = new Map(names.map(id => [id, 'started'])), refuse = new Map(), sent = [], others = [];
+  fleet.state = { plan: { ...plan(), machines: 3, ...overrides }, status: 'provisioned', machines: names.map((id, index) => ({ id, name: `factory-lite-conn-m${index}`, volumeId: `v${index}` })), operations: {} };
+  fleet.save();
+  fleet.infrastructure = {};
+  fleet.execute = async (_bin, args) => {
+    if (args[1] === 'list') return JSON.stringify([...[...states].map(([id, state]) => ({ id, state, name: `factory-lite-conn-m${id.at(-1)}`, config: { metadata: { 'factory.run': 'lite-conn' }, mounts: [{ volume: `v${id.at(-1)}` }] } })), ...others]);
+    if (args[1] === 'stop') {
+      sent.push(args[2]);
+      if (refuse.get(args[2]) > 0) { refuse.set(args[2], refuse.get(args[2]) - 1); throw new Error('net/http: TLS handshake timeout'); }
+      if (!states.has(args[2])) throw new Error('machine not found');
+      states.set(args[2], 'stopped');
+    }
+    if (args[1] === 'start') states.set(args[2], 'started');
+    return '';
+  };
+  return { fleet, states, refuse, sent, others };
+}
+
+test('stop tries every machine, names the ones it could not stop, and a later stop tries those again', async () => {
+  // The first failed stop ended the call, and its unknown journal entry refused every later one: the machines kept running.
+  const { fleet, states, refuse, sent } = threeMachines();
+  refuse.set('id2', 2);
+  for (let round = 0; round < 2; round++) {
+    await assert.rejects(fleet.stop(), error => /Could not stop factory-lite-conn-m2 \(net\/http: TLS handshake timeout\)/.test(error.message) && error.machineIds.join() === 'id2');
+    assert.deepEqual([...states.values()], ['stopped', 'stopped', 'started']);
+    assert.equal(fleet.state.status, 'provisioned');
+  }
+  assert.deepEqual(sent, ['id2', 'id1', 'id0', 'id2'], 'm0 last, and a machine that stopped is not asked again');
+  // Also from a new process, which has only the journal.
+  const reopened = new FactoryCloudLiteFleet({ directory: fleet.directory, infrastructure: {}, execute: fleet.execute });
+  await reopened.stop();
+  assert.equal(states.get('id2'), 'stopped'); assert.equal(reopened.state.status, 'stopped');
+  await reopened.stop();
+  assert.equal(sent.length, 5);
+});
+
+test('a machine that is gone or already stopped counts as stopped', async () => {
+  const { fleet, states, refuse } = threeMachines();
+  states.delete('id1'); states.set('id2', 'stopped'); refuse.set('id2', 1);
+  await fleet.stop();
+  assert.equal(fleet.state.status, 'stopped'); assert.equal(states.get('id0'), 'stopped');
+});
+
+test('a fleet whose stop failed part way can be started again', async () => {
+  const { fleet, states, refuse } = threeMachines();
+  refuse.set('id2', 1);
+  await assert.rejects(fleet.stop({ cycle: 'pause-1' }), /Could not stop/);
+  assert.equal(fleet.closed(), true);
+  await fleet.start({ attempt: 'resume-1' });
+  assert.equal(fleet.closed(), false); assert.deepEqual([...states.values()], ['started', 'started', 'started']);
+  await fleet.stop({ cycle: 'pause-2' });
+  assert.deepEqual([...states.values()], ['stopped', 'stopped', 'stopped']);
+});
+
+test('in an app shared with others, the final shutdown looks only at this run\'s machines', async () => {
+  // Any other machine in the app counted as a change of ownership, so the fleet was never stopped.
+  const other = { id: 'theirs', name: 'theirs', state: 'started', config: { metadata: { 'factory.run': 'another-run' } } };
+  const shared = threeMachines({ existingApp: true }); shared.others.push(other);
+  shared.fleet.state.shutdownIntent = { createdAt: 'now', evidence: [] }; shared.fleet.save();
+  await shared.fleet.stopVerifiedResources({ timeoutMs: 5000 });
+  assert.deepEqual([...shared.states.values()], ['stopped', 'stopped', 'stopped']); assert.equal(shared.sent.includes('theirs'), false);
+  delete shared.fleet.state.shutdownIntent; shared.fleet.state.plan.collection = {};
+  assert.equal((await shared.fleet.verifiedShutdown()).status, 'stopped');
+  // In the fleet's own app, and for an unknown machine under this run's label, it still refuses.
+  const own = threeMachines(); own.others.push(other); own.fleet.state.shutdownIntent = {};
+  await assert.rejects(own.fleet.stopVerifiedResources(), /ownership changed/);
+  const extra = threeMachines({ existingApp: true }); extra.others.push({ ...other, config: { metadata: { 'factory.run': 'lite-conn' } } }); extra.fleet.state.shutdownIntent = {};
+  await assert.rejects(extra.fleet.stopVerifiedResources(), /ownership changed/);
+  assert.deepEqual([...own.sent, ...extra.sent], []);
+});
+
+test('in an app shared with others, a volume whose creation had an unknown outcome keeps the run from being called retired', async () => {
+  const { fleet } = threeMachines({ existingApp: true }); const destroyed = [];
+  let volumes = [{ id: 'vol_1', name: 'factory_m0' }, { id: 'vol_theirs', name: 'factory_m0', attached_machine_id: 'theirs' }, { id: 'vol_other', name: 'data' }];
+  fleet.state.machines = []; fleet.state.operations['m0.volume'] = { state: 'unknown', error: 'timeout' }; fleet.save();
+  fleet.execute = async (_bin, args) => { if (args[1] === 'destroy') destroyed.push(args[2]); return args[0] === 'volumes' && args[1] === 'list' ? JSON.stringify(volumes) : args[1] === 'list' ? '[]' : ''; };
+  await assert.rejects(fleet.retire(), /vol_1 \(factory_m0\) may be this run's/);
+  assert.notEqual(fleet.state.status, 'retired'); assert.deepEqual(destroyed, []);
+  volumes = volumes.slice(1);
+  await fleet.retire();
+  assert.equal(fleet.state.status, 'retired'); assert.deepEqual(destroyed, []);
 });

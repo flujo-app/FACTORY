@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync, copyFileSync, constants, createWriteStream, renameSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, copyFileSync, constants, createWriteStream, renameSync, rmSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,7 @@ function nativeTurnStatus(value) { return turnStatuses.has(value) ? value : 'unk
 export const TRANSIENT_RETRY_BASE_MS = 15000;
 export const TRANSIENT_RETRY_MAX_MS = 120000;
 export const TRANSIENT_MAX_RETRIES = 5;
+const transientRetryAfter = (failures, now) => now + Math.min(TRANSIENT_RETRY_MAX_MS, TRANSIENT_RETRY_BASE_MS * 2 ** (failures - 1));
 /**
  * Whether an idle thread should wake in the monitor loop. Completed threads wake on new work;
  * threads that failed transiently (e.g. cold GPU 502/503, network timeout, rate limit — not an
@@ -59,6 +60,17 @@ export function resumedNativeTurn(known, threadId, threadStatus) {
   if (!known || known.threadId !== threadId || !known.turnId || threadStatus === 'active') return null;
   if (['completed', 'interrupted', 'failed'].includes(known.turnStatus)) return { id: known.turnId, status: known.turnStatus, closed: false };
   return known.turnStatus === 'inProgress' ? { id: known.turnId, status: 'interrupted', closed: true } : null;
+}
+/**
+ * The last turn of a resumed thread that is working, as the worker program reads it back (a FLUJO run outlives its
+ * runtime). A running one must be known here, or a message would try to start a second turn and a stop could not name it.
+ * Without a readback of turns, the turn the board shows running is the one; nothing else is assumed.
+ */
+export function adoptedNativeTurn(known, threadId, thread) {
+  if (thread?.status?.type !== 'active') return null;
+  const last = thread.turns?.at(-1);
+  if (last?.id) return { id: last.id, status: nativeTurnStatus(last.status) };
+  return known?.threadId === threadId && known.turnId && known.turnStatus === 'inProgress' ? { id: known.turnId, status: 'inProgress' } : null;
 }
 /**
  * How long one agent's thread/resume may take. Reading a retained rollout is local work, but it can be slow;
@@ -201,6 +213,8 @@ export async function runCloudLiteMachine(config) {
   const operatorSupervised = plan.supervision === 'operator';
   const extraSecrets = [providerKey, deployKey, ...Object.values(mcpSecrets)].filter(value => typeof value === 'string' && value.length >= 8);
   mkdirSync('/data/factory', { recursive: true, mode: 0o700 });
+  // Earlier versions kept the repository's private key here, where evidence collects everything.
+  rmSync('/data/factory/deploy_key', { force: true });
   let coordinator, evidenceProcess, evidenceSealing=false, evidenceFinal=false, deadlineRequested=false, sealRequested=false;
   const stopIds=new Map();
   const boardPort = Number(process.env.FACTORY_BOARD_PORT ?? 4200);
@@ -255,10 +269,11 @@ export async function runCloudLiteMachine(config) {
   const gitEnv = { ...process.env, GH_TOKEN: githubToken, GIT_TERMINAL_PROMPT: '0' };
   delete gitEnv.FACTORY_CLOUD_BOOTSTRAP_B64;
   if (deployKey) {
-    // Read-only repository access: an SSH deploy key and GitHub's published host key.
-    writeFileSync('/data/factory/deploy_key', deployKey.endsWith('\n') ? deployKey : deployKey + '\n', { mode: 0o600 });
+    // Read-only repository access: an SSH deploy key and GitHub's published host key. The key stays out of evidence.
+    mkdirSync('/data/factory-private', { recursive: true, mode: 0o700 });
+    writeFileSync('/data/factory-private/deploy_key', deployKey.endsWith('\n') ? deployKey : deployKey + '\n', { mode: 0o600 });
     writeFileSync('/data/factory/known_hosts', GITHUB_KNOWN_HOSTS, { mode: 0o600 });
-    gitEnv.GIT_SSH_COMMAND = 'ssh -i /data/factory/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/data/factory/known_hosts -o StrictHostKeyChecking=yes';
+    gitEnv.GIT_SSH_COMMAND = 'ssh -i /data/factory-private/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/data/factory/known_hosts -o StrictHostKeyChecking=yes';
     delete gitEnv.GH_TOKEN;
   }
   const cloneUrl = repository => deployKey ? `git@github.com:${repository}.git` : `https://github.com/${repository}.git`;
@@ -300,7 +315,7 @@ export async function runCloudLiteMachine(config) {
     traces.set(agent.id, new CloudLiteTrace({ file: `/data/factory/${agent.id}.jsonl`, url: boardUrl, token: agent.token, remoteSequence: position.sequence,
       secrets: [githubToken, initialAuth.accessToken, operatorToken, ...extraSecrets, ...Object.values(credentials),...Object.values(evidenceTokens??{})] }));
   }
-  const rootTrace = traces.get(rootId); const threadAgents = new Map(); const states = new Map(); const turns = new Map(); const terminalTurns = new Map(); const transientFailures = new Map(); const inboxVersions = new Map(); const workflowVersions = new Map(); const consumedVersions = new Map(); const stoppedThreads = new Set(); const stoppingThreads = new Set(); const revokedStopCommands = new Set(); const pendingStopCommands = new Map(); const stopControllers = new Map(); const stopTasks = new Map(); const retiredThreads = new Map(); let onRefusedThread = () => {}; let stopping = false; let stopPromise; let timer; let monitoring; let liveAuth = bootstrap.auth;
+  const rootTrace = traces.get(rootId); const threadAgents = new Map(); const states = new Map(); const turns = new Map(); const terminalTurns = new Map(); const transientFailures = new Map(); const inboxVersions = new Map(); const workflowVersions = new Map(); const consumedVersions = new Map(); const stoppedThreads = new Set(); const stoppingThreads = new Set(); const revokedStopCommands = new Set(); const pendingStopCommands = new Map(); const unfinishedStops = new Map(); const inboxReads = new Map(); const stopControllers = new Map(); const retiredThreads = new Map(); let onRefusedThread = () => {}; let stopping = false; let stopPromise; let timer; let monitoring; let liveAuth = bootstrap.auth;
   const refreshAuth = async () => {
     const auth = await request('/auth', { refresh: true, previousTokenHash: hash(liveAuth.accessToken) });
     if (auth.chatgptAccountId !== initialAuth.chatgptAccountId) throw new Error('Subscription identity changed.');
@@ -322,7 +337,7 @@ export async function runCloudLiteMachine(config) {
     const turn = value.params?.turn ?? {};
     const turnId = turn.id ?? turns.get(threadId);
     if (value.method === 'turn/started') {
-      if (plan.workflow) consumedVersions.set(threadId, { inboxVersion: inboxVersions.get(threadId) ?? 0, workflowVersion: workflowVersions.get(threadId) ?? 0 });
+      consumedVersions.set(threadId, { inboxVersion: inboxVersions.get(threadId) ?? 0, workflowVersion: workflowVersions.get(threadId) ?? 0 });
       states.delete(threadId);
       terminalTurns.delete(threadId);
       turns.set(threadId, turnId);
@@ -340,10 +355,9 @@ export async function runCloudLiteMachine(config) {
       if (effectiveStatus === 'completed') transientFailures.delete(threadId);
       const failures = effectiveStatus === 'failed' && !refused ? (transientFailures.get(threadId) ?? 0) + 1 : 0;
       if (failures) transientFailures.set(threadId, failures);
-      const retryAfter = failures ? now + Math.min(TRANSIENT_RETRY_MAX_MS, TRANSIENT_RETRY_BASE_MS * 2 ** (failures - 1)) : 0;
-      states.set(threadId, { status: effectiveStatus, completed: now, inboxVersion: inboxVersions.get(threadId) ?? 0,
-        ...(plan.workflow ? consumedVersions.get(threadId) ?? { inboxVersion: 0, workflowVersion: 0 } : {}),
-        ...(refused ? { refused } : {}), ...(failures ? { failures, retryAfter } : {}) });
+      // What arrived after the turn began is still new: the agent may have ended it without seeing that.
+      states.set(threadId, { status: effectiveStatus, completed: now, turnId, ...(consumedVersions.get(threadId) ?? { inboxVersion: 0, workflowVersion: 0 }),
+        ...(refused ? { refused } : {}), ...(failures ? { failures, retryAfter: transientRetryAfter(failures, now) } : {}) });
       if (threadId) {
         const errorCode = turn.error?.code;
         traces.get(agent).record('native.turn.completed', { threadId, turn: { ...(turnId ? { id: turnId } : {}), status,
@@ -378,14 +392,32 @@ export async function runCloudLiteMachine(config) {
     await request('/operator/session', { agent: agent.id, session: threadId }, operatorToken);
     traces.get(agent.id).record('agent.enrolled', { threadId, agentId: agent.id, machine, parentId: agent.id === rootId ? null : rootId });
   };
+  /**
+   * Starts a turn on an idle thread. A start that fails leaves the thread failed with a back-off, like a turn that failed
+   * transiently, and keeps its text: the monitor loop tries it again instead of forgetting the agent.
+   */
+  const startTurn = async (threadId, input, state) => {
+    const before = turns.get(threadId); states.delete(threadId);
+    try { await rpc.request('turn/start', { threadId, input: [{ type: 'text', text: input }], effort: plan.reasoningEffort }); }
+    catch (error) {
+      // Unless the turn began after all, and its own notifications tell the rest.
+      if (!states.has(threadId) && turns.get(threadId) === before) {
+        const failures = (transientFailures.get(threadId) ?? 0) + 1, now = Date.now(); transientFailures.set(threadId, failures);
+        states.set(threadId, { ...state, status: 'failed', completed: now, input, failures, retryAfter: transientRetryAfter(failures, now) });
+      }
+      throw error;
+    }
+  };
   const firstTurn = async (agent, threadId, { recovering, note = '' }) => {
     const workflowNote = plan.workflow ? `\nYour team has exactly one independent reviewer: ${machine}-a${plan.agentsPerMachine-1}. Other workers produce deliverables. Orchestrators use factory_assign to retain the original goal/acceptance as a parent task and delegate child tasks; the SDK selects your reviewer. Choose task-appropriate executable gates or explicitly explain a review-only policy when objective checks do not apply. The orchestrator integrates accepted child outputs and submits the parent deliverable. Use factory_submit_workspace with selected relative paths, a stable submissionId and a summary; the SDK freezes files, transfers chunks and renews the claim. No Git metadata is required. Reviewers inspect the frozen packet and artifacts, then use factory_review; never edit the candidate or approve their own work. Semantic review, executable checks and delivery permission are separate. Revise rejected candidates. Continue useful unblocked work while checks are unavailable. Read your inbox/next actions and finish idle turns; the SDK wakes you on relevant events.\n` : '';
     const input = note + workflowNote + (agent.role === 'orchestrator' ? plan.goal : `Work under ${rootId} toward this goal. Check inbox and shared ownership first:\n${plan.goal}`);
     if(plan.workflow){
       states.set(threadId,{status:'completed',completed:Date.now(),inboxVersion:0,workflowVersion:0});
-      const wake=await workflowWakes.get(threadId).wake({trigger:'initial',input,initial:!recovering});
+      // Recovery is a new wake after the last turn, not a repeat of the first one, which was delivered already.
+      const wakes=workflowWakes.get(threadId);
+      const wake=await wakes.wake({trigger:recovering?`recover:${wakes.intent?.turnId??turns.get(threadId)??'none'}`:'initial',input,initial:!recovering});
       if(wake.status!=='delivered')traces.get(agent.id).record('workflow.wake.pending',{threadId,status:wake.status});
-    }else await rpc.request('turn/start', { threadId, input: [{ type: 'text', text: input }], effort: plan.reasoningEffort });
+    }else await startTurn(threadId, input, { inboxVersion: 0 });
   };
   /**
    * The model refused an agent's thread for what it carries (an image, or too much context): every later turn would be
@@ -410,7 +442,7 @@ export async function runCloudLiteMachine(config) {
       // The board must see the refused turn on the old thread before the agent's session changes.
       try { await trace.flush(); } catch (error) { rootTrace.record('trace.delivery_pending', { agent: agentId, message: error.message }); }
       result = await replaceRefusedThread({ rpc, sessionFile: setup.sessionFile, agentId, threadId, cause, record: (kind, body) => trace.record(kind, body), params: startParams(setup) });
-      for (const map of [states, turns, terminalTurns, transientFailures, stopControllers, workflowWakes, inboxVersions, workflowVersions, consumedVersions, pendingStopCommands]) map.delete(threadId);
+      for (const map of [states, turns, terminalTurns, transientFailures, stopControllers, workflowWakes, inboxVersions, workflowVersions, consumedVersions, pendingStopCommands, unfinishedStops, inboxReads]) map.delete(threadId);
       stoppedThreads.delete(threadId); stoppingThreads.delete(threadId);
       const fresh = result.thread.id;
       await enrol(setup.agent, fresh);
@@ -454,7 +486,7 @@ export async function runCloudLiteMachine(config) {
     const threadId = result.thread.id;
     await enrol(agent, threadId);
     // Recovery observes existing live work; it never replays a retained running turn.
-    const current = recovering ? await rpc.request('thread/read', { threadId, includeTurns: false }) : null;
+    const current = recovering ? await rpc.request('thread/read', { threadId, includeTurns: result.thread?.status?.type === 'active' }) : null;
     const observedThreadStatus = current?.thread?.status?.type ?? result.thread?.status?.type;
     const threadEvent = recovering ? 'thread.resumed' : 'thread.started';
     traces.get(agent.id).record('native.' + threadEvent, { threadId,
@@ -464,6 +496,14 @@ export async function runCloudLiteMachine(config) {
       turns.set(threadId, result.recoveredTurn.id);
       terminalTurns.set(threadId, result.recoveredTurn);
       traces.get(agent.id).record('native.turn.completed', { threadId, turn: result.recoveredTurn });
+    } else if (current?.thread?.status?.type === 'active') {
+      const adopted = adoptedNativeTurn(agent.nativeRuntime, threadId, current.thread);
+      if (adopted) turns.set(threadId, adopted.id);
+      // Only what the run started still works, not the run itself.
+      if (adopted && adopted.status !== 'inProgress') {
+        terminalTurns.set(threadId, adopted);
+        states.set(threadId, { status: adopted.status, completed: Date.now(), inboxVersion: 0 });
+      }
     } else if (recovering) {
       const known = resumedNativeTurn(agent.nativeRuntime, threadId, observedThreadStatus);
       if (known) {
@@ -499,27 +539,44 @@ export async function runCloudLiteMachine(config) {
     if(!evidenceSealing)rootTrace.record('machine.health', { uptime: process.uptime(), freeMemory: freemem(), totalMemory: totalmem(), load: loadavg(), process: process.memoryUsage(),
       disk: (await run('df', ['-B1', '/data'])).trim(), processes: (await run('ps', ['-eo', 'pid,ppid,rss,pcpu,comm'])).trim() });
     if(plan.shutdown && Date.now()>=Date.parse(plan.shutdown.deadlineUtc) && !deadlineRequested){
-      for(const [threadId,agentId]of threadAgents)await request('/operator/command',{id:`deadline-${plan.runId}-${agentId}`,recipient:agentId,action:'stop',expectedThreadId:threadId},operatorToken);
-      deadlineRequested=true;
+      let asked=true;
+      for(const [threadId,agentId]of threadAgents){
+        try{await request('/operator/command',{id:`deadline-${plan.runId}-${agentId}`,recipient:agentId,action:'stop',expectedThreadId:threadId},operatorToken);}
+        // One the board refuses (for example because the run is sealed already) is asked again later and holds up nothing else.
+        catch(error){if(!error.status)throw error;asked=false;rootTrace.record('deadline.stop_pending',{agent:agentId,message:error.message});}
+      }
+      deadlineRequested=asked;
     }
     for (const [threadId, agentId] of threadAgents) {
       const agent = bootstrap.agents.find(x => x.id === agentId);
+      const polled = Date.now();
       const incoming = await request('/commands', {}, agent.token);
       if(incoming.sealRequested)sealRequested=true;
       inboxVersions.set(threadId, incoming.inboxVersion ?? 0);
       workflowVersions.set(threadId, incoming.workflowVersion ?? 0);
-      for (const command of incoming.commands) {
+      inboxReads.set(threadId, { version: incoming.inboxSeen ?? 0, polled });
+      // The board no longer lists a stop it acknowledged, but when that answer was lost the stop still has to be finished here.
+      const commands = !incoming.commands.length && unfinishedStops.has(threadId) ? [unfinishedStops.get(threadId)] : incoming.commands;
+      try {
+      for (const command of commands) {
         if (command.action === 'stop') {
+          if (revokedStopCommands.has(command.id)) continue;
           stoppingThreads.add(threadId);
-          if (!stopTasks.has(command.id)) {
-            const stopTask = (async () => {
+          // One stop at a time for an agent. One that failed is tried again in the next round, until it is proven or revoked.
+          if (!pendingStopCommands.has(threadId)) {
+            pendingStopCommands.set(threadId, command.id); unfinishedStops.set(threadId, command);
+            void (async () => {
               const completed = await finalizeNativeStopCommand({
                 prove: () => stopControllers.get(threadId).stop(command.id, {
                   expectedThreadId: command.expectedThreadId, expectedTurnId: command.expectedTurnId,
                 }),
                 publish: () => traces.get(agentId).record('supervisor.command', { id: command.id, action: 'stop' }),
                 flush: () => traces.get(agentId).flush(),
-                acknowledge: () => request('/commands', { acknowledge: command.id }, agent.token),
+                acknowledge: async () => {
+                  const answer = await request('/commands', { acknowledge: command.id }, agent.token);
+                  if (answer?.cancelled) revokedStopCommands.add(command.id);
+                  return answer;
+                },
                 isRevoked: () => revokedStopCommands.has(command.id),
                 markStopped: () => {
                   stoppedThreads.add(threadId);
@@ -527,22 +584,20 @@ export async function runCloudLiteMachine(config) {
                   states.set(threadId, { status: 'stopped', completed: Date.now(), inboxVersion: inboxVersions.get(threadId) ?? 0 });
                 },
               });
-              if (!completed) {
-                revokedStopCommands.add(command.id);
-                return;
-              }
+              if (!completed && !revokedStopCommands.has(command.id)) throw new Error('The board did not accept the proof of this stop.');
+              if (unfinishedStops.get(threadId)?.id === command.id) unfinishedStops.delete(threadId);
             })().catch(() => {
+              // The next try proves the stop anew.
+              stopControllers.get(threadId)?.invalidateReceipts();
               rootTrace.record('operator.stop.failed', { agent: agentId, commandId: command.id, category: 'native_stop_unconfirmed' });
               void rootTrace.flush().catch(() => {});
             }).finally(() => { if (pendingStopCommands.get(threadId) === command.id) pendingStopCommands.delete(threadId); });
-            pendingStopCommands.set(threadId, command.id);
-            stopTasks.set(command.id, stopTask);
           }
           continue;
         } else if (command.action === 'message') {
           if(evidenceSealing)throw new Error('Final evidence is sealed; start a new run to resume work.');
-          const pendingStop = pendingStopCommands.get(threadId);
-          if (pendingStop) revokedStopCommands.add(pendingStop);
+          const unproven = unfinishedStops.get(threadId);
+          if (unproven) { revokedStopCommands.add(unproven.id); unfinishedStops.delete(threadId); }
           stopControllers.get(threadId)?.invalidateReceipts();
           stoppingThreads.delete(threadId);
           stoppedThreads.delete(threadId);
@@ -562,6 +617,8 @@ export async function runCloudLiteMachine(config) {
         traces.get(agentId).record('supervisor.command', { id: command.id, action: command.action });
         await request('/commands', { acknowledge: command.id }, agent.token);
       }
+      // The command stays on the board and is tried again; the machine's other agents go on.
+      } catch (error) { rootTrace.record('monitor.pending', { agent: agentId, message: error.message }); }
     }
     if(plan.collection && (sealRequested || deadlineRequested) && stoppedThreads.size===threadAgents.size){
       evidenceSealing=true;launchCollector();
@@ -570,7 +627,9 @@ export async function runCloudLiteMachine(config) {
     for (const [threadId, state] of states) {
       const agentId = threadAgents.get(threadId);
       if (operatorSupervised || stopping || evidenceSealing || stoppingThreads.has(threadId) || replacing.has(agentId)) continue;
-      const newMail = (inboxVersions.get(threadId) ?? 0) > state.inboxVersion;
+      // Mail the agent read during its turn is not new (asked of the board after the turn ended, or it is too early to say).
+      const read = plan.workflow ? null : inboxReads.get(threadId);
+      const newMail = (inboxVersions.get(threadId) ?? 0) > Math.max(state.inboxVersion, read?.version ?? 0) && (!read || read.polled >= state.completed);
       const newWorkflowEvent = plan.workflow && (workflowVersions.get(threadId) ?? 0) > (state.workflowVersion ?? 0);
       const pendingWorkflowWake = plan.workflow && ['unknown','rejected'].includes(workflowWakes.get(threadId)?.intent?.status);
       const leaderFollowup = !plan.workflow && agentId === rootId && Date.now() - state.completed >= 120000;
@@ -578,14 +637,17 @@ export async function runCloudLiteMachine(config) {
       const decision = canWakeAfterTurn(state, { now: Date.now(), hasWork });
       if (!decision.wake) continue;
       try {
-        const retryTag = decision.reason === 'transient_retry' || decision.reason === 'work_after_failure' ? `:retry-${state.failures}` : '';
+        // Named after the turn that failed: a count starts again after every success and would repeat an earlier trigger.
+        const retryTag = decision.reason === 'transient_retry' || decision.reason === 'work_after_failure' ? `:retry-${state.turnId ?? state.failures}` : '';
         if(plan.workflow){
-          const wake=await workflowWakes.get(threadId).wake({trigger:`${inboxVersions.get(threadId)??0}:${workflowVersions.get(threadId)??0}${retryTag}`,
-            input: decision.reason === 'transient_retry'
+          const wakes=workflowWakes.get(threadId);
+          // What a refused start was to tell the agent, its goal above all, has not reached it: that goes out again.
+          const wake=await wakes.wake({trigger:`${inboxVersions.get(threadId)??0}:${workflowVersions.get(threadId)??0}${retryTag}`,
+            input: wakes.intent?.status === 'rejected' ? wakes.intent.input : decision.reason === 'transient_retry'
               ? 'Your previous turn ended with a transient error. Check incremental workflow events and inbox, continue your assigned work without duplicating completed steps, and finish the turn when waiting.'
               : 'New FACTORY work is available. Read incremental workflow events and inbox, take the next assigned action, and finish the turn when waiting. Preserve original candidate and delivery identities.'});
           if(wake.status==='delivered'&&states.get(threadId)===state)states.delete(threadId);
-        }else{states.delete(threadId);await rpc.request('turn/start', { threadId, input: [{ type: 'text', text: 'Continue the active goal. Check the FACTORY inbox and current claims, report useful progress and evidence, and take the next available action. Coordinate with your orchestrator and avoid duplicate work.' }], effort: plan.reasoningEffort });}
+        }else await startTurn(threadId, state.input ?? 'Continue the active goal. Check the FACTORY inbox and current claims, report useful progress and evidence, and take the next available action. Coordinate with your orchestrator and avoid duplicate work.', state);
       }
       catch (error) { rootTrace.record('continuation.failed', { threadId, message: error.message }); }
     }

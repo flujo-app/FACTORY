@@ -417,3 +417,21 @@ test('starting a stopped pod that fails with 401, 402, 403 or 409 preserves the 
     assert.equal(f.runpod.status().phase, 'stopped');
   }
 });
+
+test('a pod that failed is not ready any more; a deploy cut off in the middle can be stopped', async () => {
+  const f = fixture();
+  await f.runpod.deploy();
+  f.pods.get('pod000001').status = 'ERROR';
+  const seen = await f.runpod.refresh();
+  assert.deepEqual([seen.phase, seen.stoppedBy], ['stopped', 'error']);
+  assert.equal((await f.runpod.deploy()).phase, 'ready', 'started again');
+  for (const phase of ['deploying', 'retiring']) {
+    const g = fixture();
+    await g.runpod.deploy();
+    // What the journal holds after the process was killed in the middle.
+    writeFileSync(g.runpod.path, JSON.stringify({ ...g.runpod.record, phase }));
+    const again = new RunPodSelfHostedModel({ directory: g.runpod.directory, apiKey: ACCOUNT_KEY, fetchImpl: g.runpod.fetch, clock: g.runpod.clock, pollMs: 1 });
+    assert.equal((await again.stop()).phase, 'stopped', phase);
+    assert.equal(g.pods.get('pod000001').status, 'EXITED', phase);
+  }
+});

@@ -409,3 +409,44 @@ test('slow lane wakes a slow request behind reserveForNormal on the real clock w
   first.release(0);
   second.release(0);
 });
+
+test('a Modal warm floor is lowered again when its demand goes away during the cold start', async () => {
+  let min = 3, runners = 0; // 3: what an earlier process left behind
+  const scales = [];
+  const helper = async argv => {
+    if (argv[0] === 'scale') { min = Number(argv[argv.indexOf('--min') + 1]); scales.push(min); return { settings: { min_containers: min } }; }
+    return { runners, backlog: 0, runningInputs: 0 };
+  };
+  const burst = modalFunctionsBackend({ pool: 'llm', app: 'gs-pool', appPattern: /^gs-/, function: 'serve', helper });
+  const policy = autoscalePolicy({ seatsPerReplica: 1, targetFill: 1, burstMax: 3, scaleDownAfterS: 60 });
+  let state = {}, now = T0;
+  const step = async queued => {
+    const result = await reconcile({ burst, policy, demand: { demand: 0, queued }, state, now });
+    state = result.state; now += 30_000;
+    return result.decision;
+  };
+  await step(0);
+  assert.equal(min, 0, 'a floor nobody in this process has set is set once');
+  await step(3);
+  assert.equal(min, 3);
+  assert.equal((await step(3)).change, 0, 'replicas still starting count: the same floor is not set again');
+  assert.equal((await step(0)).reason, 'waiting-to-scale-down', 'the runners are not up yet and the requests are gone');
+  for (let i = 0; i < 3; i++) await step(0);
+  runners = min;
+  assert.equal(min, 0);
+  assert.deepEqual(scales, [0, 3, 0]);
+});
+
+test('Fly backend: a parked machine whose host is full does not block the pool, and retire checks that nothing is left', async () => {
+  const fly = fakeFly();
+  const full = async (url, init) => (/\/m1\/start$/.test(new URL(url).pathname)
+    ? { status: 412, text: async () => JSON.stringify({ error: 'insufficient resources available to fulfill request' }) } : fly.fetch(url, init));
+  const pool = flyMachinesBackend({ pool: 'voice', app: 'gs-pool', appPattern: /^gs-/, image: DIGEST, token: 't', fetch: full, sleep: async () => {} });
+  await pool.scaleTo(2); await pool.scaleTo(0);
+  const up = await pool.scaleTo(2);
+  assert.equal(up.ready, 2);
+  assert.deepEqual([up.started.slice(0, 1), up.created.length], [['m2'], 1], 'the other parked machine first, then a new one');
+  const stuck = async (url, init) => (init.method === 'DELETE' ? { status: 200, text: async () => '{}' } : fly.fetch(url, init));
+  const stubborn = flyMachinesBackend({ pool: 'voice', app: 'gs-pool', appPattern: /^gs-/, image: DIGEST, token: 't', fetch: stuck, sleep: async () => {} });
+  await assert.rejects(stubborn.retire(), /3 machine\(s\) of pool voice are still there/);
+});

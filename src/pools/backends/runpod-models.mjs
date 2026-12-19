@@ -10,7 +10,11 @@
 // - A pod that stopped itself when idle (the profile's scale-down time) is seen as `stopped`.
 // - Stopped replicas beyond `keepStopped` are retired (pod and disk deleted), so idle disks cost little.
 // - A replica whose outcome is uncertain (`unknown`) is retired before it is used again, which is the
-//   model's own reconcile path; nothing uncertain is ever repeated.
+//   model's own reconcile path; nothing uncertain is ever repeated. The same goes for a start, stop or
+//   retire that an earlier process left half done in the journal: nobody is finishing it.
+// - A front door that says what each replica is working on (`useLoad`) gets a clean scale-down: the
+//   idlest replica goes first, and one that still answers requests gets no new ones and is stopped
+//   when they are done. Without it, extra replicas are stopped at once.
 // - A replica that failed to start waits `retryAfterMs` before the next try.
 // - `deploy` may be a function: it is asked for the options at every new start, so a caller can change
 //   the GPU places to try (for example skip community pods after one failed) without a new backend.
@@ -28,8 +32,10 @@
 
 import { summarize } from '../pool.mjs';
 
-const STATE = { ready: 'ready', deploying: 'starting', unverified: 'starting', prepared: 'starting', retiring: 'starting',
-  stopped: 'stopped', retired: 'stopped', off: 'stopped', unknown: 'failed' };
+const STATE = { ready: 'ready', deploying: 'starting', stopping: 'stopped', retiring: 'stopped', stopped: 'stopped', retired: 'stopped', off: 'stopped', unknown: 'failed' };
+// Phases a model only passes through while it works. Found in an idle model, they were left by a process that ended in the middle.
+const HALF_DONE = new Set(['prepared', 'deploying', 'unverified', 'retiring']);
+const RUNNING_KIND = { start: 'deploying', stop: 'stopping', retire: 'retiring' };
 
 /**
  * options: { models: [RunPodSelfHostedModel, ...] (index order is start order),
@@ -62,21 +68,30 @@ export function runpodModelsBackend(options) {
   const outdated = new Map(); // index -> what differs, in plain words
   const checked = new Map(); // index -> { at, wanted } of its last launch check
   const checkError = new Map();
+  const emptying = new Set(); // ready replicas on their way out after a scale-down, still finishing requests
+  let load = null; // () => ({ [replica id]: requests in flight }), from the caller's front door
+  let closing = false; // retire() is deleting everything: nothing may start
   let rolling = null; // { old, fresh, phase: 'starting' | 'draining', reason, until }
   let rollFailedAt = null;
   let checking = null;
 
   const ACCOUNT_REFUSAL = /no .+ gpu is free|account limit|balance is too low|refused the api key/i;
   const id = index => `r${index + 1}`;
-  const phaseOf = (model, index) => (pendingKind.get(index) === 'start' || model.busy ? 'deploying' : model.status().phase ?? 'off');
+  const phaseOf = (model, index) => {
+    if (pendingKind.has(index)) return RUNNING_KIND[pendingKind.get(index)];
+    if (model.busy) return 'deploying';
+    const phase = model.status().phase ?? 'off';
+    return HALF_DONE.has(phase) ? 'unknown' : phase;
+  };
   const isReady = index => !pending.has(index) && !models[index].busy && models[index].status().phase === 'ready';
-  const leaving = index => rolling?.phase === 'draining' && rolling.old === index;
+  const leaving = index => emptying.has(index) || (rolling?.phase === 'draining' && rolling.old === index);
+  const loadOf = index => { const n = load?.()?.[id(index)]; return Number.isFinite(n) && n > 0 ? n : 0; };
   const inBackoff = index => failedAt.has(index) && clock() - failedAt.get(index) < retryAfterMs;
   const inAccountBackoff = () => clock() < accountBackoffUntil;
   const replica = (model, index) => {
     const status = model.status();
     const phase = phaseOf(model, index);
-    return { id: id(index), state: STATE[phase] ?? 'failed', where: status.gpu ?? null, placement: status.placement ?? null, phase,
+    return { id: id(index), state: emptying.has(index) ? 'stopped' : STATE[phase] ?? 'failed', where: status.gpu ?? null, placement: status.placement ?? null, phase,
       ...(lastError.has(index) ? { lastError: lastError.get(index) } : {}),
       ...(outdated.has(index) ? { outdated: outdated.get(index) } : {}),
       ...(checkError.has(index) ? { checkError: checkError.get(index) } : {}),
@@ -117,7 +132,7 @@ export function runpodModelsBackend(options) {
     const old = outdated.get(index);
     if (phase === 'stopped' && old) say(index, 'outdated', `${id(index)} was stopped with an outdated launch (${old}); it is retired and a fresh pod starts instead.`);
     return track(index, 'start', async () => {
-      if (['unknown', 'unverified'].includes(phase) || (phase === 'stopped' && old)) await models[index].retire();
+      if (phase === 'unknown' || HALF_DONE.has(phase) || (phase === 'stopped' && old)) await models[index].retire();
       await models[index].deploy(deployOptions());
     }, { reason });
   }
@@ -156,14 +171,38 @@ export function runpodModelsBackend(options) {
     for (const [index, model] of models.entries()) {
       if (exclude.has(index) || pending.has(index) || model.busy) continue;
       const phase = model.status().phase ?? 'off';
-      if (phase === 'ready' || phase === 'deploying' || phase === 'retiring') continue;
+      if (phase === 'ready') continue;
       free.push({ index, rank: phase === 'stopped' && !outdated.has(index) ? 0 : 1 });
     }
     return free.sort((a, b) => a.rank - b.rank || a.index - b.index).map(slot => slot.index);
   }
 
+  // Stop the replicas a scale-down took out of service, each as soon as its last request is done.
+  function empty() {
+    const stopped = [];
+    for (const index of [...emptying]) {
+      if (isReady(index) && loadOf(index) > 0) continue;
+      emptying.delete(index);
+      if (isReady(index)) { stopped.push(id(index)); track(index, 'stop', () => models[index].stop()); }
+    }
+    return stopped;
+  }
+
+  // What an earlier process left half done, or a call with an unclear outcome, may still be a paid pod: a pod that
+  // was up but never checked is stopped (its disk keeps the weights), everything else is deleted.
+  function clean(index) {
+    const model = models[index];
+    if (pending.has(index) || model.busy) return false;
+    const phase = model.status().phase;
+    if (phase === 'unverified') track(index, 'stop', () => model.stop());
+    else if (phase === 'unknown' || HALF_DONE.has(phase)) track(index, 'retire', () => model.retire(), { reason: 'unknown' });
+    else return false;
+    return true;
+  }
+
   // One step of the rolling replacement of an outdated ready replica.
   function roll() {
+    if (closing) return;
     if (rolling?.phase === 'starting') {
       if (pending.has(rolling.fresh)) return;
       if (isReady(rolling.fresh) && isReady(rolling.old)) {
@@ -189,7 +228,7 @@ export function runpodModelsBackend(options) {
     }
     if (rolling || !replaceOutdated || [...pendingKind.values()].includes('start')) return;
     if (rollFailedAt !== null && clock() - rollFailedAt < retryAfterMs) return;
-    const old = models.findIndex((_, index) => isReady(index) && outdated.has(index));
+    const old = models.findIndex((_, index) => isReady(index) && outdated.has(index) && !emptying.has(index));
     if (old < 0) return;
     const fresh = freeSlots(new Set([old])).find(index => !inBackoff(index));
     if (fresh === undefined) return; // every slot in use: tried again when one frees up
@@ -202,9 +241,10 @@ export function runpodModelsBackend(options) {
   async function observe() {
     for (const [index, model] of models.entries()) {
       if (pending.has(index) || model.busy || model.status().phase !== 'ready') continue;
-      try { await model.refresh(); } catch (error) { lastError.set(index, String(error?.message ?? error).slice(0, 300)); }
+      try { await model.refresh(); lastError.delete(index); } catch (error) { lastError.set(index, String(error?.message ?? error).slice(0, 300)); }
     }
     await check();
+    empty();
     roll();
     return { ...summarize(models.map(replica)), outdated: outdated.size };
   }
@@ -213,13 +253,17 @@ export function runpodModelsBackend(options) {
   async function scaleTo(n) {
     if (!Number.isSafeInteger(n) || n < 0 || n > models.length) throw new TypeError(`n must be 0..${models.length}.`);
     await check();
+    if (closing) return { ready: 0, started: [], stopped: [] };
+    const started = [], stopped = empty();
     roll();
-    const started = [], stopped = [];
     // Running: ready or starting. A pod starting to replace an outdated one and a pod leaving after one stand for one slot.
     const running = new Set();
     for (const [index] of models.entries()) if (isReady(index) || pendingKind.get(index) === 'start') running.add(index);
     if (rolling?.phase === 'starting') running.delete(rolling.fresh);
     if (rolling?.phase === 'draining') running.delete(rolling.old);
+    for (const index of emptying) running.delete(index);
+    // Wanted again before it was empty: back into service, with its warm cache.
+    for (const index of [...emptying]) if (running.size < n) { emptying.delete(index); running.add(index); }
     if (running.size < n && !inAccountBackoff()) {
       let need = n - running.size;
       for (const index of freeSlots(new Set(rolling ? [rolling.old, rolling.fresh] : []))) {
@@ -239,40 +283,28 @@ export function runpodModelsBackend(options) {
       }
       const old = rolling?.old;
       const victims = [...running].filter(isReady)
-        .sort((a, b) => Number(a === old) - Number(b === old) || Number(outdated.has(b)) - Number(outdated.has(a)) || b - a)
+        .sort((a, b) => Number(a === old) - Number(b === old) || Number(outdated.has(b)) - Number(outdated.has(a)) || loadOf(a) - loadOf(b) || b - a)
         .slice(0, running.size - n);
       if (victims.includes(old)) rolling = null;
-      for (const index of victims) { stopped.push(id(index)); track(index, 'stop', () => models[index].stop()); }
-    }
-    // A pod left unverified (a start that did not finish) is stopped; an uncertain pod (e.g. failed
-    // verification while its GPU is still running) is retired so paid GPUs are never leaked.
-    for (const [index, model] of models.entries()) {
-      if (pending.has(index) || model.busy) continue;
-      const phase = model.status().phase;
-      if (phase === 'unverified') {
-        stopped.push(id(index));
-        track(index, 'stop', () => model.stop());
-      } else if (phase === 'unknown') {
-        stopped.push(id(index));
-        track(index, 'retire', () => model.retire(), { reason: 'unknown' });
+      for (const index of victims) {
+        emptying.add(index);
+        if (loadOf(index) > 0) say(index, 'emptying', `${id(index)} is not needed any more; it finishes its ${loadOf(index)} request(s), gets no new ones and is then stopped.`);
       }
+      stopped.push(...empty());
     }
+    for (const index of models.keys()) if (clean(index)) stopped.push(id(index));
     await tidy({ checked: true });
     return { ready: models.filter((_, index) => isReady(index) && !leaving(index)).length, started, stopped };
   }
 
-  /** Retire uncertain or outdated stopped replicas and those beyond keepStopped; move an outdated ready replica along. */
+  /** Clean up uncertain replicas, retire outdated stopped ones and those beyond keepStopped; move an outdated ready replica along. */
   async function tidy({ checked: done = false } = {}) {
-    if (!done) { await check(); roll(); }
+    if (!done) { await check(); empty(); roll(); }
+    if (closing) return;
     let kept = 0;
     for (const [index, model] of models.entries()) {
       if (pending.has(index) || model.busy) continue;
-      const phase = model.status().phase;
-      if (phase === 'unknown') {
-        track(index, 'retire', () => model.retire(), { reason: 'unknown' });
-        continue;
-      }
-      if (phase !== 'stopped') continue;
+      if (clean(index) || model.status().phase !== 'stopped') continue;
       if (outdated.has(index)) {
         say(index, 'outdated', `${id(index)} is stopped with an outdated launch (${outdated.get(index)}); it is retired instead of being started again.`);
         track(index, 'retire', () => model.retire(), { reason: 'outdated' });
@@ -296,18 +328,29 @@ export function runpodModelsBackend(options) {
     return retired;
   }
 
-  /** Delete every pod and disk of every replica. */
+  /** Delete every pod and disk of every replica. One that cannot be deleted does not keep the others: all are tried, then it throws. */
   async function retire() {
-    await Promise.allSettled([...pending.values()]);
-    rolling = null;
-    const removed = [];
-    for (const [index, model] of models.entries()) {
-      const phase = model.status().phase;
-      if (!phase || phase === 'off' || phase === 'retired') continue;
-      await model.retire();
-      removed.push(id(index));
-    }
-    return { removed };
+    closing = true;
+    try {
+      await settle();
+      rolling = null;
+      emptying.clear();
+      const removed = [], failed = [];
+      for (const [index, model] of models.entries()) {
+        const phase = model.status().phase;
+        if (!phase || phase === 'off' || phase === 'retired') continue;
+        try { await model.retire(); removed.push(id(index)); }
+        catch (error) { failed.push(`${id(index)}: ${String(error?.message ?? error).slice(0, 300)}`); }
+      }
+      if (failed.length) throw Object.assign(new Error(`${failed.length} replica(s) could not be deleted and may still cost money; retire again. ${failed.join(' ')}`), { removed });
+      return { removed };
+    } finally { closing = false; }
+  }
+
+  /** The caller's front door says how many requests each replica is answering: `() => ({ r1: 2 })`. */
+  function useLoad(read) {
+    if (read !== null && typeof read !== 'function') throw new TypeError('useLoad needs a function that returns the requests in flight per replica id, or null.');
+    load = read;
   }
 
   /** The ready replicas' addresses and keys, for the caller's front door (backend only: keys are secrets). A replica on its way out is left out. */
@@ -338,5 +381,5 @@ export function runpodModelsBackend(options) {
   /** Wait for every background start, stop or retire (tests, shutdown). */
   const settle = async () => { while (pending.size) await Promise.allSettled([...pending.values()]); };
 
-  return { observe, scaleTo, retire, retireStopped, tidy, endpoints, inputModalities, settle };
+  return { observe, scaleTo, retire, retireStopped, tidy, endpoints, inputModalities, useLoad, settle };
 }

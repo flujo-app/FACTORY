@@ -207,6 +207,8 @@ export class ModalSelfHostedModel {
     const env = { ...this.environment() };
     for (const name of Object.keys(env)) if (/^FACTORY_SELFHOST_/i.test(name)) delete env[name];
     if (this.record?.profileName) env.MODAL_PROFILE = this.record.profileName;
+    // The same environment too: in another one the owned app is simply "not there", although its GPU runs.
+    if (typeof this.record?.environmentName === 'string') env.MODAL_ENVIRONMENT = this.record.environmentName;
     return env;
   }
 
@@ -271,8 +273,9 @@ export class ModalSelfHostedModel {
           const described = await this.#script({ action: 'describe', appName, profile, overrides }, { signal, timeoutMs: MINUTE });
           if (described.error) throw notApplied(described.error);
           const account = await this.#account(signal);
+          const environmentName = typeof described.environment === 'string' ? described.environment : this.environment().MODAL_ENVIRONMENT;
           await this.store.set(this.keyName, randomBytes(48).toString('base64url'));
-          record = this.#save({ ...this.record, ...account, settings: described.settings, hints: described.hints ?? {} });
+          record = this.#save({ ...this.record, ...account, ...(environmentName === undefined ? {} : { environmentName }), settings: described.settings, hints: described.hints ?? {} });
           if (signal?.aborted) throw notApplied('Deployment was cancelled before remote work started.');
         } catch (error) {
           // Nothing remote exists yet: retire the local preparation.
@@ -281,7 +284,7 @@ export class ModalSelfHostedModel {
           throw error.outcome ? error : notApplied('The self-hosted model could not be prepared.');
         }
       }
-      this.#save({ ...record, phase: 'deploying', verification: undefined });
+      this.#save({ ...record, phase: 'deploying', verification: undefined, stoppedAt: undefined });
       try {
         const key = await this.store.get(this.keyName);
         if (typeof key !== 'string' || key.length < 32) throw uncertain();
@@ -349,23 +352,31 @@ export class ModalSelfHostedModel {
     }
   }
 
-  // app list --json: the owned app's state, or null when Modal no longer lists it.
+  // app list --json: the owned app's state, or null when Modal no longer lists it. A row without these
+  // fields is output this version does not understand, never "the app is not there".
   async #appState(signal) {
     const listed = await this.#cli(['app', 'list', '--json'], { signal });
     const apps = json(listed?.stdout);
-    if (listed?.code !== 0 || !Array.isArray(apps)) throw uncertain();
-    const own = apps.filter(item => item?.description === this.record.appName);
-    return own.length ? own.map(item => String(item.state ?? '')) : null;
+    if (listed?.code !== 0 || !Array.isArray(apps) || !apps.every(item => typeof item?.description === 'string' && typeof item.state === 'string')) throw uncertain();
+    const own = apps.filter(item => item.description === this.record.appName);
+    return own.length ? own.map(item => item.state) : null;
   }
 
   async #stopApp(signal) {
     const stopped = await this.#cli(['app', 'stop', '--yes', this.record.appName], { signal });
     // A busy replica takes a while to stop. Stopped (now or earlier), or never created after an
     // early deployment failure, is a confirmed GPU-off state; still stopping at the deadline stays uncertain.
+    // An app that may run but is not listed is off only when the stop worked or Modal itself says it has no
+    // such app: a list alone can be empty for other reasons. Modal breaks its messages into lines.
+    const { deployedAt, adoptedAt, stoppedAt } = this.record;
+    const gone = stopped?.code === 0 || !(deployedAt || adoptedAt) || Boolean(stoppedAt && !(deployedAt > stoppedAt))
+      || /no app with name|already stopped/i.test(`${stopped?.stderr ?? ''} ${stopped?.stdout ?? ''}`.replace(/[\s\u2502|]+/g, ' '));
     const deadline = this.clock() + this.stopWaitMs;
     for (;;) {
       const states = await this.#appState(signal);
-      if (!states || states.every(state => /^stopped$/i.test(state))) return { stopCommand: stopped?.code === 0 ? 'ok' : 'refused', listed: Boolean(states) };
+      if (!states && !gone) throw uncertain();
+      // disabled: a stopped app Modal keeps from clean-up.
+      if (!states || states.every(state => /^(stopped|disabled)$/i.test(state))) return { stopCommand: stopped?.code === 0 ? 'ok' : 'refused', listed: Boolean(states) };
       if (!states.some(state => /stopping/i.test(state)) && stopped?.code !== 0 || this.clock() >= deadline) throw uncertain();
       await pause(this.stopPollMs, signal);
     }
@@ -374,12 +385,14 @@ export class ModalSelfHostedModel {
   /** Stop the GPU containers now; key, secret and cached weights stay for a later redeploy. */
   async stop({ signal } = {}) {
     if (this.busy) throw notApplied('The self-hosted model is already changing.');
-    if (!['ready', 'unverified', 'unknown'].includes(this.record?.phase) || !OWNED_NAME.test(this.record?.appName ?? '')) throw notApplied('No owned self-hosted model is running.');
+    // deploying and retiring: an earlier process ended in the middle, and its GPU may run.
+    if (!['ready', 'unverified', 'unknown', 'deploying', 'retiring'].includes(this.record?.phase) || !OWNED_NAME.test(this.record?.appName ?? '')) throw notApplied('No owned self-hosted model is running.');
     this.busy = true;
     try {
       await this.#confirmAccount(signal);
       try { await this.#stopApp(signal); } catch { this.#save({ ...this.record, phase: 'unknown' }); throw uncertain(); }
-      this.#save({ ...this.record, phase: 'stopped', verification: undefined, stoppedAt: new Date(this.clock()).toISOString() });
+      // A half retired model has lost its secret or key: it stays retiring, so nobody deploys it again.
+      this.#save({ ...this.record, phase: this.record.phase === 'retiring' ? 'retiring' : 'stopped', verification: undefined, stoppedAt: new Date(this.clock()).toISOString() });
       return this.status();
     } finally { this.busy = false; }
   }
@@ -433,7 +446,7 @@ export class ModalSelfHostedModel {
         }
         const [secrets, volumes] = await Promise.all([this.#cli(['secret', 'list', '--json'], { signal }), this.#cli(['volume', 'list', '--json'], { signal })]);
         const remaining = [json(secrets?.stdout), json(volumes?.stdout)];
-        if (secrets?.code !== 0 || volumes?.code !== 0 || remaining.some(items => !Array.isArray(items))
+        if (secrets?.code !== 0 || volumes?.code !== 0 || remaining.some(items => !Array.isArray(items) || !items.every(item => typeof item?.name === 'string'))
           || remaining.some(items => items.some(item => owned.some(([, name]) => item?.name === name)))) throw uncertain();
         await this.store.delete(this.keyName);
       } catch { this.#save({ ...this.record, phase: 'unknown' }); throw uncertain(); }

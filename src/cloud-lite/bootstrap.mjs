@@ -81,8 +81,10 @@ node --input-type=module - <<'FACTORY_PIN_SOURCE'
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 const config = JSON.parse(Buffer.from(process.env.FACTORY_CLOUD_BOOTSTRAP_B64, 'base64').toString());
-// Deploy-key fleets clone and pin inside the runtime over SSH.
-if (config.plan.repositoryRevision && !config.deployKey) {
+// Deploy-key fleets clone and pin inside the runtime over SSH. A finished prepare hook may have changed or removed the
+// repository on purpose; a restarted machine then reuses the prepared workspaces, as the runtime does.
+const prepared = config.plan.prepare && existsSync('/data/factory/prepare-result.json');
+if (config.plan.repositoryRevision && !config.deployKey && !prepared) {
   if (!/^[a-f0-9]{40}$/.test(config.plan.repositoryRevision)) throw new Error('Invalid source revision.');
   const cwd = '/data/repository', env = { ...process.env, GH_TOKEN: config.githubToken, GIT_TERMINAL_PROMPT: '0' };
   const run = (command,args,options={}) => execFileSync(command,args,{env,stdio:['ignore','pipe','pipe'],...options});

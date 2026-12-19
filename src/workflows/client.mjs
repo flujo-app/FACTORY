@@ -18,6 +18,7 @@ export function createWorkflowClient({ url, token, operator = false, fetch: tran
     call,
     tasks: () => call('factory_workflow', { action: 'list' }),
     task: taskId => call('factory_workflow', { action: 'get', taskId }),
+    taskSpecification: taskId => call('factory_workflow', { action: 'specification', taskId }),
     createTask: input => call('factory_workflow', { action: 'create', input }),
     assignTask: input => call('factory_assign',input),
     review: (candidateId,verdict) => call('factory_review',{candidateId,...verdict}),

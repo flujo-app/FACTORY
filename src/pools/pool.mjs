@@ -37,14 +37,20 @@ export function summarize(replicas) {
 export async function reconcile({ burst, baseline = null, policy, demand, state = {}, now = Date.now() }) {
   const seen = await burst.observe();
   const base = baseline ? await baseline.observe() : null;
+  // An on-demand backend (Modal) keeps `warmFloor` replicas running for us. Those still starting are not in its live
+  // count yet; without them, a floor whose demand went away during a cold start would never be lowered again.
+  const onDemand = Boolean(burst.servesOnDemand);
+  const promised = onDemand && Number.isFinite(seen.warmFloor) ? Math.max(0, seen.warmFloor - seen.ready - seen.starting) : 0;
   const decision = decide(policy, {
     ...demand,
     baselineReady: base ? base.ready : (policy.baseline ?? 0),
     burstReady: seen.ready,
-    burstStarting: seen.starting,
-    autoDrain: Boolean(burst.servesOnDemand),
+    burstStarting: seen.starting + promised,
+    autoDrain: onDemand,
   }, state, now);
   let applied = null;
-  if (decision.change !== 0) applied = await burst.scaleTo(decision.burst);
+  // `warmFloor: null` means nobody knows what an earlier process left behind: set it once.
+  const unknownFloor = onDemand && seen.warmFloor === null && decision.reason !== 'waiting-to-scale-down';
+  if (decision.change !== 0 || unknownFloor) applied = await burst.scaleTo(decision.burst);
   return { decision, applied, observed: { burst: seen, baseline: base }, state: decision.state };
 }

@@ -42,21 +42,41 @@ The product decides, per plan: `rank` (order in the normal lane) and `heavyAt` (
 unit it charges). FACTORY never reads plan names or payments.
 
 ```js
+import { RunPodSelfHostedModel } from 'flujo-factory';
 import { createGpuPoolOperator, autoscalePolicy, runpodModelsBackend } from 'flujo-factory/pools';
 
+// One folder per replica; the account key comes from RUNPOD_API_KEY.
+const models = [1, 2, 3, 4].map(slot => new RunPodSelfHostedModel({ directory: `/var/lib/factory/gpu-pods/r${slot}` }));
 const pool = createGpuPoolOperator({
   directory: '/var/lib/factory/gpu-pool',
-  burst: runpodModelsBackend({ name: 'qwen-pool', directory: '/var/lib/factory/gpu-pods', max: 4, deploy: () => ({ profile: 'qwen4', gpus: ['H200', 'H100'] }) }),
+  burst: runpodModelsBackend({ models, deploy: () => ({ profile: 'qwen4', gpus: ['B300', 'H200'] }) }),
   policy: autoscalePolicy({ seatsPerReplica: 4, burstMin: 0, burstMax: 4, scaleDownAfterS: 300 }),
   tiers: { free: { rank: 0, heavyAt: 2e6 }, plus: { rank: 1, heavyAt: 2e7 } },
 });
 await pool.start();
-const provider = pool.modelProvider({ model: 'qwen4', slots: 8 });
+const provider = pool.modelProvider({ model: 'qwen4-35b-a3b', slots: 8 });
 // Start the background autoscaling loop: requests queue while cold, trigger scale-up immediately,
 // route to ready GPUs with sticky KV-cache pinning, and scale back down after scaleDownAfterS.
 const controller = new AbortController();
-pool.run({ signal: controller.signal });
+await pool.run({ signal: controller.signal });
 ```
+
+Details that matter in operation:
+
+- **After a restart.** Ready pods are taken over as they are. A start, stop or delete that the
+  earlier process did not finish is cleaned up first (the pod is stopped or deleted), then a fresh
+  pod starts if one is needed.
+- **Scaling down.** The pod with the fewest requests goes first. One that still answers requests
+  gets no new ones and is stopped when its last request is done.
+- **A GPU that fails a request** gets no new tasks for 30 seconds (`timeouts.downMs`), then one new
+  task at a time until it answers again. Tasks that moved away stay where they are. If every GPU
+  has just failed, the one that failed longest ago is tried, so a pool with one GPU never refuses.
+- **Fixed machines beside burst pods.** A part that cannot list its own addresses (a fixed machine,
+  Modal) is reached at `staticEndpoints`; `policy.baseline` or the baseline backend says how many
+  replicas stand behind them.
+- **State files** only report. If they cannot be written, the problem is in `status().problems` and
+  the loop goes on.
+- **`retire()`** tries every replica and throws if one is left; call it again until it succeeds.
 
 ## Measured (live, 2026-12-12)
 

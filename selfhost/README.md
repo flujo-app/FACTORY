@@ -120,8 +120,11 @@ store hold. It then deploys and proves each replica serves the expected model: t
 lists it, and one non-thinking completion returns an exact challenge. Modal's 303 result links
 are followed on the same origin only, so the POST is never repeated and the key never goes to
 another host. Any uncertain remote outcome leaves the model `unknown`. It is never retried
-automatically; `retire` reconciles it. `stop` and `retire` refuse a different Modal workspace,
-and `retire` checks that the secret and both volumes are gone.
+automatically; `retire` reconciles it. `stop` and `retire` refuse a different Modal workspace and
+look in the Modal environment of the deployment, and `retire` checks that the secret and both
+volumes are gone. A deployed app that Modal's list does not show counts as stopped only when the
+stop command worked or Modal says it has no such app; otherwise the outcome stays `unknown`. Both
+also work when the process that deployed the model ended in the middle.
 `adopt({ appName, profileName, workspaceName })` takes over an owned app that an earlier
 version of your app created, in the `unknown` phase, so `retire` can clean it up.
 
@@ -241,6 +244,10 @@ python selfhost/modal/watchdog.py --config spend-watch.json --once   # one check
   ran exits 0. If it cannot read the container list for 5 minutes in a row (or a check keeps
   failing that long), it stops the run the same way with the reason `fail-closed` and exits with code 4 once everything is stopped. Bad
   config or state: exit code 1. Ctrl+C ends it with code 0.
+- When every watched app that ran at the last check is missing from Modal's app list at once, it
+  takes the answer for another workspace's or environment's (Modal goes on listing an app for a
+  while after it stopped): it logs that, goes on counting, and treats the list as one it cannot
+  read, so it stops the run after 5 minutes.
 - It exits with 3, 4 or 5 only once the stop is confirmed. If the stop cannot be confirmed (Modal
   refuses it, cannot be read, the stop itself fails, or a command's check keeps failing), it prints
   an error and keeps running. A stop that is not confirmed has already kept trying for 5 minutes;
@@ -259,9 +266,10 @@ python selfhost/modal/watchdog.py --config spend-watch.json --once   # one check
 - `--once` makes one check and prints one JSON line. It updates the state and the ledger and asks
   for a fresh billing report, but it never stops anything and never runs a command: it exits with
   code 3 when the limit is reached and 5 when the deadline has passed, so a script can use it as a
-  "may I start?" check.
-- It uses the active Modal profile, like `factory-selfhost`. Set `MODAL_PROFILE` to the profile of
-  the deployment and check `modalProfile` in the first line it prints. A name given with `exact:`
+  "may I start?" check. A state file that a running watchdog saved meanwhile stays as it is.
+- It uses the Modal profile that is active when it starts, like `factory-selfhost`, and keeps to it
+  when another one is activated later. Set `MODAL_PROFILE` to the profile of the deployment and
+  check `modalProfile` in the first line it prints. A name given with `exact:`
   that no app has means that nothing is watched: the first check prints a warning, and every ledger
   line lists such names under `unmatchedRules`.
 - Once the limit is reached, starting it again with the same state file stops the run again at
@@ -386,5 +394,6 @@ QWEN4_BENCH_APP=p1-qwen4-bench python selfhost/bench/agents.py --name replay-1 -
 ```
 
 `agents.py` stops the container when its own cost estimate passes `--budget-usd`, without waiting
-for the client; give `--max-minutes` so the client ends and writes its result before that.
+for the client (a small budget also shortens the up to 27 minutes it waits for vLLM to load). Give
+`--max-minutes` so the client ends, the batch included, and writes its result before that.
 Offline checks: `python -B -m unittest discover -s selfhost/bench -p "test_*.py"`.

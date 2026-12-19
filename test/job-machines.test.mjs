@@ -34,10 +34,12 @@ function fakeClock(start = START) {
 
 /** An in-memory Fly Machines API for one app. `hooks` may answer a call first: (call, handle) => reply | undefined. */
 function fakeFly({ clock, app = APP } = {}) {
-  const machines = new Map(), volumes = new Map(), calls = [], hooks = [];
+  const machines = new Map(), volumes = new Map(), deleted = [], calls = [], hooks = [];
   let seq = 0, appExists = true;
   const nextId = prefix => `${prefix}${(++seq).toString(16).padStart(12, '0')}`;
   const reply = (status, body) => ({ status, ok: status >= 200 && status < 300, text: async () => (body === undefined ? '' : JSON.stringify(body)) });
+  // A machine that is gone: only `include_deleted` still shows it.
+  const end = id => { deleted.push({ ...machines.get(id), state: 'destroyed', updated_at: iso(clock.now) }); machines.delete(id); detach(id); };
   const detach = id => { for (const v of volumes.values()) if (v.attached_machine_id === id) v.attached_machine_id = null; };
   function handle(call) {
     const base = `/v1/apps/${app}`;
@@ -66,7 +68,7 @@ function fakeFly({ clock, app = APP } = {}) {
       if (volume && volumes.has(volume)) volumes.get(volume).attached_machine_id = m.id;
       return reply(200, m);
     }
-    if (rest === '/machines' && call.method === 'GET') return reply(200, [...machines.values()]);
+    if (rest === '/machines' && call.method === 'GET') return reply(200, [...machines.values(), ...(call.query === '?include_deleted=true' ? deleted : [])]);
     match = /^\/machines\/([^/]+)$/.exec(rest);
     if (match && call.method === 'GET') return machines.has(match[1]) ? reply(200, machines.get(match[1])) : reply(404, { error: 'machine not found' });
     if (match && call.method === 'DELETE') {
@@ -74,7 +76,7 @@ function fakeFly({ clock, app = APP } = {}) {
       if (!m) return reply(404, { error: 'machine not found' });
       if (m.stubborn) return reply(200, { ok: true });
       if (m.dyingPolls) { m.state = 'destroying'; return reply(200, { ok: true }); }
-      machines.delete(match[1]); detach(match[1]); return reply(200, { ok: true });
+      end(match[1]); return reply(200, { ok: true });
     }
     match = /^\/machines\/([^/]+)\/exec$/.exec(rest);
     if (match && call.method === 'POST') return machines.has(match[1]) ? reply(200, { exit_code: 0, stdout: 'ok\n', stderr: '' }) : reply(404, { error: 'machine not found' });
@@ -111,7 +113,7 @@ function fakeFly({ clock, app = APP } = {}) {
     volumes.set(v.id, v); return v;
   };
   const posts = suffix => calls.filter(c => c.method === 'POST' && c.path.endsWith(suffix));
-  return { fetchImpl, machines, volumes, calls, hooks, reply, posts, addMachine, addVolume, setAppExists: value => { appExists = value; } };
+  return { fetchImpl, machines, volumes, deleted, end, calls, hooks, reply, posts, addMachine, addVolume, setAppExists: value => { appExists = value; } };
 }
 
 /** A recorded flyctl. `handlers` may answer first: (args, input) => result | Error | undefined. */
@@ -380,6 +382,13 @@ test('the built-in runner pipes stdin, caps output, never uses a shell and stops
   assert.equal(literal.stdout, '$(echo no) & echo no');
   await assert.rejects(runCaptured(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { timeoutMs: 300 }), { code: 'JOB_MACHINES_UNREACHABLE' });
   await assert.rejects(runCaptured(join(tempDir('factory-job-machines-'), 'no-such-program'), []), { code: 'JOB_MACHINES_UNREACHABLE' });
+});
+
+test('a timeout also holds when a program the command started keeps its output open', async () => {
+  const leaves = `require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 12000)'], { stdio: 'inherit', detached: true }); setTimeout(() => {}, 15000);`;
+  const began = Date.now();
+  await assert.rejects(runCaptured(process.execPath, ['-e', leaves], { timeoutMs: 1500 }), { code: 'JOB_MACHINES_UNREACHABLE' });
+  assert.ok(Date.now() - began < 10_000, `it took ${Date.now() - began} ms`);
 });
 
 test('fetchFile checks size and sha256, retries once to <local>.retry, then fails with JOB_MACHINES_TRANSFER', async () => {
@@ -1164,6 +1173,152 @@ test('stop-all --run without a journal finds the run\'s orphan volumes by name',
   assert.ok(s.fly.volumes.has(otherRun.id), 'another run\'s volume stays');
   assert.ok(s.fly.volumes.has(borrowed.id), 'a volume in use by another run\'s machine stays');
   assert.equal(await cli(['stop-all', '--check', ...base]), 0);
+});
+
+const runArgs = (s, ...args) => [...args, '--app', APP, '--app-pattern', PATTERN, '--directory', s.directory];
+const until = async (check, what) => { for (let i = 0; !check(); i++) { assert.ok(i < 500, what); await new Promise(resolve => setImmediate(resolve)); } };
+
+test('a 408 or 409 for a create is unclear: the next create finds its machine instead of making a second one', async () => {
+  for (const status of [408, 409]) {
+    const s = setup();
+    let first = true;
+    s.fly.hooks.push(async (call, handle) => {
+      if (first && call.method === 'POST' && call.path.endsWith('/machines')) { first = false; handle(call); return s.fly.reply(status, { error: 'conflict' }); }
+    });
+    await assert.rejects(s.jobs.create('job-a'), error => error.code === 'JOB_MACHINES_UNREACHABLE' && error.definite === false && error.status === status);
+    assert.deepEqual(intents(s.journal(), 'job-a.machine'), ['running', 'unknown']);
+    const [made] = s.fly.machines.values();
+    assert.equal((await s.jobs.create('job-a')).machineId, made.id);
+    assert.equal(s.fly.machines.size, 1);
+  }
+  // Other refusals still mean that nothing was made.
+  const s = setup();
+  s.fly.hooks.push(async call => (call.method === 'POST' && call.path.endsWith('/machines') ? s.fly.reply(422, { error: 'bad guest' }) : undefined));
+  await assert.rejects(s.jobs.create('job-a'), { code: 'JOB_MACHINES_REFUSED', definite: true });
+});
+
+test('a machine that ended before its unclear create was settled is metered, and its job never runs twice', async () => {
+  const s = setup();
+  let first = true;
+  s.fly.hooks.push(async (call, handle) => {
+    if (first && call.method === 'POST' && call.path.endsWith('/machines')) { first = false; handle(call); throw new TypeError('fetch failed'); }
+  });
+  // A machine of an earlier run with the same names is not this create's.
+  const earlier = s.fly.addMachine({ name: 'run-1-job-a', metadata: { 'factory.run': 'run-1', 'factory.job': 'job-a' }, created_at: iso(START - 86400_000) });
+  s.fly.end(earlier.id);
+  await assert.rejects(s.jobs.create('job-a'), { code: 'JOB_MACHINES_UNREACHABLE' });
+  const [made] = s.fly.machines.values();
+  s.clock.now += 600_000;
+  s.fly.end(made.id);          // the job is done and auto_destroy removed the machine
+  s.clock.now += 3600_000;
+  const result = await s.make().create('job-a');
+  assert.equal(result.machineId, made.id);
+  assert.equal(s.fly.posts('/machines').length, 1);
+  const jobs = s.make();
+  const metered = jobs.meter({ prices: PRICES }).machines;
+  assert.deepEqual(metered.map(m => [m.id, Math.round(m.seconds)]), [[made.id, 600]]);
+  // The job's volume is still found and deleted.
+  assert.equal((await jobs.destroy(result.machineId)).volumeGone, true);
+  assert.equal(s.fly.volumes.size, 0);
+});
+
+test('a journal line cut off by a crash never swallows the next entry', async () => {
+  const s = setup();
+  await s.jobs.create('job-a');
+  const path = join(s.directory, 'job-machines.jsonl');
+  writeFileSync(path, `${s.journalText()}{"schema":"factory.job-machines/1","kind":"gone","res`);
+  const b = await s.make().create('job-b');
+  const again = s.make();
+  assert.equal(again.journal.intents.get('job-b.machine')?.state, 'succeeded');
+  assert.equal(again.journal.machines.has(b.machineId), true);
+  // Only the cut line itself is lost. The entry after it is the request of a paid call: without it, a crash
+  // during that call would leave a machine nobody knows about.
+  const lines = s.journalText().trim().split('\n').flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
+  assert.deepEqual(intents(lines, 'job-b.volume'), ['running', 'succeeded']);
+  assert.deepEqual(intents(lines, 'job-b.machine'), ['running', 'succeeded']);
+});
+
+test('stopAll refuses the creates that wait, and deletes the machine of the one under way', async () => {
+  const s = setup();
+  let release, held = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  s.fly.hooks.push(async (call, handle) => {
+    if (!held && call.method === 'POST' && call.path.endsWith('/machines')) { held = true; await gate; return handle(call); }
+  });
+  const creates = ['a', 'b', 'c'].map(job => s.jobs.create(`job-${job}`).catch(error => error));
+  await until(() => held, 'the first create reached Fly');
+  // It is made only after the stop has read its first list.
+  s.fly.hooks.push(async (call, handle) => { if (call.method === 'GET' && call.path.endsWith('/machines')) { const list = handle(call); release(); return list; } });
+  const report = await s.jobs.stopAll();
+  const [a, b, c] = await Promise.all(creates);
+  assert.ok(a.machineId, 'the create under way finished');
+  for (const error of [b, c]) { assert.equal(error.code, 'JOB_MACHINES_REFUSED'); assert.match(error.message, /stop-all/); }
+  assert.equal(report.ok, true);
+  assert.deepEqual([s.fly.machines.size, s.fly.volumes.size, s.fly.posts('/machines').length], [0, 0, 1]);
+  assert.ok((await s.jobs.create('job-d')).machineId, 'a create asked for after the stop is a new decision');
+});
+
+test('stop-all and --check do not report "nothing is left" while a create of the run may still appear', async () => {
+  const s = setup();
+  let arrive;
+  s.fly.hooks.push(async (call, handle) => {
+    if (call.method === 'POST' && call.path.endsWith('/machines')) { arrive = () => handle(call); throw new TypeError('fetch failed'); }
+  });
+  await assert.rejects(s.jobs.create('job-a'), { code: 'JOB_MACHINES_UNREACHABLE' });
+  const out = [], cli = cliWith(s, out);
+  assert.equal(await cli(runArgs(s, 'stop-all')), 1);
+  assert.match(out.at(-1), /^Nothing is listed\.\nstill open: the create of run-1-job-a /);
+  assert.equal(await cli(runArgs(s, 'stop-all', '--check', '--json')), 1);
+  assert.deepEqual(JSON.parse(out.at(-1)).result.openCreates.map(c => c.key), ['job-a.machine']);
+  assert.equal(await cli(runArgs(s, 'stop-all', '--check', '--run', 'run-2')), 0, 'another run does not wait for it');
+  arrive();
+  assert.equal(await cli(runArgs(s, 'stop-all')), 0, 'the late machine was seen and deleted');
+  assert.equal(s.fly.machines.size, 0);
+  assert.equal(await cli(runArgs(s, 'stop-all', '--check')), 0);
+  // One that never appears stops counting once Fly can no longer be working on it.
+  await assert.rejects(s.jobs.create('job-b'), { code: 'JOB_MACHINES_UNREACHABLE' });
+  assert.equal(await cli(runArgs(s, 'stop-all')), 1);
+  s.clock.now += 331_000;
+  assert.equal(await cli(runArgs(s, 'stop-all', '--check')), 0);
+  assert.match(out.at(-1), /^Nothing is left\./);
+});
+
+test('a sweep without the run\'s journal spares a volume whose machine ended less than 10 minutes ago', async () => {
+  const s = setup();
+  const cli = cliWith(s), base = ['sweep', '--app', APP, '--app-pattern', PATTERN];
+  const used = s.fly.addVolume({ name: 'run_1_job_a' }), orphan = s.fly.addVolume({ name: 'run_1_job_b' });
+  const machine = s.fly.addMachine({ metadata: { 'factory.run': 'run-1', 'factory.job': 'job-a' }, volume: used.id });
+  s.clock.now += 3600_000;
+  s.fly.end(machine.id);
+  s.clock.now += 60_000;
+  assert.equal(await cli(base), 0);
+  assert.deepEqual([...s.fly.volumes.keys()], [used.id], 'the volume never used for an hour is deleted, the other stays');
+  s.clock.now += 600_000;
+  assert.equal(await cli(base), 0);
+  assert.equal(s.fly.volumes.size, 0);
+  // When Fly does not answer that question, nothing is deleted on a guess.
+  s.fly.addVolume({ name: 'run_1_job_c', created_at: iso(START) });
+  s.fly.hooks.push(async call => (call.query === '?include_deleted=true' ? s.fly.reply(400, { error: 'no' }) : undefined));
+  assert.equal(await cli(base), 0);
+  assert.equal(s.fly.volumes.size, 1);
+  assert.ok(orphan.id);
+});
+
+test('meter without --directory says that it counts only what exists now', async () => {
+  const s = setup();
+  const out = [], cli = cliWith(s, out);
+  const prices = join(s.directory, 'prices.json');
+  writeFileSync(prices, JSON.stringify(PRICES));
+  const { machineId } = await s.jobs.create('job-a');
+  s.clock.now += 3600_000;
+  await s.jobs.destroy(machineId);
+  const base = ['meter', '--app', APP, '--app-pattern', PATTERN, '--prices', prices];
+  assert.equal(await cli(base), 0);
+  assert.match(out.at(-1), /^0 USD .* Only what exists now is counted/);
+  assert.equal(await cli([...base, '--json']), 0);
+  assert.equal(JSON.parse(out.at(-1)).result.existingOnly, true);
+  assert.equal(await cli([...base, '--directory', s.directory]), 0);
+  assert.match(out.at(-1), /^0\.\d+ USD for 1 machine and 1 volume \(from the prices file\)\.\n$/);
 });
 
 test('WORKFLOWS.md: the Fly login paragraph says to treat JOB_MACHINES_AUTH itself as Fly unreachable, before the FLY_API_TOKEN rule', () => {

@@ -7,8 +7,8 @@ FACTORY_SELFHOST_DISCOVERY_B64 holds the model-catalogue middleware that vLLM im
 
 Idle means: no request running or waiting and no request finished for `idleMinutes`. Only
 vLLM's own request counters are read, so health checks, catalogue reads and metric reads never
-keep the GPU running. A vLLM that does not come up within `startupMinutes`, or keeps ending,
-also stops the pod. The pod stops itself with the pod-scoped key RunPod gives every pod
+keep the GPU running. A vLLM that does not come up within `startupMinutes`, keeps ending, or
+stops answering for `idleMinutes` also stops the pod. The pod stops itself with the pod-scoped key RunPod gives every pod
 (RUNPOD_API_KEY); the account key never enters the pod. Standard library only.
 """
 import base64
@@ -170,6 +170,7 @@ class Supervisor:
         self.started_at = None
         self.ready = False
         self.clock = None
+        self.last_answer = None
         self.restarts = []
         self.stop_reason = None
         self.stop_asked_at = None
@@ -205,12 +206,19 @@ class Supervisor:
             if self.read(port, '/health') is not None:
                 self.ready = True
                 self.clock = IdleClock(self.plan['idleMinutes'] * 60, now)
+                self.last_answer = now
                 log(f'vLLM is serving; the pod stops after {self.plan["idleMinutes"]} idle minutes')
             elif now - self.started_at >= self.plan['startupMinutes'] * 60:
                 self.request_stop(f'vLLM did not start within {self.plan["startupMinutes"]} minutes', now)
             return
         text = self.read(port, '/metrics')
-        if text is not None and self.clock.observe(text, now):
+        if text is None:
+            # Alive but not answering: a server that hangs must not hold a paid GPU for good.
+            if now - self.last_answer >= self.plan['idleMinutes'] * 60:
+                self.request_stop(f'vLLM has not answered for {self.plan["idleMinutes"]} minutes', now)
+            return
+        self.last_answer = now
+        if self.clock.observe(text, now):
             self.request_stop(f'no model request for {self.plan["idleMinutes"]} minutes', now)
 
 

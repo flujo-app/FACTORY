@@ -17,8 +17,10 @@ export async function startCloudLiteCoordinator({ database, plan, credentials, o
       if (!token) return send(401, { error: 'Authentication required.' });
       const actor = board.authenticate(token);
       let body = {}; if (request.method === 'POST') {
-        let raw = ''; for await (const chunk of request) { raw += chunk; if (Buffer.byteLength(raw) > 2 * 1024 * 1024) throw new Error('Request too large.'); }
-        body = JSON.parse(raw || '{}');
+        // Decoded once, as a whole: a character can be split over two chunks.
+        const chunks = []; let bytes = 0;
+        for await (const chunk of request) { chunks.push(chunk); bytes += chunk.length; if (bytes > 2 * 1024 * 1024) throw new Error('Request too large.'); }
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       }
       if (request.url === '/bootstrap' && actor.role !== 'operator') return send(200, {
         plan, agents: board.inventory().filter(x => x.machine === actor.machine).map(x => ({ ...x, token: credentials[x.id] })),
@@ -99,12 +101,18 @@ export async function startCloudLiteCoordinator({ database, plan, credentials, o
         const serialized = JSON.stringify({ action: body.action, message: body.message,
           ...(body.action === 'stop' ? { expectedThreadId, expectedTurnId } : {}) });
         if (original && original.body !== serialized) throw new Error('Command id belongs to different bytes.');
+        let stopId;
         board.db.exec('BEGIN IMMEDIATE');
         try {
+          // The host and each machine may ask for the same stop at the same moment (the plan's deadline). A stop for the
+          // same session and turn that is still pending, or already proven by its receipt, stays: the new one joins it
+          // instead of cancelling it, and the caller learns whose receipt to wait for.
+          if (body.action === 'stop') stopId = board.standingStop(body.recipient, body.id, serialized);
+          if (!original && stopId) board.db.prepare('INSERT INTO cloud_lite_commands VALUES(?,?,?,?)').run(body.id, body.recipient, serialized, Date.now());
           // A new command supersedes older queued work and revokes any older
           // stop proof, including a stop already acknowledged by the runtime.
           // Retrying an existing stable id never cancels newer work.
-          if (!original) {
+          if (!original && !stopId) {
             const cancelled = Date.now();
             const newAction = JSON.parse(serialized).action;
             const prior = board.db.prepare('SELECT id,body,acknowledged FROM cloud_lite_commands WHERE recipient=?').all(body.recipient);
@@ -119,7 +127,7 @@ export async function startCloudLiteCoordinator({ database, plan, credentials, o
           board.db.prepare('INSERT OR IGNORE INTO cloud_lite_commands VALUES(?,?,?,NULL)').run(body.id, body.recipient, serialized);
           board.db.exec('COMMIT');
         } catch (error) { board.db.exec('ROLLBACK'); throw error; }
-        return send(200, { recorded: true });
+        return send(200, { recorded: true, ...(stopId ? { stopId } : {}) });
       }
       if (request.url === '/commands' && actor.role !== 'operator') {
         if (body.acknowledge) {
@@ -145,7 +153,7 @@ export async function startCloudLiteCoordinator({ database, plan, credentials, o
         }
         return send(200, { commands: board.db.prepare('SELECT id,body FROM cloud_lite_commands WHERE recipient=? AND acknowledged IS NULL ORDER BY rowid').all(actor.id).map(x => ({ id: x.id, ...JSON.parse(x.body) })),
           ...(plan.collection?{sealRequested:Boolean(board.db.prepare('SELECT id FROM cloud_lite_evidence_seal WHERE id=1').get())}:{}),
-          inboxVersion: board.db.prepare('SELECT count(*) AS count FROM messages WHERE recipient=?').get(actor.id).count,
+          inboxVersion: board.inboxVersion(actor.id), inboxSeen: board.inboxSeen(actor.id),
           ...(board.workflow ? { workflowVersion: board.db.prepare('SELECT COALESCE(max(seq),0) AS n FROM workflow_events WHERE actor=?').get(actor.id).n } : {}) });
       }
       if (request.url === '/trace' && actor.role !== 'operator' && request.method === 'POST') return send(200, board.trace(actor, body.events));

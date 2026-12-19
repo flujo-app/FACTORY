@@ -54,7 +54,8 @@ agents.py gives `--url --model --label --corpus-json corpus.json --out result.js
   the result so far is saved next to them every 10 metrics ticks, and the final result at the end.
 
 SIGTERM or SIGINT stops the run early and still writes the result. agents.py's budget stop ends the
-container without that, so give `--max-minutes` to end the replay (and write result.json) in time.
+container without that, so give `--max-minutes` to end the batch and the replay (and write
+result.json) in time.
 Standard library only (Python 3.11+). Recorded messages and answers are data: nothing here runs them.
 """
 import argparse
@@ -816,9 +817,12 @@ class Replay:
         with self.lock:
             active = list(self.active)
         for conn in active:
+            sock = conn.sock
             try:
-                if conn.sock is not None:
-                    conn.sock.shutdown(socket.SHUT_RDWR)
+                if sock is not None:
+                    sock.shutdown(socket.SHUT_RDWR)
+                    if os.name == 'nt':   # there a shutdown does not wake a thread that waits for data
+                        socket.close(sock.detach())
             except OSError:
                 pass
 
@@ -867,7 +871,7 @@ class Replay:
         def worker():
             conn = None
             try:
-                while not self.stop_event.is_set():
+                while not self.stop_event.is_set() and not self.past_deadline():
                     with pick:
                         i = next(order, None)
                     if i is None:
@@ -878,9 +882,9 @@ class Replay:
         threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(self.a.concurrency, len(self.batch)))]
         for thread in threads:
             thread.start()
-        for thread in threads:
-            while thread.is_alive():
-                thread.join(0.5)
+        self.wait_for(threads)
+        if self.past_deadline() and None in results and self.state == 'running':
+            self.state = 'deadline'   # cut short, also when the replay met its target
         self.batch_results = [r if r is not None else {'id': item['id'], 'error': {'kind': 'not_sent'}}
                               for r, item in zip(results, self.batch)]
         self.batch_s = round(time.monotonic() - began, 1)
@@ -1082,7 +1086,7 @@ def parse_args(argv):
     p.add_argument('--metrics-every-s', type=float, default=30.0)
     p.add_argument('--connect-timeout-s', type=float, default=10.0)
     p.add_argument('--idle-timeout-s', type=float, default=900.0, help='give up on a request after this long without data')
-    p.add_argument('--max-minutes', type=float, default=0.0, help='stop drawing new requests after this long (0: no limit)')
+    p.add_argument('--max-minutes', type=float, default=0.0, help='send no new request, batch or replay, after this long (0: no limit)')
     p.add_argument('--drain-minutes', type=float, default=10.0, help='after --max-minutes, abort what still runs after this long')
     p.add_argument('--backoff-max-s', type=float, default=BACKOFF_MAX_S,
                    help='longest pause of a conversation after a connection error, timeout or server error')

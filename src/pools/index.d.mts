@@ -51,12 +51,29 @@ export interface AutoscaleDecision {
 
 export function autoscalePolicy(input: AutoscalePolicyInput): AutoscalePolicy;
 export function warmFloor(policy: AutoscalePolicy, nowMs: number): number;
-export function decide(policy: AutoscalePolicy | AutoscalePolicyInput, observation: AutoscaleObservation, state?: AutoscaleState, nowMs?: number): AutoscaleDecision;
+export function decide(policy: AutoscalePolicy | AutoscalePolicyInput, observation: AutoscaleObservation, state: AutoscaleState | undefined, nowMs: number): AutoscaleDecision;
 
-export function adviseBaseline(input: { hourlyNeed: number[]; fixedUsdPerMonth: number; burstUsdPerHour: number; minHours?: number; maxFixed?: number }): Record<string, any>;
-export function ladderStep(input: { current: number; history: Array<{ at: number; advised: number }>; addAfterDays?: number; releaseAfterDays?: number; now?: number }): Record<string, any>;
-export function commitCount(hourlyNeed: number[], options?: { minDays?: number }): number;
-export function needFromSeats(hourlySeats: number[], seatsPerReplica: number, targetFill?: number): number[];
+export interface LadderPrices {
+  fixedMonthlyUsd: number;
+  burstHourlyUsd: number;
+  setupUsd?: number;
+  setupMonths?: number;
+}
+
+export interface BaselineAdvice {
+  best: number;
+  current: number;
+  enoughHistory: boolean;
+  hours: number;
+  costs: Array<{ fixed: number; usdPerMonth: number }>;
+  savingPerMonth: number;
+  need: { p0: number; p50: number; p90: number; max: number } | null;
+}
+
+export function adviseBaseline(input: { hourlyNeed: number[]; prices: LadderPrices; current?: number; minHours?: number }): BaselineAdvice;
+export function ladderStep(input: { dailyBest: number[]; current: number; upDays?: number; downDays?: number }): { move: 'add' | 'release' | 'hold'; to: number; reason: string };
+export function commitCount(input: { dailyBest: number[]; days?: number }): number;
+export function needFromSeats(seatsPerHour: number[], options: { seatsPerReplica: number; targetFill?: number }): number[];
 
 export interface SlowLaneTier {
   rank?: number;
@@ -116,6 +133,8 @@ export interface PoolBackend {
   endpoints?(): Promise<Array<{ id: string; url?: string; baseUrl?: string; key?: string | null; gpu?: string | null; placement?: unknown; usdPerHour?: number | null; inputModalities?: string[] | null }>>;
   tidy?(): Promise<void>;
   inputModalities?(): Promise<string[] | null>;
+  /** The front door hands over a reader of the requests each replica is answering, so a busy one is not stopped. */
+  useLoad?(read: (() => Record<string, number> | null) | null): void;
   servesOnDemand?: boolean;
 }
 
@@ -132,7 +151,7 @@ export interface RouterGpu {
 
 export function rendezvousRank(taskId: string, gpuIds: string[]): string[];
 export function collectStream(api: 'chat' | 'responses' | 'anthropic', events: Array<{ event?: string; data: unknown }>): Record<string, any>;
-export function createPinRegistry(options: { gpus: Array<{ id: string }>; allowEmpty?: boolean }): {
+export function createPinRegistry(options: { gpus: Array<{ id: string }>; allowEmpty?: boolean; downMs?: number | null; now?: () => number }): {
   pin(taskId: string): string;
   markDown(gpuId: string): string[];
   markUp(gpuId: string): void;
@@ -155,7 +174,7 @@ export function startModelRouter(options: {
   allowPlainRoutes?: boolean;
   onUsage?: (record: Record<string, any>) => unknown;
   onExchange?: (event: Record<string, any>) => unknown;
-}): Promise<{ url: string; setGpus(nextGpus: RouterGpu[]): { gpus: string[] }; gpus(): Array<{ id: string; url: string }>; close(): Promise<void> }>;
+}): Promise<{ url: string; setGpus(nextGpus: RouterGpu[]): { gpus: string[] }; gpus(): Array<{ id: string; url: string }>; inFlight(): Record<string, number>; close(): Promise<void> }>;
 
 export interface GpuPoolOperatorOptions {
   burst: PoolBackend;
@@ -168,7 +187,7 @@ export interface GpuPoolOperatorOptions {
   maxSlowWaitS?: number;
   router?: boolean;
   clientKeys?: string[] | null;
-  staticEndpoints?: RouterGpu[] | null;
+  staticEndpoints?: Array<RouterGpu & { inputModalities?: string[] | null }> | null;
   host?: string;
   port?: number;
   publicUrl?: string | null;
@@ -230,5 +249,6 @@ export function runpodModelsBackend(options: Record<string, any>): PoolBackend &
   tidy(options?: { checked?: boolean }): Promise<void>;
   endpoints(): Promise<Array<{ id: string; baseUrl: string; key: string; gpu: string | null; placement: unknown; usdPerHour: number | null; inputModalities: string[] | null }>>;
   inputModalities(): Promise<string[] | null>;
+  useLoad(read: (() => Record<string, number> | null) | null): void;
   settle(): Promise<void>;
 };

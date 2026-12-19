@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { sha256 } from './artifacts.mjs';
 import { sourceIdentity } from './verifier.mjs';
-import { existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 
 // Git archive honors export-ignore/export-subst and local attributes. Review bytes
@@ -55,16 +56,32 @@ function assertCompleteArchive(cwd, commit, archive) {
     const mode=parseInt(string(100,8).trim(),8)&0o777;
     if(!entry || !['','0','2'].includes(type) || (entry.mode==='120000')!==(type==='2')
       || mode!==(type==='2'?0o777:parseInt(entry.mode,8)&0o777)
-      || blobHash(content)!==entry.hash) throw new Error('Portable source archive differs from tracked Git blobs; export attributes cannot hide or rewrite verifier inputs.');
+      || blobHash(content)!==entry.hash) throw new Error('Portable source archive differs from tracked Git blobs; the attributes export-subst, ident, filter and working-tree-encoding cannot rewrite verifier inputs.');
     expected.delete(name);
   }
   if(expected.size) throw new Error('Portable source archive omits tracked Git blobs; disable export-ignore for verified source.');
 }
 
+/** Line-ending attributes (`text`, `eol`) would write other bytes than the reviewed blobs. A repository's own file outranks .gitattributes. */
+export function keepStoredBytes(gitDirectory) {
+  mkdirSync(join(gitDirectory,'info'),{recursive:true});
+  writeFileSync(join(gitDirectory,'info','attributes'),'* -text\n');
+}
+
 export function gitArchive(cwd, commit) {
   if (!/^[a-f0-9]{40}$/.test(commit ?? '')) throw new TypeError('An exact source commit is required.');
-  const archive=execFileSync('git', ['-c','core.longpaths=true','-c','core.autocrlf=false','-c','core.eol=lf','-c','tar.umask=0022','-C', cwd, 'archive', '--format=tar', commit], { windowsHide: true, maxBuffer: 128 * 1024 * 1024 });
-  assertCompleteArchive(cwd,commit,archive); return archive;
+  const [objects,worktree]=execFileSync('git',['-c','core.longpaths=true','-C',cwd,'rev-parse','--git-path','objects','--show-toplevel'],{encoding:'utf8',windowsHide:true}).trim().split(/\r?\n/);
+  // Git reads the line-ending override only from a repository's own settings. The caller's stay untouched: an empty
+  // private repository that borrows its objects carries the override.
+  const view=mkdtempSync(join(tmpdir(),'factory-archive-'));
+  try {
+    for(const name of ['objects/info','refs'])mkdirSync(join(view,name),{recursive:true});
+    writeFileSync(join(view,'HEAD'),'ref: refs/heads/none\n');
+    writeFileSync(join(view,'objects','info','alternates'),resolve(cwd,objects).split(sep).join('/')+'\n');
+    keepStoredBytes(view);
+    const archive=execFileSync('git', ['-c','core.longpaths=true','-c','core.autocrlf=false','-c','core.eol=lf','-c','tar.umask=0022','-C', cwd, `--git-dir=${view}`, `--work-tree=${worktree}`, 'archive', '--format=tar', commit], { windowsHide: true, maxBuffer: 128 * 1024 * 1024 });
+    assertCompleteArchive(cwd,commit,archive); return archive;
+  } finally { rmSync(view,{recursive:true,force:true,maxRetries:3,retryDelay:100}); }
 }
 /** Capture the exact tree that executable verification will check, with portable bytes for reviewers. */
 export function captureGitSource(store, cwd, { repository, baseline }) {
