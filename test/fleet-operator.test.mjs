@@ -939,6 +939,17 @@ test('requests are taken in the order they were filed, whatever their ids are', 
   operator.release();
 });
 
+test('requests filed within the same millisecond keep their order', async t => {
+  const { fleet, operator, tick } = await rigged({ intake: fakeIntake() });
+  await tick();
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  // Their names sort the other way round, as random ones can.
+  for (const [id, text] of [['waves-c', 'first'], ['waves-b', 'second'], ['waves-a', 'last']]) requestFleetOperator(fleet.directory, { kind: 'set-goal', id, text });
+  t.mock.timers.reset();
+  assert.equal((await tick()).goal.text, 'last');
+  operator.release();
+});
+
 test('while the queue is unknown the fleet neither gets smaller nor pauses, and the status says why', async () => {
   const unknown = { queueKnown: false, queue: [], events: [], problems: ['Could not list the issues: HTTP 403'] };
   for (const round of [async () => unknown, async () => { throw new Error('HTTP 403'); }]) {
