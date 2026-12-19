@@ -116,6 +116,8 @@ export function validateOperatorRequest(request) {
   return request;
 }
 
+/** When this process filed its last request (see requestFleetOperator). */
+let lastFiledMs = 0;
 /**
  * File a request for the operator that runs a fleet, from any process on this computer (a conductor, the CLI, a
  * person). The running operator takes it in its next round. Returns the request's id.
@@ -126,7 +128,9 @@ export function requestFleetOperator(fleetDirectory, request) {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const id = request.id ?? `${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
   if (!/^[a-z0-9-]{3,64}$/.test(id)) throw new TypeError('A request id is 3 to 64 lower-case letters, digits or dashes.');
-  writeJson(join(directory, `${id}.json`), { ...request, id, requestedAt: new Date().toISOString() });
+  // The operator takes requests by this time, so two filed within one millisecond get two different ones.
+  lastFiledMs = Math.max(Date.now(), lastFiledMs + 1);
+  writeJson(join(directory, `${id}.json`), { ...request, id, requestedAt: new Date(lastFiledMs).toISOString() });
   return id;
 }
 
