@@ -9,6 +9,10 @@ export const STATUSES: readonly PieceStatus[];
 export const CHECKLIST_ITEM: RegExp;
 export const DEFAULT_HAND_IN: readonly string[];
 export const DEFAULT_TEST_PATTERN: RegExp;
+/** The default `heldPaths`: GitHub Actions workflow files. */
+export const DEFAULT_HELD_PATHS: readonly string[];
+/** What separates a try (`.a2`, `.r2`) from the piece's name in a task id or branch. */
+export const TRY_SEPARATOR: '.';
 
 export interface Issue { number: number; title: string; body?: string; url?: string | null }
 export interface Piece { key: string; kind?: 'build' | 'verify'; issue: number; title: string; body: string; url: string | null; item: string | null; severity: string | null; summary: string; attempt?: number; roundTeams?: number[]; avoid?: number[] }
@@ -56,6 +60,8 @@ export interface Workspace { stage(input: { branch: string; patch: string; patch
 export interface Ci {
   start(change: { key: string; issue: number; pr: number; branch: string; sha: string; changed: string[] }): Promise<({ what?: string; [key: string]: unknown }) | null>;
   poll(handle: Record<string, unknown>, record: PieceRecord): Promise<{ status: 'running' | 'passed' | 'failed'; summary?: string }>;
+  /** Stops a run that took longer than ciTimeoutMinutes, before a new one starts. */
+  cancel?(handle: Record<string, unknown>, record: PieceRecord): unknown;
 }
 export interface Claims { publish(claims: Record<string, PieceStatus>): void | Promise<void>; read(): Map<string, PieceStatus> | Promise<Map<string, PieceStatus>> }
 export interface StateStore { read(): IntakeState | null; write(state: IntakeState): void }
@@ -127,8 +133,11 @@ export function verifyKey(issue: number | string): string;
 export function issueOfKey(key: string): number;
 export function issuePieces(issue: Issue, options?: { itemPattern?: RegExp }): { keys: string[]; open: Piece[] };
 export function taskIdFor(prefix: string, piece: { issue: number; kind?: string; item?: string | null; attempt?: number }): string;
+export function retryTaskIdFor(taskId: string, n: number): string;
 export function branchFor(branchPrefix: string, taskId: string): string;
-export function pieceOfBranch(branch: string | undefined | null, naming: { branchPrefix: string; taskPrefix: string }): string | null;
+/** `known`: piece keys held by this fleet and the others, to read branches named before FACTORY#168 (`-a2`, `-r2`). */
+export function pieceOfBranch(branch: string | undefined | null, naming: { branchPrefix: string; taskPrefix: string; known?: Set<string> | Map<string, unknown> | null }): string | null;
+export function plainBranchKeys(branches: string[], naming: { branchPrefix: string; taskPrefix: string }): Set<string>;
 export function ownsIssue(shard: { of: number; index: number } | null | undefined, issue: number): boolean;
 export function claimsOf(tasks: Record<string, PieceRecord>): Record<string, PieceStatus>;
 export function peerBlocks(key: string, peerStatus: PieceStatus | undefined): boolean;

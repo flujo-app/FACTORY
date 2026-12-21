@@ -37,23 +37,52 @@ export function issuePieces(issue, { itemPattern = CHECKLIST_ITEM } = {}) {
   };
 }
 
-/** The board task of a piece. A piece taken again gets a new task (`-a2`, ...): the old one is paused and its id used up. */
+/**
+ * What separates a try from the piece's name in a task id or branch. A checklist item id (`[a-z0-9-]+`) and a task
+ * prefix cannot contain it, so an item called `a1` or `fix-r2` is never read as a try (FACTORY#168).
+ */
+export const TRY_SEPARATOR = '.';
+const TRY_SUFFIX = /\.[ar]\d+$/;
+/** Before FACTORY#168 a try was `-aN` / `-rN`, which an item id can also end in. */
+const OLD_TRY_SUFFIX = /(^|-)[ar]\d+$/;
+
+/** The board task of a piece. A piece taken again gets a new task (`.a2`, ...): the old one is paused and its id used up. */
 export function taskIdFor(prefix, piece) {
   const attempt = piece.attempt ?? 1;
-  return `${prefix}${piece.issue}${piece.kind === 'verify' ? '-gold' : ''}${piece.item ? `-${piece.item}` : ''}`.slice(0, 96) + (attempt > 1 ? `-a${attempt}` : '');
+  return `${prefix}${piece.issue}${piece.kind === 'verify' ? '-gold' : ''}${piece.item ? `-${piece.item}` : ''}`.slice(0, 96) + (attempt > 1 ? `${TRY_SEPARATOR}a${attempt}` : '');
 }
-/** The branch of a task's PR; a retry after failed merge checks is `-rN`. */
+/** The board task of retry n after failed merge checks (`.rN`), from the task id of the piece's try. */
+export const retryTaskIdFor = (taskId, n) => `${taskId}${TRY_SEPARATOR}r${n}`.slice(0, 110);
+/** The branch of a task's PR. */
 export const branchFor = (branchPrefix, taskId) => `${branchPrefix}${taskId}`.slice(0, 120);
 
-/** The piece a branch builds (`<branchPrefix><taskPrefix><issue>[-gold | -<item>]`, after any -aN / -rN suffixes), or null. */
-export function pieceOfBranch(branch, { branchPrefix, taskPrefix }) {
+/**
+ * The piece a branch builds (`<branchPrefix><taskPrefix><issue>[-gold | -<item>]`, after any `.aN` / `.rN` suffixes),
+ * or null. A branch named before FACTORY#168 put its tries after a dash; such a suffix counts as a try only when
+ * `known` (the piece keys this fleet and the others hold) has the piece without it and not with it.
+ */
+export function pieceOfBranch(branch, { branchPrefix, taskPrefix, known = null }) {
   const head = `${branchPrefix}${taskPrefix}`;
   if (typeof branch !== 'string' || !branch.startsWith(head)) return null;
-  const match = /^(\d+)(?:-(.+))?$/.exec(branch.slice(head.length));
+  const match = /^(\d+)(?:([.-])(.+))?$/.exec(branch.slice(head.length));
   if (!match) return null;
-  let rest = match[2] ?? '';
-  while (/(^|-)[ar]\d+$/.test(rest)) rest = rest.replace(/(^|-)[ar]\d+$/, '');
-  return rest === 'gold' ? verifyKey(match[1]) : rest ? `${match[1]}:${rest}` : match[1];
+  let rest = match[2] === '.' ? `.${match[3]}` : match[3] ?? '';
+  const keyOf = r => (r === 'gold' ? verifyKey(match[1]) : r ? `${match[1]}:${r}` : match[1]);
+  if (TRY_SUFFIX.test(rest)) {
+    while (TRY_SUFFIX.test(rest)) rest = rest.replace(TRY_SUFFIX, '');
+    return rest.includes(TRY_SEPARATOR) ? null : keyOf(rest);
+  }
+  if (rest.includes(TRY_SEPARATOR)) return null;
+  if (known && !known.has(keyOf(rest))) {
+    for (let r = rest; OLD_TRY_SUFFIX.test(r);) { r = r.replace(OLD_TRY_SUFFIX, ''); if (known.has(keyOf(r))) return keyOf(r); }
+  }
+  return keyOf(rest);
+}
+/** The pieces of branches whose names leave no doubt (no `-aN` / `-rN` at the end), to read the others' with. */
+export function plainBranchKeys(branches, naming) {
+  const head = `${naming.branchPrefix}${naming.taskPrefix}`;
+  return new Set(branches.filter(b => typeof b === 'string' && !OLD_TRY_SUFFIX.test(b.slice(head.length)))
+    .map(b => pieceOfBranch(b, { ...naming, known: null })).filter(Boolean));
 }
 
 /** Whether this fleet owns issue n. Without a shard every issue is its own. */
@@ -205,6 +234,11 @@ export function handInMatcher(names = DEFAULT_HAND_IN) {
   const pattern = new RegExp(`(^|/)(${names.join('|')})$`);
   return path => pattern.test(String(path).replace(/^\.\//, ''));
 }
+/**
+ * Paths whose PRs wait for a person unless an app sets its own list (FACTORY#168): a change to a GitHub Actions
+ * workflow can switch off the very CI that would check it.
+ */
+export const DEFAULT_HELD_PATHS = Object.freeze(['^\\.github/workflows/']);
 /** A changed file that counts as a test. */
 export const DEFAULT_TEST_PATTERN = /(^|\/)(tests?|__tests__)\/|\.test\.[cm]?[tj]sx?$|\.spec\.[cm]?[tj]sx?$|(^|\/)test_[^/]+\.py$|_test\.(py|go)$/;
 export function matchesAny(patterns, path) { return (patterns ?? []).some(p => (p instanceof RegExp ? p : new RegExp(p, 'i')).test(path)); }

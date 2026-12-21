@@ -133,7 +133,7 @@ issues the fleet works on at all stays a GitHub label (the view's `controls.addW
 ([ISSUE_INTAKE.md](ISSUE_INTAKE.md)) between its rounds. A cancelled piece's board task is paused, an open PR of it
 is closed, and the piece waits for a person (putting the label back on its issue hands it over again). A retried piece
 goes round again as a new try; with `freshTeam: true` a team that has not tried it takes it. `taskId` is the board
-task (`velita-412`, `velita-412-a2`) or the piece's key. A piece the intake does not know, or one already finished, is
+task (`velita-412`, `velita-412.a2`) or the piece's key. A piece the intake does not know, or one already finished, is
 refused with the reason. When GitHub does not close the piece's PR, nothing has changed yet: the request stays `queued` with
 that reason, the PR does not merge, and the operator tries again every round. The status lists the pieces that can be acted on (`intake.pieces`).
 

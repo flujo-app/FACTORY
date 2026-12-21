@@ -72,7 +72,7 @@ assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','src','work
 assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','WORKFLOWS.md')),true);
 const intake = await import(pathToFileURL(require.resolve('flujo-factory/issue-intake')));
 assert.equal(typeof intake.createIssueIntake, 'function');
-assert.equal(intake.pieceOfBranch('swarm/app-5-gold-a2', { branchPrefix: 'swarm/', taskPrefix: 'app-' }), '5:verify');
+assert.equal(intake.pieceOfBranch('swarm/app-5-gold.a2', { branchPrefix: 'swarm/', taskPrefix: 'app-' }), '5:verify');
 assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','src','issue-intake','index.d.mts')),true);
 assert.equal(existsSync(join(consumer,'node_modules','flujo-factory','ISSUE_INTAKE.md')),true);
 const fleetOperator = await import(pathToFileURL(require.resolve('flujo-factory/fleet-operator')));

@@ -36,7 +36,7 @@ const ROLLOUT_CHANGES = ['reasoningEffort', 'modelProvider'];
 export const OPERATOR_REQUESTS = Object.freeze(['rollout', 'resize', 'clear', 'pause-intake', 'resume-intake', 'pause', 'resume',
   'set-goal', 'set-priority', 'cancel-task', 'retry-task']);
 const REQUESTS = OPERATOR_REQUESTS;
-/** A board task id as the intake names them (velita-12, velita-12-gold-a2, velita-5-item-r2). */
+/** A board task id as the intake names them (velita-12, velita-12-gold.a2, velita-5-item.r2; before FACTORY#168 velita-12-gold-a2). */
 export const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/;
 const LIMITS = Object.freeze({ by: 80, why: 300, goal: 4000, priority: 500, requests: 200 });
 const plainText = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(value);
@@ -115,7 +115,7 @@ export function validateOperatorRequest(request) {
       throw new TypeError(`A priority is a list of up to ${LIMITS.priority} different issue numbers, first first ([] clears it).`);
     }
   }
-  if (['cancel-task', 'retry-task'].includes(request.kind) && (typeof request.taskId !== 'string' || !TASK_ID.test(request.taskId))) throw new TypeError('Name the board task, for example velita-412 or velita-412-a2.');
+  if (['cancel-task', 'retry-task'].includes(request.kind) && (typeof request.taskId !== 'string' || !TASK_ID.test(request.taskId))) throw new TypeError('Name the board task, for example velita-412 or velita-412.a2.');
   if (request.kind === 'retry-task' && request.freshTeam !== undefined && typeof request.freshTeam !== 'boolean') throw new TypeError('freshTeam is true or false.');
   return request;
 }
