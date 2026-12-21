@@ -35,6 +35,26 @@ test('a turn the worker program refuses to start is tried again after a back-off
   } finally { await machine.stop(); }
 });
 
+test('an agent whose first turn or thread fails at boot is tried again, and the machine keeps running', async () => {
+  // The error went up to the runtime's caller, which ended the machine: every agent on it and, on m0, the board.
+  const run = cloudMachine(fresh());
+  let machine = await run.start({ refuse: { [lead]: 1 }, fail: { 'thread/start': 1 } });
+  try {
+    const { codex } = machine;
+    await until(() => codex.starts(lead).length === 1 && codex.starts(worker).length === 1, 'both first turns');
+    assert.deepEqual(codex.log.filter(entry => entry.event !== 'start').map(entry => entry.event), ['failed', 'refused']);
+    assert.match(codex.starts(lead)[0].text, /The goal$/);
+  } finally { await machine.stop(); }
+  // After a restart the resume of a retained thread fails once, and its readback once: the agents still go on.
+  for (const thread of run.threads.values()) thread.active = null;
+  machine = await run.start({ fail: { 'thread/resume': 1, 'thread/read': 1 } });
+  try {
+    const { codex } = machine;
+    await until(() => codex.starts(lead).length === 1 && codex.starts(worker).length === 1, 'both turns after the restart');
+    assert.equal(codex.log.filter(entry => entry.event === 'failed').length, 2);
+  } finally { await machine.stop(); }
+});
+
 test('mail that arrives during a turn wakes the agent afterwards, unless it read it in that turn', async () => {
   // The whole inbox counted as read when a turn ended, so mail the agent never saw was lost.
   const machine = await cloudMachine(fresh()).start(), { codex } = machine;

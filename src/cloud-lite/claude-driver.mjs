@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, w
 import { join } from 'node:path';
 import { applyProviderEnvironment, claudeProviderEnvironment } from '../model-provider.mjs';
 import { errorExcerpt } from './input-refusal.mjs';
+import { groupAlive } from './process-group.mjs';
 
 // Built-in tools a worker keeps. Automatic fanout, schedules, web access and the rest stay off, so
 // every session has its own board identity and policy, as with Codex's disabled multi-agent feature.
@@ -327,7 +328,9 @@ export class ClaudeSessionDriver extends EventEmitter {
   finish(thread, turn) {
     if (turn.finished) return;
     turn.finished = true;
-    for (const timer of ['steerTimer', 'interruptTimer', 'exitTimer', 'exitTimer2', 'killTimer']) clearTimeout(turn[timer]);
+    for (const timer of ['steerTimer', 'interruptTimer', 'exitTimer', 'exitTimer2']) clearTimeout(turn[timer]);
+    // Commands that ignore SIGTERM outlive Claude Code itself: a forced stop still ends the whole group after the grace time.
+    if (!groupAlive(thread.child?.pid)) clearTimeout(turn.killTimer);
     const { status, code, message } = turn.outcome ?? { status: turn.interrupting ? 'interrupted' : 'failed' };
     thread.child = null; thread.turn = null; thread.lastTurn = { id: turn.id, status };
     this.save(thread);

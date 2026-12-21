@@ -30,7 +30,7 @@ registerHooks({ load(url, context, next) {
 
 /** A stand-in for `codex app-server`. Threads live in \`threads\`, so a second one can go on where the first ended. */
 export class StandInCodex extends EventEmitter {
-  constructor({ threads = new Map(), refuse = {}, refuseCode = -32603 } = {}) { super(); this.threads = threads; this.refuse = refuse; this.refuseCode = refuseCode; this.log = []; }
+  constructor({ threads = new Map(), refuse = {}, refuseCode = -32603, fail = {} } = {}) { super(); this.threads = threads; this.refuse = refuse; this.refuseCode = refuseCode; this.fail = fail; this.log = []; }
   async initialize() {}
   close() {}
   note(method, params) { this.emit('notification', { method, params }); }
@@ -44,6 +44,8 @@ export class StandInCodex extends EventEmitter {
     this.note('thread/status/changed', { threadId: thread.id, status: { type: 'idle' } });
   }
   async request(method, params = {}) {
+    // `fail` names requests that fail as often as it says, as a worker program in trouble.
+    if (this.fail[method] > 0) { this.fail[method]--; this.log.push({ event: 'failed', method, at: Date.now() }); throw Object.assign(new Error(`${method} failed in the stand-in`), { code: -32603 }); }
     if (method === 'thread/start') {
       const thread = { id: randomUUID(), agent: params.serviceName.split('.').at(-1), active: null, turns: [] };
       this.threads.set(thread.id, thread); this.note('thread/started', { thread: { id: thread.id } });
@@ -83,8 +85,8 @@ export function cloudMachine(data, overrides = {}, config = {}) {
   const threads = new Map();
   return {
     plan, credentials, operatorToken, threads,
-    async start({ refuse, refuseCode } = {}) {
-      const id = randomUUID(), codex = new StandInCodex({ threads, refuse, refuseCode });
+    async start({ refuse, refuseCode, fail } = {}) {
+      const id = randomUUID(), codex = new StandInCodex({ threads, refuse, refuseCode, fail });
       const entry = { data, worker: () => codex }; machines.set(id, entry);
       const port = await freePort();
       const runtime = await import(`../../src/cloud-lite/runtime.mjs?machine-test=${id}`);

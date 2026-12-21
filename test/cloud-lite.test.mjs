@@ -644,7 +644,7 @@ test('native operator stop emits a receipt only after matching interrupt and ina
   const threadId = '01a13920-1da9-76a1-0a6e-af0c060ec3a4';
   const turnId = '01a13921-1da9-76a1-0a6e-af0c060ec3a4';
   const otherTurnId = '01a13922-1da9-76a1-0a6e-af0c060ec3a4';
-  const make = ({ initialStatus = 'active', interruptError, terminalStatus = 'interrupted', notify = true, newerTurn = false, mismatchFirst = false } = {}) => {
+  const make = ({ initialStatus = 'active', interruptError, terminalStatus = 'interrupted', notify = true, newerTurn = false, mismatchFirst = false, interruptDelayMs = 0 } = {}) => {
     let threadStatus = initialStatus;
     let turn = initialStatus === 'active' ? { id: turnId, status: 'inProgress' } : { id: turnId, status: terminalStatus };
     let controller; let interrupts = 0; let flushes = 0; const events = [];
@@ -652,6 +652,7 @@ test('native operator stop emits a receipt only after matching interrupt and ina
       if (method === 'thread/read') return { thread: { id: params.threadId, status: { type: threadStatus } } };
       if (method === 'turn/interrupt') {
         interrupts++;
+        if (interruptDelayMs) await new Promise(resolve => setTimeout(resolve, interruptDelayMs));
         if (interruptError) throw interruptError;
         if (notify) queueMicrotask(() => {
           if (mismatchFirst) controller.observeTerminal({ threadId, turnId: otherTurnId, status: 'interrupted' });
@@ -700,6 +701,26 @@ test('native operator stop emits a receipt only after matching interrupt and ina
     const h = make({ initialStatus: 'idle', terminalStatus: 'failed' });
     const receipt = await h.controller.stop('quiesce-run-failed-m0-a0', { expectedThreadId: threadId, expectedTurnId: turnId });
     assert.equal(receipt.turn.status, 'failed'); assert.equal(h.interrupts, 0); assert.equal(h.flushes, 1);
+  });
+  await t.test('an interrupt that outlasts the stop timeout fails only that stop, and the next try proves it', async () => {
+    // The wait for the turn's end ran out while the interrupt was still unanswered: nobody waited on that error, and Node
+    // ended the whole machine runtime (every agent on it, and on m0 the board).
+    const unhandled = [], note = reason => unhandled.push(reason);
+    process.on('unhandledRejection', note);
+    try {
+      for (const [index, options] of [{ interruptDelayMs: 50 }, { interruptDelayMs: 50, interruptError: new Error('late refusal') }, { interruptDelayMs: 30 }].entries()) {
+        const h = make(options), command = `slow-interrupt-${index}-m0-a0`;
+        await assert.rejects(h.controller.stop(command, { expectedThreadId: threadId, expectedTurnId: turnId }), /did not answer before stop timeout/);
+        assert.equal(h.events.length, 0); assert.equal(h.flushes, 0);
+        // The late answer arrives, and the turn ends, after the stop gave up.
+        await new Promise(resolve => setTimeout(resolve, 80));
+        if (options.interruptError) continue;
+        const receipt = await h.controller.stop(command, { expectedThreadId: threadId, expectedTurnId: turnId });
+        assert.equal(receipt.threadStatus, 'idle'); assert.equal(receipt.turn.status, 'interrupted'); assert.equal(h.interrupts, 1);
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+      assert.deepEqual(unhandled, []);
+    } finally { process.off('unhandledRejection', note); }
   });
   await t.test('interrupt failure, missing terminal, failed turn and newer turn never yield a receipt', async () => {
     for (const options of [

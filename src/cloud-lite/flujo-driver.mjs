@@ -7,6 +7,7 @@ import https from 'node:https';
 import { join } from 'node:path';
 import { FlujoClient } from '../flujo-swarm/flujo-client.mjs';
 import { errorExcerpt } from './input-refusal.mjs';
+import { groupAlive } from './process-group.mjs';
 import { buildFactoryTeamSpecs, FACTORY_FLOW_NAMES } from '../flujo-swarm/template/factory-team.mjs';
 
 const invalid = message => Object.assign(new Error(message), { code: -32600 });
@@ -88,8 +89,7 @@ export class FlujoProgram extends EventEmitter {
     });
   }
 
-  signal(name) {
-    const child = this.child;
+  signal(name, child = this.child) {
     if (!child?.pid) return;
     if (process.platform === 'win32') { spawnSync('taskkill', ['/pid', String(child.pid), '/T', ...(name === 'SIGKILL' ? ['/F'] : [])], { stdio: 'ignore', windowsHide: true }); return; }
     // FLUJO leads its own process group, so the server and its tool processes stop with it.
@@ -105,9 +105,10 @@ export class FlujoProgram extends EventEmitter {
   end(child) {
     if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
     return new Promise(resolve => {
-      const timer = setTimeout(() => this.signal('SIGKILL'), this.stopGraceMs);
-      child.once('exit', () => { clearTimeout(timer); resolve(); });
-      this.signal('SIGTERM');
+      const timer = setTimeout(() => this.signal('SIGKILL', child), this.stopGraceMs);
+      // Tool processes that ignore SIGTERM outlive FLUJO itself: their group still gets SIGKILL after the grace time.
+      child.once('exit', () => { if (!groupAlive(child.pid)) clearTimeout(timer); resolve(); });
+      this.signal('SIGTERM', child);
     });
   }
 }

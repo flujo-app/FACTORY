@@ -380,7 +380,7 @@ export async function runCloudLiteMachine(config) {
   rootTrace.record('machine.ready', { machine, node: process.version, [programName]: await program.version({ run, rpc }), configuration: { cpuKind: plan.cpuKind, cpus: plan.cpus, memoryMb: plan.memoryMb, diskGb: plan.diskGb }, agents: bootstrap.agents.map(x => ({ id: x.id, role: x.role })) });
   const proxy = fileURLToPath(new URL('../../bin/factory-cloud-mcp.mjs', import.meta.url));
   // Each agent's thread settings, kept so a refused thread can be replaced with the same ones.
-  const setups = new Map(); const replacing = new Set(); const lastReplaced = new Map();
+  const setups = new Map(); const replacing = new Set(); const lastReplaced = new Map(); const bootRetries = new Set();
   const startParams = setup => ({ model: setup.agent.role === 'orchestrator' ? plan.model : plan.subagentModel, cwd: setup.directory, approvalPolicy: 'never', sandbox: setup.sandbox, config: setup.configOverride,
     developerInstructions: setup.instructions, serviceName: `factory.${plan.runId}.${setup.agent.id}`, historyMode: 'legacy', ...program.sessionFields?.(setup.agent) });
   const enrol = async (agent, threadId) => {
@@ -412,10 +412,20 @@ export async function runCloudLiteMachine(config) {
     const workflowNote = plan.workflow ? `\nYour team has exactly one independent reviewer: ${machine}-a${plan.agentsPerMachine-1}. Other workers produce deliverables. Orchestrators use factory_assign to retain the original goal/acceptance as a parent task and delegate child tasks; the SDK selects your reviewer. Choose task-appropriate executable gates or explicitly explain a review-only policy when objective checks do not apply. The orchestrator integrates accepted child outputs and submits the parent deliverable. Use factory_submit_workspace with selected relative paths, a stable submissionId and a summary; the SDK freezes files, transfers chunks and renews the claim. No Git metadata is required. Reviewers inspect the frozen packet and artifacts, then use factory_review; never edit the candidate or approve their own work. Semantic review, executable checks and delivery permission are separate. Revise rejected candidates. Continue useful unblocked work while checks are unavailable. Read your inbox/next actions and finish idle turns; the SDK wakes you on relevant events.\n` : '';
     const input = note + workflowNote + (agent.role === 'orchestrator' ? plan.goal : `Work under ${rootId} toward this goal. Check inbox and shared ownership first:\n${plan.goal}`);
     if(plan.workflow){
-      states.set(threadId,{status:'completed',completed:Date.now(),inboxVersion:0,workflowVersion:0});
+      const state={status:'completed',completed:Date.now(),inboxVersion:0,workflowVersion:0};
+      states.set(threadId,state);
       // Recovery is a new wake after the last turn, not a repeat of the first one, which was delivered already.
       const wakes=workflowWakes.get(threadId);
-      const wake=await wakes.wake({trigger:recovering?`recover:${wakes.intent?.turnId??turns.get(threadId)??'none'}`:'initial',input,initial:!recovering});
+      let wake;
+      try{wake=await wakes.wake({trigger:recovering?`recover:${wakes.intent?.turnId??turns.get(threadId)??'none'}`:'initial',input,initial:!recovering});}
+      catch(error){
+        // As a start that failed: the thread is failed with a back-off, and the monitor loop wakes it again.
+        if(states.get(threadId)===state){
+          const failures=(transientFailures.get(threadId)??0)+1,now=Date.now();transientFailures.set(threadId,failures);
+          states.set(threadId,{...state,status:'failed',completed:now,failures,retryAfter:transientRetryAfter(failures,now)});
+        }
+        throw error;
+      }
       if(wake.status!=='delivered')traces.get(agent.id).record('workflow.wake.pending',{threadId,status:wake.status});
     }else await startTurn(threadId, input, { inboxVersion: 0 });
   };
@@ -472,19 +482,43 @@ export async function runCloudLiteMachine(config) {
     const jobBoard = `You are ${agent.id}, ${agent.role}, on machine ${machine}. Your orchestrator is ${rootId}. Team: ${bootstrap.agents.map(x => x.id).join(', ')}.\nUse FACTORY identity/status/claim/message/inbox/checkpoint tools. Claim a stable task:<name> before work (issue:/pr: are available for repository work). One team owns each item. Orchestrators coordinate across teams; workers communicate within their team.`;
     const instructions = `${jobBoard}\n` + (slot?.instructions ?? plan.agentInstructions ?? `${agent.role === 'orchestrator' ? 'Actively decompose and complete the original goal. Delegate useful work, resolve dependencies, and integrate the outputs into one coherent final deliverable. Keep unmet acceptance requirements open.' : 'Produce or independently review your assigned deliverable and report evidence and remaining requirements.'}\nRetain native tools. Respect task-specific instructions and validation/publication policy. Work can be research, analysis, documents, data, operations or software; do not invent a repository or software checks for unrelated tasks. Save deliverables under your workspace or /data/results. Record progress and evidence. Credentials must never enter deliverables, messages or traces.\nThe original user goal follows unchanged.`);
     const setup = { agent, directory, sessionFile, sandbox, configOverride, instructions }; setups.set(agent.id, setup);
-    let result; let recovering = existsSync(sessionFile); let unavailable;
-    if (recovering) {
-      const retained = JSON.parse(readFileSync(sessionFile));
-      // A thread that cannot be resumed (no history, or no answer in time) costs only this agent its old thread.
-      ({ result, unavailable } = await resumeRetainedThread({ rpc, sessionFile, record: (kind, body) => traces.get(agent.id).record(kind, body),
-        params: { threadId: retained.threadId, cwd: directory, config: configOverride, approvalPolicy: 'never', sandbox,
-          // A driver without a long-lived native session needs these again after a restart.
-          ...(program.resumeNeedsSettings ? { model: agent.role === 'orchestrator' ? plan.model : plan.subagentModel, developerInstructions: instructions } : {}), ...program.sessionFields?.(agent) } }));
-      if (unavailable) recovering = false;
+    await bootAgent(setup, {});
+  }
+  /**
+   * Gives one agent its thread at boot, enrols it and starts its first turn. `progress` keeps the steps already done. A step
+   * that fails (the worker program refuses or does not answer, the board cannot be reached) costs only this agent a wait: it
+   * is tried again from that step after the back-off of a failed turn, and the machine's other agents go on. Uncaught, such
+   * an error ended the runtime, with every agent on the machine and, on m0, the board.
+   */
+  async function bootAgent(setup, progress) {
+    try { await bootSteps(setup, progress); }
+    catch (error) {
+      if (stopping || evidenceSealing) return;
+      const failures = progress.failures = (progress.failures ?? 0) + 1, waitMs = transientRetryAfter(failures, 0);
+      traces.get(setup.agent.id).record('agent.start_pending', { message: error.message, failures, waitMs });
+      const retry = setTimeout(() => { bootRetries.delete(retry); if (!stopping && !evidenceSealing) void bootAgent(setup, progress); }, waitMs);
+      bootRetries.add(retry);
     }
-    if (!result) result = await startAgentThread({ rpc, sessionFile, agentId: agent.id, params: startParams(setup) });
+  }
+  async function bootSteps(setup, progress) {
+    const { agent, directory, sessionFile, sandbox, configOverride, instructions } = setup;
+    if (!progress.result) {
+      progress.recovering ??= existsSync(sessionFile);
+      if (progress.recovering) {
+        const retained = JSON.parse(readFileSync(sessionFile));
+        // A thread that cannot be resumed (no history, or no answer in time) costs only this agent its old thread.
+        const resumed = await resumeRetainedThread({ rpc, sessionFile, record: (kind, body) => traces.get(agent.id).record(kind, body),
+          params: { threadId: retained.threadId, cwd: directory, config: configOverride, approvalPolicy: 'never', sandbox,
+            // A driver without a long-lived native session needs these again after a restart.
+            ...(program.resumeNeedsSettings ? { model: agent.role === 'orchestrator' ? plan.model : plan.subagentModel, developerInstructions: instructions } : {}), ...program.sessionFields?.(agent) } });
+        if (resumed.unavailable) { progress.unavailable = resumed.unavailable; progress.recovering = false; }
+        else progress.result = resumed.result;
+      }
+      progress.result ??= await startAgentThread({ rpc, sessionFile, agentId: agent.id, params: startParams(setup) });
+    }
+    const { result, recovering, unavailable } = progress;
     const threadId = result.thread.id;
-    await enrol(agent, threadId);
+    if (!progress.enrolled) { await enrol(agent, threadId); progress.enrolled = true; }
     // Recovery observes existing live work; it never replays a retained running turn.
     const current = recovering ? await rpc.request('thread/read', { threadId, includeTurns: result.thread?.status?.type === 'active' }) : null;
     const observedThreadStatus = current?.thread?.status?.type ?? result.thread?.status?.type;
@@ -517,7 +551,9 @@ export async function runCloudLiteMachine(config) {
     // Operator-supervised agents start idle; every turn comes from a durable operator message.
     if (!operatorSupervised && current?.thread.status?.type !== 'active') {
       const recoveryNote = unavailable ? `The prior prepared session ${unavailable.threadId} ${unavailable.cause === 'resume_timeout' ? 'could not be resumed in time, so you continue on a fresh thread' : 'has no persisted rollout'}. Reconcile your existing FACTORY claims, inbox, checkout and GitHub state before continuing; do not replay previous delivery operations.\n` : '';
-      await firstTurn(agent, threadId, { recovering, note: recoveryNote });
+      // A first turn that fails leaves the thread failed with a back-off: the monitor loop tries it again, as any start it makes.
+      try { await firstTurn(agent, threadId, { recovering, note: recoveryNote }); }
+      catch (error) { rootTrace.record('continuation.failed', { threadId, message: error.message }); }
     }
   }
   let monitoringBusy = false;
@@ -655,7 +691,7 @@ export async function runCloudLiteMachine(config) {
     finally { monitoringBusy = false; }
   }, plan.monitorIntervalMs ?? 15000);
   function stop() { return stopPromise ??= (async () => {
-    stopping = true; clearInterval(timer); clearInterval(monitoring);
+    stopping = true; clearInterval(timer); clearInterval(monitoring); for (const retry of bootRetries) clearTimeout(retry);
     for (const threadId of threadAgents.keys()) { try { const turnId = turns.get(threadId); if (turnId) await rpc.request('turn/interrupt', { threadId, turnId }, 10000); } catch { /* Retained native state remains authoritative. */ } }
     for (const trace of traces.values()) { try { await trace.flush(); } catch { /* Durable outboxes are retained on the volume. */ } }
     rpc.close(); await coordinator?.close();
