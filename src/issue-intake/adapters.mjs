@@ -65,30 +65,39 @@ export function githubCli({ repo, run = (args, options) => runCommand('gh', args
     closeIssue: (number, comment) => run(['issue', 'close', String(number), '-R', repo, '--reason', 'completed', ...(comment ? ['--comment', comment] : [])]),
     setStatus: (sha, state, description) => run(['api', `repos/${repo}/statuses/${sha}`, '-f', `state=${state}`, '-f', `context=${statusContext}`, '-f', `description=${String(description).slice(0, 139)}`]),
     /**
-     * GitHub Actions on a commit: wait while one runs (or while expected runs have not registered yet, or GitHub did not
-     * list every run and job); a failed job that ran steps fails it.
+     * GitHub Actions on a commit (FACTORY#168). Wait while a run is not finished, while expected runs have not
+     * registered yet, while no run is there at all, or when GitHub did not list every run. A finished run counts only
+     * when it succeeded (or was skipped or neutral): a failure, a startup failure (a broken or refused workflow file), a
+     * run that needs approval, a cancelled or timed-out run, all block the merge, whatever its jobs did. A run spending
+     * limits stopped ends `failure` with jobs that ran no steps, and blocks it too. Of several runs of one workflow and
+     * event on the commit (a re-run, a superseded run) the newest counts. `ciWorkflows: []` says the repository has no
+     * GitHub CI to wait for (the app's own `ci` adapter checks it).
      */
     async checks(sha, { openedAt, now = Date.now(), minWaitMs = 30000 } = {}) {
+      if (Array.isArray(ciWorkflows) && !ciWorkflows.length) return { ok: true };
       const listed = await everyPage(`repos/${repo}/actions/runs?head_sha=${sha}`, 'workflow_runs');
       if (!listed) return { ok: false, wait: true, reason: 'GitHub did not list every CI run of the commit.' };
-      const runs = listed.filter(r => !ciWorkflows || ciWorkflows.includes(r.name));
-      if (!runs.length) {
-        if (Array.isArray(ciWorkflows) && ciWorkflows.length) return { ok: false, wait: true };
-        const opened = openedAt ? Date.parse(openedAt) : NaN;
-        if (Number.isFinite(opened) && minWaitMs > 0 && now - opened < minWaitMs) return { ok: false, wait: true };
-        return { ok: true };
+      const newest = new Map();
+      for (const r of listed.filter(r => !ciWorkflows || ciWorkflows.includes(r.name))) {
+        const key = `${r.workflow_id ?? r.path ?? r.name}\n${r.event ?? ''}`, seen = newest.get(key);
+        if (!seen || (r.run_number ?? 0) > (seen.run_number ?? 0) || ((r.run_number ?? 0) === (seen.run_number ?? 0) && (r.id ?? 0) > (seen.id ?? 0))) newest.set(key, r);
       }
-      if (Array.isArray(ciWorkflows) && ciWorkflows.length) {
+      const runs = [...newest.values()];
+      if (!runs.length) {
+        const opened = openedAt ? Date.parse(openedAt) : NaN;
+        if (ciWorkflows || (Number.isFinite(opened) && minWaitMs > 0 && now - opened < minWaitMs)) return { ok: false, wait: true };
+        return { ok: false, wait: true, reason: 'no GitHub CI run started for the commit; with no GitHub Actions in the repository, set ciWorkflows: []' };
+      }
+      if (ciWorkflows) {
         const seen = new Set(runs.map(r => r.name));
         if (ciWorkflows.some(name => !seen.has(name))) return { ok: false, wait: true };
       }
       for (const r of runs) {
+        if (r.status === 'action_required') return { ok: false, reason: `GitHub CI did not pass (action_required): ${r.html_url}` };
         if (r.status !== 'completed') return { ok: false, wait: true };
-        if (['success', 'skipped', 'neutral'].includes(r.conclusion)) continue;
-        const jobs = await everyPage(`repos/${repo}/actions/runs/${r.id}/jobs`, 'jobs');
-        if (!jobs) return { ok: false, wait: true, reason: `GitHub did not list every job of ${r.html_url}.` };
-        if (jobs.some(j => ['failure', 'timed_out', 'cancelled'].includes(j.conclusion) && (j.steps ?? []).length)) return { ok: false, reason: `GitHub CI failed: ${r.html_url}` };
       }
+      const failed = runs.find(r => !['success', 'skipped', 'neutral'].includes(r.conclusion));
+      if (failed) return { ok: false, reason: `GitHub CI did not pass (${failed.conclusion ?? 'no conclusion'}): ${failed.html_url}` };
       return { ok: true };
     },
   };
@@ -130,7 +139,7 @@ export function gitWorkspace({ clone, workRoot, remote = 'origin', base = 'main'
   return {
     base,
     async stage({ branch, patch, patchBytes, isHandIn }) {
-      const name = branch.replace(/[^a-z0-9-]/gi, '-');
+      const name = branch.replace(/[^a-z0-9.-]/gi, '-');
       const work = join(workRoot, name), patchFile = join(workRoot, `${name}.patch`);
       mkdirSync(workRoot, { recursive: true });
       rmSync(work, { recursive: true, force: true });

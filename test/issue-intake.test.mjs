@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, utimesSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  createIssueIntake, pieceOfBranch, taskIdFor, duplicatePrs, claimsOf, coveredPieces, issueRecords, needsVerify, peerBlocks,
+  createIssueIntake, pieceOfBranch, plainBranchKeys, taskIdFor, retryTaskIdFor, branchFor, DEFAULT_HELD_PATHS, duplicatePrs, claimsOf, coveredPieces, issueRecords, needsVerify, peerBlocks,
   buildTakenAgain, closesIssue, issuePieces, nextTeam, handInMatcher, gitWorkspace, fileClaims, fileStateStore, memoryStateStore,
   teamsOf, itemDetails, githubCli, fleetBoard,
 } from '../src/issue-intake/index.mjs';
@@ -76,15 +76,53 @@ function rig({ issues, settings = {}, teams = 2, store } = {}) {
 /* ---------------- naming and one PR per piece ---------------- */
 test('a branch names its piece, whatever tries it took, and only under this fleet\'s prefixes', () => {
   assert.equal(pieceOfBranch('swarm/velita-201', naming), '201');
-  assert.equal(pieceOfBranch('swarm/velita-201-a2', naming), '201');
-  assert.equal(pieceOfBranch('swarm/velita-101-security-release-tags-undeployed-commit-a2-r2-r2', naming), '101:security-release-tags-undeployed-commit');
-  assert.equal(pieceOfBranch('swarm/velita-37-gold-a3-r2', naming), '37:verify');
+  assert.equal(pieceOfBranch('swarm/velita-201.a2', naming), '201');
+  assert.equal(pieceOfBranch('swarm/velita-101-security-release-tags-undeployed-commit.a2.r2.r2', naming), '101:security-release-tags-undeployed-commit');
+  assert.equal(pieceOfBranch('swarm/velita-37-gold.a3.r2', naming), '37:verify');
   assert.equal(pieceOfBranch('swarm/greenswarm-37', naming), null);
   assert.equal(pieceOfBranch('fix/release-tags', naming), null);
   assert.equal(pieceOfBranch(undefined, naming), null);
+  assert.equal(pieceOfBranch('swarm/velita-201.x', naming), null, 'a dot is no part of a piece name');
   const piece = { issue: 101, item: 'security-release-tags-undeployed-commit', attempt: 3 };
-  assert.equal(pieceOfBranch(`swarm/${taskIdFor('velita-', piece)}-r2`, naming), '101:security-release-tags-undeployed-commit');
+  assert.equal(taskIdFor('velita-', piece), 'velita-101-security-release-tags-undeployed-commit.a3');
+  assert.equal(retryTaskIdFor(taskIdFor('velita-', piece), 2), 'velita-101-security-release-tags-undeployed-commit.a3.r2');
+  assert.equal(pieceOfBranch(`swarm/${retryTaskIdFor(taskIdFor('velita-', piece), 2)}`, naming), '101:security-release-tags-undeployed-commit');
   assert.equal(pieceOfBranch(`swarm/${taskIdFor('velita-', { issue: 37, kind: 'verify', attempt: 2 })}`, naming), '37:verify');
+});
+
+test('checklist ids that end like a try (a1, a2, fix-r2) stay apart from each other and from fix (FACTORY#168)', () => {
+  const body = ['- [ ] **high** · one (`a1`)', '- [ ] **high** · two (`a2`)', '- [ ] **low** · three (`fix`)', '- [ ] **low** · four (`fix-r2`)'].join('\n');
+  const { open } = issuePieces({ number: 40, title: 'Review', body });
+  const keys = open.map(p => p.key);
+  assert.deepEqual(keys, ['40:a1', '40:a2', '40:fix', '40:fix-r2']);
+  // Every try of every item maps back to its own item, whatever is known.
+  const known = new Set(keys);
+  for (const p of open) {
+    for (const attempt of [1, 2, 3]) {
+      const taskId = taskIdFor('velita-', { ...p, attempt });
+      for (const id of [taskId, retryTaskIdFor(taskId, 2)]) {
+        assert.equal(pieceOfBranch(branchFor('swarm/', id), naming), p.key, id);
+        assert.equal(pieceOfBranch(branchFor('swarm/', id), { ...naming, known }), p.key, id);
+      }
+    }
+  }
+  // One open PR per item: none of them is a duplicate of another.
+  const prs = open.map((p, i) => ({ number: 300 + i, key: pieceOfBranch(branchFor('swarm/', taskIdFor('velita-', p)), naming) }));
+  assert.deepEqual(duplicatePrs(prs), []);
+});
+
+test('branches named before FACTORY#168 (-aN, -rN) are still read, using the pieces that are known', () => {
+  const known = new Set(['201', '101:security-release-tags-undeployed-commit', '37:verify', '40:a1', '40:fix', '40:fix-r2']);
+  const old = { ...naming, known };
+  assert.equal(pieceOfBranch('swarm/velita-201-a2', old), '201');
+  assert.equal(pieceOfBranch('swarm/velita-101-security-release-tags-undeployed-commit-a2-r2-r2', old), '101:security-release-tags-undeployed-commit');
+  assert.equal(pieceOfBranch('swarm/velita-37-gold-a3-r2', old), '37:verify');
+  assert.equal(pieceOfBranch('swarm/velita-40-a1', old), '40:a1', 'a known item keeps its name');
+  assert.equal(pieceOfBranch('swarm/velita-40-fix-r2', old), '40:fix-r2');
+  assert.equal(pieceOfBranch('swarm/velita-40-fix-a2', old), '40:fix', 'the try of a known item');
+  // Without knowing the piece, a dash suffix is part of the name: two PRs are never taken for one.
+  assert.equal(pieceOfBranch('swarm/velita-201-a2', naming), '201:a2');
+  assert.deepEqual([...plainBranchKeys(['swarm/velita-201', 'swarm/velita-40-a1', 'swarm/velita-5.a2', 'other/x'], naming)], ['201', '5']);
 });
 
 test('of two open PRs for one piece the newer closes and the oldest stays (the 13 Dec pairs)', () => {
@@ -265,11 +303,11 @@ test('a piece its reviewer rejected twice goes to a fresh team, and after maxTea
   await tick();
   const second = intake.records['9'];
   assert.equal(second.status, 'assigned');
-  assert.equal(second.taskId, 'velita-9-a2');
+  assert.equal(second.taskId, 'velita-9.a2');
   assert.notEqual(second.team, first.team);
   assert.ok(board.paused.includes('velita-9'));
-  board.rejectionsOf.set('velita-9-a2', 2);
-  board.tasks.get('velita-9-a2').status = 'revision_required';
+  board.rejectionsOf.set('velita-9.a2', 2);
+  board.tasks.get('velita-9.a2').status = 'revision_required';
   await tick();
   await tick();
   assert.equal(intake.records['9'].status, 'handed-back');
@@ -277,7 +315,7 @@ test('a piece its reviewer rejected twice goes to a fresh team, and after maxTea
   assert.ok(github.comments.some(([, body]) => /2 team\(s\) could not finish it/.test(body)));
 });
 
-test('failed merge checks send the piece back as -r2, then to a fresh team', async () => {
+test('failed merge checks send the piece back as .r2, then to a fresh team', async () => {
   const { intake, board, github, tick } = rig({ issues: [{ number: 11, title: 'Glide', body: 'x' }], settings: { maxTeams: 2 } });
   await tick();
   board.accept('velita-11', { 'SWARM.patch': patchOf('src/g.mjs', 'test/g.test.mjs') });
@@ -285,13 +323,13 @@ test('failed merge checks send the piece back as -r2, then to a fresh team', asy
   github.checksResult = { ok: false, reason: 'GitHub CI failed: run 1' };
   await tick();
   const record = intake.records['11'];
-  assert.equal(record.taskId, 'velita-11-r2');
+  assert.equal(record.taskId, 'velita-11.r2');
   assert.equal(record.pr, null);
   assert.deepEqual(record.previousPrs, [100]);
   assert.equal(github.prs.get(100).state, 'CLOSED');
-  board.accept('velita-11-r2', { 'SWARM.patch': patchOf('src/g.mjs', 'test/g.test.mjs') });
+  board.accept('velita-11.r2', { 'SWARM.patch': patchOf('src/g.mjs', 'test/g.test.mjs') });
   await tick();
-  assert.equal(github.prs.get(intake.records['11'].pr).branch, 'swarm/velita-11-r2');
+  assert.equal(github.prs.get(intake.records['11'].pr).branch, 'swarm/velita-11.r2');
   await tick();
   assert.equal(intake.records['11'].status, 'requeued');
 });
@@ -302,7 +340,7 @@ test('a change without tests or one too large is not opened as a PR', async () =
   board.accept('velita-12', { 'SWARM.patch': patchOf('src/only.mjs') });
   await tick();
   assert.equal(github.prs.size, 0);
-  assert.equal(intake.records['12'].taskId, 'velita-12-r2');
+  assert.equal(intake.records['12'].taskId, 'velita-12.r2');
   assert.match(intake.records['12'].lastFailure, /no tests/);
 });
 
@@ -315,7 +353,7 @@ test('an issue that loses its label while it is built is dropped and paused on t
   assert.ok(board.paused.includes('velita-13'));
   github.issues.get(13).labels = ['swarm'];
   await tick();
-  assert.equal(intake.records['13'].taskId, 'velita-13-a2');
+  assert.equal(intake.records['13'].taskId, 'velita-13.a2');
 });
 
 test('a duplicate PR is closed and the piece it covers is not built again', async () => {
@@ -484,7 +522,7 @@ test('cancel-task: the piece stops, waits for a person, and its label coming bac
   assert.ok(github.issues.get(21).labels.includes('swarm'));
   await tick();
   const again = intake.records['21'];
-  assert.deepEqual([again.status, again.taskId], ['assigned', 'velita-21-a2']);
+  assert.deepEqual([again.status, again.taskId], ['assigned', 'velita-21.a2']);
   assert.notEqual(again.team, first);
 });
 
@@ -500,7 +538,7 @@ test('retry-task closes an open PR of the piece and starts a new try; finished p
   assert.equal(github.prs.get(pr).state, 'CLOSED');
   assert.deepEqual([intake.records['22'].status, intake.records['22'].pr, intake.records['22'].previousPrs], ['requeued', null, [pr]]);
   await tick();
-  assert.equal(intake.records['22'].taskId, 'velita-22-a2');
+  assert.equal(intake.records['22'].taskId, 'velita-22.a2');
   assert.ok(board.paused.includes('velita-22'), 'the old board task is paused');
   // A busy intake (in its round) refuses for now; the operator tries again next round.
   intake.busy = true;
@@ -526,11 +564,91 @@ test('githubCli.checks waits when ciWorkflows are expected or the PR is inside t
   assert.deepEqual(await ghPlain.checks('abc123', { openedAt, now: tEarly, minWaitMs: 30_000 }), { ok: false, wait: true });
   // Even after the grace window, if ciWorkflows is configured and none have appeared, keep waiting.
   assert.deepEqual(await ghWithWorkflows.checks('abc123', { openedAt, now: tLate, minWaitMs: 30_000 }), { ok: false, wait: true });
-  // Without ciWorkflows, once the grace window has elapsed with zero runs, no CI is configured -> ok: true.
-  assert.deepEqual(await ghPlain.checks('abc123', { openedAt, now: tLate, minWaitMs: 30_000 }), { ok: true });
+  // Without ciWorkflows, no run at all after the grace window is still no green (FACTORY#168): it waits, with a reason
+  // a person is told once the checks stay silent.
+  const none = await ghPlain.checks('abc123', { openedAt, now: tLate, minWaitMs: 30_000 });
+  assert.deepEqual([none.ok, none.wait], [false, true]);
+  assert.match(none.reason, /no GitHub CI run started.*ciWorkflows: \[\]/);
+  assert.deepEqual([(await ghPlain.checks('abc123')).ok, (await ghPlain.checks('abc123')).wait], [false, true], 'without openedAt too');
+  // A repository without GitHub Actions says so with ciWorkflows: [] (its app's own ci adapter checks it).
+  assert.deepEqual(await githubCli({ repo: 'example/app', ciWorkflows: [], run: async () => { throw new Error('not asked'); } }).checks('abc123'), { ok: true });
   // When the expected CI workflow appears and succeeds -> ok: true.
   runs = [{ name: 'CI', status: 'completed', conclusion: 'success', html_url: 'https://github.test/run/1' }];
   assert.deepEqual(await ghWithWorkflows.checks('abc123', { openedAt, now: tEarly, minWaitMs: 30_000 }), { ok: true });
+});
+
+test('githubCli.checks: every finished run that did not succeed blocks the merge, with or without jobs and steps (FACTORY#168)', async () => {
+  let runs = [], jobs = [];
+  const gh = githubCli({ repo: 'o/r', run: async args => JSON.stringify(String(args[1]).includes('/jobs') ? { total_count: jobs.length, jobs } : { total_count: runs.length, workflow_runs: runs }) });
+  const run = (conclusion, extra = {}) => ({ id: 1, workflow_id: 7, run_number: 1, event: 'pull_request', name: 'CI', status: 'completed', conclusion, html_url: 'https://github.test/run/1', ...extra });
+  // A spending limit: the run fails and its jobs end failed without a single step.
+  runs = [run('failure')]; jobs = [{ conclusion: 'failure', steps: [] }];
+  assert.deepEqual(await gh.checks('abc'), { ok: false, reason: 'GitHub CI did not pass (failure): https://github.test/run/1' });
+  jobs = [];
+  assert.equal((await gh.checks('abc')).ok, false, 'a failed run with no jobs at all');
+  // A workflow file that is broken or not allowed: startup_failure, no jobs.
+  runs = [run('startup_failure')];
+  assert.deepEqual(await gh.checks('abc'), { ok: false, reason: 'GitHub CI did not pass (startup_failure): https://github.test/run/1' });
+  for (const conclusion of ['action_required', 'cancelled', 'timed_out', 'stale', null]) {
+    runs = [run(conclusion)];
+    const answer = await gh.checks('abc');
+    assert.deepEqual([answer.ok, answer.wait], [false, undefined], String(conclusion));
+  }
+  runs = [run(null, { status: 'action_required' })];
+  assert.deepEqual([(await gh.checks('abc')).ok, (await gh.checks('abc')).wait], [false, undefined], 'a run waiting for approval');
+  // One red workflow among green ones blocks; skipped and neutral runs do not.
+  runs = [run('success'), run('skipped', { workflow_id: 8, id: 2 }), run('neutral', { workflow_id: 9, id: 3 })];
+  assert.deepEqual(await gh.checks('abc'), { ok: true });
+  runs.push(run('failure', { workflow_id: 10, id: 4, html_url: 'red' }));
+  assert.equal((await gh.checks('abc')).reason, 'GitHub CI did not pass (failure): red');
+  // A run still going means wait.
+  runs = [run('success'), run(null, { workflow_id: 8, id: 2, status: 'in_progress' })];
+  assert.deepEqual(await gh.checks('abc'), { ok: false, wait: true });
+  // Of several runs of one workflow and event on the commit, the newest counts: a cancelled run a newer one replaced
+  // does not block, and a red newest run is not hidden by an older green one.
+  runs = [run('cancelled'), run('success', { id: 2, run_number: 2 })];
+  assert.deepEqual(await gh.checks('abc'), { ok: true });
+  runs = [run('success'), run('failure', { id: 2, run_number: 2, html_url: 'newest' })];
+  assert.equal((await gh.checks('abc')).reason, 'GitHub CI did not pass (failure): newest');
+  runs = [run('success'), run('failure', { id: 2, event: 'push', html_url: 'push' })];
+  assert.equal((await gh.checks('abc')).reason, 'GitHub CI did not pass (failure): push', 'another event is another run');
+});
+
+test('a PR whose GitHub CI never really ran is not merged, even with adminMerge (FACTORY#168)', async () => {
+  for (const [conclusion, jobs] of [['failure', [{ conclusion: 'failure', steps: [] }]], ['startup_failure', []]]) {
+    const runs = [{ id: 1, workflow_id: 7, run_number: 1, event: 'pull_request', name: 'CI', status: 'completed', conclusion, html_url: 'https://github.test/run/1' }];
+    const merges = [];
+    const real = githubCli({ repo: 'o/r', adminMerge: true, run: async args => {
+      if (args[0] === 'pr' && args[1] === 'merge') { merges.push(args); return ''; }
+      return JSON.stringify(String(args[1]).includes('/jobs') ? { total_count: jobs.length, jobs } : { total_count: runs.length, workflow_runs: runs });
+    } });
+    const { intake, board, github, tick } = rig({ issues: [{ number: 30, title: 'T30', body: 'x' }] });
+    github.checks = real.checks;
+    await tick();
+    board.accept('velita-30', { 'SWARM.patch': patchOf('src/a.mjs', 'test/a.test.mjs') });
+    await tick(); await tick(); await tick();
+    assert.deepEqual(merges, [], conclusion);
+    assert.notEqual(intake.records['30'].status, 'merged', conclusion);
+    assert.equal(github.prs.get(100).state, 'CLOSED', `${conclusion}: the PR closes and the piece goes back`);
+    assert.equal(intake.records['30'].taskId, 'velita-30.r2');
+  }
+});
+
+test('workflow files are held for a person by default, and the default can be replaced (FACTORY#168)', async () => {
+  assert.deepEqual([...DEFAULT_HELD_PATHS], ['^\\.github/workflows/']);
+  const { intake, board, github, tick } = rig({ issues: [{ number: 31, title: 'T31', body: 'x' }] });
+  await tick();
+  board.accept('velita-31', { 'SWARM.patch': patchOf('.github/workflows/ci.yml', 'test/a.test.mjs') });
+  await tick(); await tick();
+  assert.equal(intake.records['31'].status, 'held');
+  assert.deepEqual(intake.records['31'].hold, ['.github/workflows/ci.yml']);
+  assert.equal(github.prs.get(100).state, 'OPEN');
+  assert.equal(github.prs.get(100).draft, true);
+  const other = rig({ issues: [{ number: 32, title: 'T32', body: 'x' }], settings: { heldPaths: [] } });
+  await other.tick();
+  other.board.accept('velita-32', { 'SWARM.patch': patchOf('.github/workflows/ci.yml', 'test/a.test.mjs') });
+  await other.tick(); await other.tick();
+  assert.equal(other.intake.records['32'].status, 'merged', 'an app that sets heldPaths: [] chose that');
 });
 
 /* ---------------- when GitHub, the board or this process fails half way ---------------- */
@@ -562,22 +680,20 @@ test('a PR from a fork never counts as a piece\'s PR, whatever its branch is cal
   assert.equal(intake.records['6'].status, 'dropped');
 });
 
-test('githubCli.checks reads every page of runs and jobs; a page it cannot read means wait, never green', async () => {
+test('githubCli.checks reads every page of runs; a page it cannot read means wait, never green', async () => {
   const page = (url, all, field) => { const size = Number(url.searchParams.get('per_page') ?? 30), n = Number(url.searchParams.get('page') ?? 1); return { total_count: all.length, [field]: all.slice((n - 1) * size, n * size) }; };
-  const runsOf = red => Array.from({ length: 130 }, (_, i) => ({ id: i + 1, name: 'CI', status: 'completed', conclusion: i === red ? 'failure' : 'success', html_url: `run ${i + 1}` }));
-  const jobs = Array.from({ length: 140 }, (_, i) => ({ conclusion: i === 135 ? 'failure' : 'success', steps: [{}] }));
+  // 130 workflows on one commit, each with its own run.
+  const runsOf = red => Array.from({ length: 130 }, (_, i) => ({ id: i + 1, workflow_id: i + 1, name: 'CI', status: 'completed', conclusion: i === red ? 'failure' : 'success', html_url: `run ${i + 1}` }));
   const github = (runs, { broken = () => false } = {}) => githubCli({ repo: 'o/r', run: async args => {
     const url = new URL(`https://api.test/${args[1]}`);
     if (broken(url)) throw new Error('HTTP 502');
-    return JSON.stringify(url.pathname.endsWith('/jobs') ? page(url, jobs, 'jobs') : page(url, runs, 'workflow_runs'));
+    return JSON.stringify(page(url, runs, 'workflow_runs'));
   } });
-  assert.deepEqual(await github(runsOf(0)).checks('abc'), { ok: false, reason: 'GitHub CI failed: run 1' }, 'job 136 failed');
+  assert.deepEqual(await github(runsOf(0)).checks('abc'), { ok: false, reason: 'GitHub CI did not pass (failure): run 1' });
   assert.equal((await github(runsOf(120)).checks('abc')).ok, false, 'run 121 failed');
-  const secondPage = part => url => url.pathname.endsWith(part) && url.searchParams.get('page') === '2';
-  for (const part of ['/jobs', '/runs']) {
-    const answer = await github(runsOf(0), { broken: secondPage(part) }).checks('abc');
-    assert.deepEqual([answer.ok, answer.wait], [false, true], part);
-  }
+  assert.deepEqual(await github(runsOf(-1)).checks('abc'), { ok: true });
+  const answer = await github(runsOf(-1), { broken: url => url.searchParams.get('page') === '2' }).checks('abc');
+  assert.deepEqual([answer.ok, answer.wait], [false, true]);
   // Fewer entries than GitHub says there are: not all of them were read.
   const short = await githubCli({ repo: 'o/r', run: async () => JSON.stringify({ total_count: 3, workflow_runs: [] }) }).checks('abc');
   assert.deepEqual([short.ok, short.wait], [false, true]);
@@ -656,12 +772,12 @@ test('a piece goes back only once its PR is really closed; until then the record
   await tick();
   assert.deepEqual([intake.records['5'].status, intake.records['5'].pr, github.prs.get(100).state], ['ci', 100, 'OPEN']);
   await tick();
-  assert.deepEqual([intake.records['5'].taskId, github.prs.get(100).state], ['velita-5-r2', 'CLOSED']);
+  assert.deepEqual([intake.records['5'].taskId, github.prs.get(100).state], ['velita-5.r2', 'CLOSED']);
   assert.equal(github.comments.filter(([n, body]) => n === 100 && /CI failed/.test(body)).length, 1);
   await tick();
   assert.equal(intake.records['5'].status, 'assigned', 'the new try is not taken for a duplicate');
   // GitHub closed it and only the answer was lost: that is closed.
-  board.accept('velita-5-r2', CHANGE); await tick(); await tick();
+  board.accept('velita-5.r2', CHANGE); await tick(); await tick();
   failOnce(github, 'closePr', 'timeout', { after: true });
   await tick();
   assert.equal(intake.records['5'].status, 'handed-back');
@@ -693,7 +809,7 @@ test('one piece the board refuses does not hold up the others; when its id is us
   assert.deepEqual(queue.map(piece => piece.key), ['1', '2']);
   assert.equal(intake.records['3'].status, 'assigned');
   await tick();
-  assert.deepEqual([intake.records['1'].taskId, intake.records['1'].status], ['velita-1-a2', 'assigned']);
+  assert.deepEqual([intake.records['1'].taskId, intake.records['1'].status], ['velita-1.a2', 'assigned']);
   assert.ok(board.paused.includes('velita-1'), 'the task nobody follows is paused');
   assert.equal(intake.records['2'], undefined, 'refused for another reason: asked again, not counted as assigned');
   // No connection: nothing else is tried this round.
@@ -771,7 +887,7 @@ test('pieces the board no longer knows (a new run) are handed out again after fi
   intake.save();
   for (let i = 0; i < 3; i++) await tick();
   assert.deepEqual(intake.state.toPause, []);
-  assert.deepEqual([intake.records['1'].taskId, intake.records['1'].status], ['velita-1-a2', 'assigned']);
+  assert.deepEqual([intake.records['1'].taskId, intake.records['1'].status], ['velita-1.a2', 'assigned']);
   assert.equal(board.tasks.size, 2, 'both places of the team are in use again');
 });
 
@@ -806,6 +922,41 @@ test('releaseTeam puts the open pieces of a stopped team back on the queue, with
   assert.deepEqual([intake.records[mine.key].status, intake.records[mine.key].roundTeams], ['requeued', []]);
   intake.teamsOf = observation => teamsOf(observation).filter(team => team.id !== 1);
   await tick();
-  assert.deepEqual([intake.records[mine.key].taskId, intake.records[mine.key].team], [`${mine.taskId}-a2`, 0]);
+  assert.deepEqual([intake.records[mine.key].taskId, intake.records[mine.key].team], [`${mine.taskId}.a2`, 0]);
   assert.ok(board.paused.includes(mine.taskId));
+});
+
+test('an app CI run that takes too long is stopped before the next one starts (FACTORY#168)', async () => {
+  const started = [], stopped = [];
+  const ci = { start: async () => { started.push(started.length + 1); return { what: 'tests', run: started.length }; }, poll: async () => ({ status: 'running' }),
+    cancel: async handle => { stopped.push(handle.run); } };
+  const { intake, board, tick, advance } = rig({ issues: [{ number: 33, title: 'T33', body: 'x' }], settings: { ci, ciTimeoutMinutes: 5 } });
+  await tick();
+  board.accept('velita-33', { 'SWARM.patch': patchOf('src/a.mjs', 'test/a.test.mjs') });
+  await tick(); await tick();
+  assert.deepEqual(started, [1]);
+  advance(6 * 60000);
+  await tick();
+  assert.deepEqual(stopped, [1], 'the old run is stopped');
+  await tick();
+  assert.deepEqual(started, [1, 2]);
+  assert.equal(intake.records['33'].ci.handle.run, 2);
+});
+
+test('a board task that could not be paused when its piece was handed back is paused later (FACTORY#168)', async () => {
+  const { intake, board, github, tick } = rig({ issues: [{ number: 34, title: 'T34', body: 'x' }] });
+  await tick();
+  github.checksResult = { ok: false, wait: true };
+  board.accept('velita-34', { 'SWARM.patch': patchOf('src/a.mjs', 'test/a.test.mjs') });
+  await tick();
+  const pr = intake.records['34'].pr;
+  github.prs.get(pr).state = 'CLOSED';
+  failOnce(board, 'pause', 'connect ECONNREFUSED');
+  await tick();
+  assert.equal(intake.records['34'].status, 'handed-back');
+  assert.ok(!board.paused.includes('velita-34'));
+  assert.deepEqual(intake.state.toPause, ['velita-34']);
+  await tick();
+  assert.ok(board.paused.includes('velita-34'), 'paused in the next round');
+  assert.deepEqual(intake.state.toPause, []);
 });

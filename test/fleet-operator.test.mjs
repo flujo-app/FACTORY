@@ -826,7 +826,7 @@ test('pieces a parked team left open after drainMinutes go to the other teams', 
   fleet.observe = observe;
   await round(); await round();
   const again = intake.records[orphan.key];
-  assert.deepEqual([again.taskId, again.status, again.roundTeams], [orphan.taskId + '-a2', 'assigned', []]);
+  assert.deepEqual([again.taskId, again.status, again.roundTeams], [orphan.taskId + '.a2', 'assigned', []]);
   assert.notEqual(again.team, 2);
   assert.ok(state.paused.includes(orphan.taskId));
   assert.ok(feedOf(fleet).some(line => line.type === 'operator.pieces_released' && line.machine === 'm2'));

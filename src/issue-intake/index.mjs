@@ -8,7 +8,7 @@ export { githubCli, fleetBoard, gitWorkspace, fileClaims, noClaims, fileStateSto
 export { DEFAULT_TEXTS, textsWith, problemText, itemDetails, comments } from './texts.mjs';
 export {
   ACTIVE, RELEASED, WAITING, DONE, ENDED, STATUSES, CHECKLIST_ITEM, DEFAULT_HAND_IN, DEFAULT_TEST_PATTERN, verifyKey, issueOfKey,
-  issuePieces, taskIdFor, branchFor, pieceOfBranch, ownsIssue, claimsOf, peerBlocks, issueRecords, relabelled, buildTakenAgain,
+  issuePieces, taskIdFor, retryTaskIdFor, TRY_SEPARATOR, DEFAULT_HELD_PATHS, branchFor, pieceOfBranch, plainBranchKeys, ownsIssue, claimsOf, peerBlocks, issueRecords, relabelled, buildTakenAgain,
   needsVerify, duplicatePrs, coveredPieces, issueFinished, closesIssue, triedTeams, goesToAnotherTeam, nextTeam, pickBuilder,
   pieceStatusOf, boardStuck, handInMatcher,
 } from './rules.mjs';

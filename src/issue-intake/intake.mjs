@@ -8,10 +8,10 @@
 // pure functions in rules.mjs.
 import { createHash } from 'node:crypto';
 import {
-  ACTIVE, ENDED, RELEASED, WAITING, DONE, ACCEPTED, verifyKey, issueOfKey, isVerifyKey, issuePieces, taskIdFor, branchFor,
-  pieceOfBranch, ownsIssue, claimsOf, peerBlocks, issueRecords, relabelled, buildTakenAgain, needsVerify, duplicatePrs,
+  ACTIVE, ENDED, RELEASED, WAITING, DONE, ACCEPTED, verifyKey, issueOfKey, isVerifyKey, issuePieces, taskIdFor, retryTaskIdFor, branchFor,
+  pieceOfBranch, plainBranchKeys, ownsIssue, claimsOf, peerBlocks, issueRecords, relabelled, buildTakenAgain, needsVerify, duplicatePrs,
   coveredPieces, issueFinished, closesIssue, triedTeams, goesToAnotherTeam, nextTeam, pickBuilder, pieceStatusOf,
-  boardStuck, handInMatcher, DEFAULT_TEST_PATTERN, matchesAny, CHECKLIST_ITEM,
+  boardStuck, handInMatcher, DEFAULT_TEST_PATTERN, DEFAULT_HELD_PATHS, matchesAny, CHECKLIST_ITEM,
 } from './rules.mjs';
 import { textsWith, problemText, acceptanceText, checklistFor, PART_HOW, comments } from './texts.mjs';
 import { noClaims, memoryStateStore } from './adapters.mjs';
@@ -28,7 +28,7 @@ const MISSING_ROUNDS = 5;
 export const INTAKE_DEFAULTS = Object.freeze({
   holdLabel: 'final-review', goldLabel: 'gold', base: 'main', branchPrefix: 'factory/', excludeIssues: [], shard: null,
   verify: false, direct: false, maxTeams: 1, maxRejections: 2, maxCiFailures: 2, maxChangedLines: 800,
-  requireTests: DEFAULT_TEST_PATTERN, heldPaths: [], handInFiles: undefined, tasksPerTeam: 4, issueLimit: 500,
+  requireTests: DEFAULT_TEST_PATTERN, heldPaths: DEFAULT_HELD_PATHS, handInFiles: undefined, tasksPerTeam: 4, issueLimit: 500,
   bigIssueChars: 0, parts: false, partDefaults: null, maxTaskMinutes: 0, maxIdleTurns: 0, priority: [],
   ciTimeoutMinutes: 90, ciGraceSeconds: 30, heldCheckMinutes: 10, itemPattern: CHECKLIST_ITEM, events: 100, archive: 300,
 });
@@ -135,8 +135,15 @@ export class IssueIntake {
   }
   /** Open PRs mapped to their pieces; duplicates closed (the oldest stays) and the pieces they cover dropped. */
   async onePrPerPiece(peers) {
+    // A branch of this fleet's own tries is known by name; any other is read from its name, with the pieces this
+    // fleet and the others hold for branches named before FACTORY#168.
+    const records = [...Object.values(this.state.tasks), ...(this.state.archive ?? [])];
+    const own = new Map();
+    for (const t of records) for (const b of [t.branch, t.opening?.branch, t.taskId && branchFor(this.cfg.branchPrefix, t.taskId)]) if (b && !own.has(b)) own.set(b, t.key);
+    const listed = await this.github.listOpenPrs();
     const naming = { branchPrefix: this.cfg.branchPrefix, taskPrefix: this.cfg.taskPrefix };
-    let open = (await this.github.listOpenPrs()).map(pr => ({ number: pr.number, branch: pr.branch, url: pr.url ?? null, key: pieceOfBranch(pr.branch, naming) })).filter(pr => pr.key);
+    naming.known = new Set([...records.map(t => t.key), ...peers.keys(), ...plainBranchKeys(listed.map(pr => pr.branch), naming)]);
+    let open = listed.map(pr => ({ number: pr.number, branch: pr.branch, url: pr.url ?? null, key: own.get(pr.branch) ?? pieceOfBranch(pr.branch, naming) })).filter(pr => pr.key);
     for (const dup of duplicatePrs(open)) {
       await this.github.closePr(dup.number, comments.duplicate(dup.keep, issueOfKey(dup.key)));
       open = open.filter(pr => pr.number !== dup.number);
@@ -494,7 +501,12 @@ export class IssueIntake {
       if (task.ci.status === 'running') {
         const result = await this.ci.poll(task.ci.handle, task);
         if (!['passed', 'failed'].includes(result?.status)) {
-          if (this.clock() - Date.parse(task.ci.startedAt) > this.cfg.ciTimeoutMinutes * 60000) { task.ci = null; this.note(`CI for PR #${task.pr} took too long; starting it again.`); }
+          if (this.clock() - Date.parse(task.ci.startedAt) > this.cfg.ciTimeoutMinutes * 60000) {
+            // The old run is stopped first (when the ci adapter can), so two runs never work on the same PR.
+            await Promise.resolve().then(() => this.ci.cancel?.(task.ci.handle, task)).catch(error => this.note(`Could not stop the old CI run of PR #${task.pr}: ${errorText(error)}`));
+            task.ci = null;
+            this.note(`CI for PR #${task.pr} took too long; starting it again.`);
+          }
           return;
         }
         Object.assign(task.ci, { status: result.status, summary: String(result.summary ?? '').slice(-3000), endedAt: this.iso() });
@@ -569,7 +581,7 @@ export class IssueIntake {
       return;
     }
     // One more try: a fresh board task for the same builder, with what went wrong. The old PR belongs to the old try.
-    const retryId = `${task.baseTaskId ?? task.taskId}-r${task.ciFailures + 1}`.slice(0, 110);
+    const retryId = retryTaskIdFor(task.baseTaskId ?? task.taskId, task.ciFailures + 1);
     const assignee = task.assignee;
     try {
       await this.board.assign({ taskId: retryId, assignee,
@@ -585,7 +597,8 @@ export class IssueIntake {
   }
   /** A fresh team takes a failed piece while fewer than maxTeams tried it; then it waits for a person. */
   async handBack(task, why) {
-    await this.board.pause(task.taskId).catch(() => {});
+    // A pause that fails is tried again later: a board task left running would be built next to the fresh team's.
+    await this.board.pause(task.taskId).catch(error => { this.note(`Could not pause ${task.taskId} on the board: ${errorText(error)}`); if (!refused(error)) this.pauseLater(task.taskId); });
     if (goesToAnotherTeam(task, this.cfg.maxTeams)) {
       const tried = triedTeams(task);
       this.set(task, 'requeued', { requeuedAt: this.iso(), note: why, roundTeams: tried, avoid: [...new Set([...(task.avoid ?? []), ...tried])], ci: null, ...forgetPr(task) });

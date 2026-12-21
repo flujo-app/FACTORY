@@ -12,6 +12,9 @@ it no longer needs a conductor of its own for this.
    piece that already has an open PR is never handed out again. Only PRs from branches of the repository itself count:
    anyone can give a branch in a fork the name of a piece. A PR the intake opened without getting the answer (the call
    or the process ended first) is recognised by its branch and goes on as the piece's own.
+   A try is written after a dot (`app-5.a2`, `app-101-item.r2`): a checklist id cannot contain one, so items `a1`
+   and `a2`, or `fix` and `fix-r2`, are never read as tries of one piece and closed as duplicates. Branches named before
+   this (`-a2`, `-r2`) are still read: as the intake's own, or as a try of a piece this fleet or another one holds.
 2. **Issues become pieces.** Every open issue with the label is a piece. A review issue with a
    checklist (`- [ ] **high** · Summary (`item-id`)`) gives one piece per open item.
 3. **Teams take turns.** Each piece goes to the team with the least work in hand (a team is one
@@ -28,12 +31,18 @@ it no longer needs a conductor of its own for this.
    it ("Refs"): the gold check or a person closes it.
 5. **CI decides.** The app's own CI steps run (the `ci` adapter, if given), then GitHub's
    checks. Green: the PR merges. Red: the team gets the failure and tries once more on a fresh
-   branch (`-r2`); after `maxCiFailures` the piece goes to a fresh team. A red PR is closed first; when GitHub does not
-   close it, the next round tries again before the piece goes back. Green means every run and every job was read; when
-   GitHub does not list all of them, the PR waits. A PR a person merges or closes meanwhile counts at once, and when
-   GitHub's checks take longer than `ciTimeoutMinutes`, a comment on the issue asks a person to look.
-6. **Held paths wait for a person.** A change to a held path (workflows, deploy settings,
-   payments, as the app lists them; a renamed file counts under its old and its new name) still runs CI, then stays open as a draft with the hold
+   branch (`.r2`); after `maxCiFailures` the piece goes to a fresh team. A red PR is closed first; when GitHub does not
+   close it, the next round tries again before the piece goes back. Green means every GitHub Actions run of the commit
+   was read and each one succeeded (or was skipped or neutral); of several runs of one workflow and event, the newest
+   counts. Any other end is red, whatever its jobs did: `failure` (also a run a spending limit stopped before any step),
+   `startup_failure` (a broken or refused workflow file), `action_required`, `cancelled`, `timed_out`. A PR waits while a
+   run is going, while GitHub does not list all runs, and while no run is there at all: no run is never green. A
+   repository without GitHub Actions says so with `githubCli({ ciWorkflows: [] })` (its `ci` adapter then checks it);
+   `ciWorkflows: ['CI']` names the workflows to wait for. A PR a person merges or closes meanwhile counts at once, and
+   when GitHub's checks take longer than `ciTimeoutMinutes`, a comment on the issue asks a person to look. An app CI run
+   that takes longer than that is stopped (the `ci` adapter's `cancel(handle)`, when it has one) before a new one starts.
+6. **Held paths wait for a person.** A change to a held path (GitHub Actions workflows by default; deploy settings,
+   payments and the like as the app lists them; a renamed file counts under its old and its new name) still runs CI, then stays open as a draft with the hold
    label. When a person merges it, the intake counts it as merged and the gold check follows.
 7. **Gold checks.** With `verify` on, once an issue's pieces are merged (or found already met),
    a team that did **not** build it checks every point on current `main`. Its reviewer accepts
@@ -41,7 +50,8 @@ it no longer needs a conductor of its own for this.
    merges first and is checked again.
 8. **Fresh teams after failures.** A piece its reviewer rejected `maxRejections` times, that
    failed its merge checks, or that the board took back (a limit) goes to another team, up to
-   `maxTeams` teams. Then it waits for the final review (the hold label).
+   `maxTeams` teams. Then it waits for the final review (the hold label). Its board task is paused first; a pause the
+   board could not take is tried again in the next round, so two teams never build it side by side.
 9. **Labels mean "take it".** An issue whose pieces all ended loses the label. Putting it back
    always means "take it again": a handed-back piece or a handed-back gold check gets a fresh
    team, with `maxTeams` counting from zero again. Taking the label off (or closing the issue)
@@ -50,7 +60,7 @@ it no longer needs a conductor of its own for this.
    in a row in which the board was read. A piece the board refuses does not hold up the others.
 10. **A person can step in.** `cancelTask(taskId, { by })` stops a piece (its board task is paused, an
    open PR of it closes) and leaves it waiting for a person, like a handed-back piece.
-   `retryTask(taskId, { freshTeam, by })` sends a piece round again as a new try (`-aN`), with the
+   `retryTask(taskId, { freshTeam, by })` sends a piece round again as a new try (`.aN`), with the
    label put back; with `freshTeam` the teams that tried it are avoided. Both change nothing while the piece's PR cannot
    be closed: the error carries `busy: true`, the PR does not merge, and the caller asks again.
    `releaseTeam(team, why)` puts the open pieces of a team whose machine stopped for good back on the queue. The fleet operator's
@@ -77,7 +87,7 @@ round. Anything with `publish()` and `read()` works.
 ## Using it
 
 ```js
-import { createIssueIntake, githubCli, fleetBoard, gitWorkspace, fileStateStore } from 'flujo-factory/issue-intake';
+import { createIssueIntake, githubCli, fleetBoard, gitWorkspace, fileStateStore, DEFAULT_HELD_PATHS } from 'flujo-factory/issue-intake';
 import { FactoryCloudLiteFleet } from 'flujo-factory';
 
 const fleet = new FactoryCloudLiteFleet({ directory: '/data/fleet', ... });
@@ -89,9 +99,9 @@ const intake = createIssueIntake({
   label: 'swarm', taskPrefix: 'app-', branchPrefix: 'swarm/',
   verify: true, maxTeams: 3, direct: true, bigIssueChars: 6000, parts: true,
   maxTaskMinutes: 240, maxIdleTurns: 40,
-  heldPaths: ['^\\.github/', '(^|/)fly\\.toml$', 'payment'],
+  heldPaths: [...DEFAULT_HELD_PATHS, '(^|/)fly\\.toml$', 'payment'],
   texts: { app: 'App', finalReview: "the owner's final review", checks: '- Run `npm test` in the part you changed.' },
-  ci: { start: async change => ..., poll: async (handle) => ({ status: 'passed' }) }, // optional
+  ci: { start: async change => ..., poll: async (handle) => ({ status: 'passed' }), cancel: async (handle) => {} }, // optional
 });
 
 setInterval(async () => {
@@ -109,7 +119,7 @@ read, `queueKnown` is `false` and `problems` says why: the empty queue then does
 | Setting | Default | What it does |
 |---|---|---|
 | `label` | (required) | The label that hands an issue to the fleet. |
-| `taskPrefix` | (required) | Board task ids start with it (`app-5`, `app-5-gold`, `app-101-item-a2`). |
+| `taskPrefix` | (required) | Board task ids start with it (`app-5`, `app-5-gold`, `app-101-item.a2`); a checklist id never contains a dot. |
 | `branchPrefix` | `factory/` | PR branches are `<branchPrefix><taskId>`. |
 | `base` | `main` | The branch PRs go into. |
 | `holdLabel`, `goldLabel` | `final-review`, `gold` | Labels for "waits for a person" and "closed as gold". |
@@ -119,9 +129,9 @@ read, `queueKnown` is `false` and `problems` says why: the empty queue then does
 | `maxRejections`, `maxCiFailures` | `2`, `2` | When a piece goes to a fresh team. |
 | `direct` | `false` | Small pieces go straight to a builder. |
 | `bigIssueChars`, `parts` | `0`, `false` | A longer issue goes to its lead; with `parts` it is split with `factory_plan_parts`. |
-| `ciTimeoutMinutes`, `ciGraceSeconds` | `90`, `30` | When the app's CI starts again or a person is asked about GitHub's checks; how long a PR without any check waits for one. |
+| `ciTimeoutMinutes`, `ciGraceSeconds` | `90`, `30` | When the app's CI starts again or a person is asked about GitHub's checks; how long GitHub gets to list a PR's first run before "no run" is reported as the reason it waits. |
 | `maxTaskMinutes`, `maxIdleTurns`, `partDefaults` | off | FACTORY's own limits, passed on to the board. |
-| `heldPaths` | `[]` | Paths (regular expressions) whose PRs wait for a person. |
+| `heldPaths` | `DEFAULT_HELD_PATHS` (`^\.github/workflows/`) | Paths (regular expressions) whose PRs wait for a person. A list of the app's own replaces the default: keep `...DEFAULT_HELD_PATHS` in it. |
 | `requireTests` | test files | A PR must change at least one file that matches; `null` turns it off. |
 | `maxChangedLines` | `800` | Larger changes go back to the team. |
 | `tasksPerTeam` | `4` | Pieces a team holds at once. |
