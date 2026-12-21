@@ -2,11 +2,14 @@
 // Plays Claude Code's stream-json side as observed from the pinned release, driven by the words of
 // each message: LONG waits to be interrupted, DEAF ignores the interrupt, TOOL uses a tool, CRASH
 // exits at once, REFUSED reports a refused key. QUEUE keeps later messages for after the turn, and
-// BRIEF ends such a turn by itself shortly after. DROP loses later messages.
+// BRIEF ends such a turn by itself shortly after. DROP loses later messages. STUBBORN starts a command that ignores
+// SIGTERM (its process id goes to the file --fake-child-pid names) and then, like DEAF, ignores the interrupt.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const args = process.argv.slice(2);
 const flag = name => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
@@ -46,11 +49,12 @@ function next() {
   const message = queue.shift();
   if (!message) { if (inputEnded) process.exit(0); return; }
   const text = message.message.content.map(block => block.text).join(' ');
-  running = { text, deaf: text.includes('DEAF'), queueing: text.includes('QUEUE'), drop: text.includes('DROP') };
+  running = { text, deaf: text.includes('DEAF') || text.includes('STUBBORN'), queueing: text.includes('QUEUE'), drop: text.includes('DROP') };
   emit('user', { isReplay: true, message: message.message });
   if (text.includes('CRASH')) process.exit(3);
   if (text.includes('BRIEF')) { setTimeout(() => finish({ subtype: 'success', is_error: false, result: 'brief' }), 200); return; }
-  if (text.includes('LONG') || text.includes('DEAF')) return;
+  if (text.includes('STUBBORN')) spawn(process.execPath, [fileURLToPath(new URL('./stubborn-child.mjs', import.meta.url)), flag('--fake-child-pid')], { stdio: 'ignore' });
+  if (text.includes('LONG') || text.includes('DEAF') || text.includes('STUBBORN')) return;
   if (text.includes('REFUSED')) {
     emit('system', { subtype: 'api_retry', attempt: 1, error_status: 401, error: 'authentication_failed' });
     finish({ subtype: 'success', is_error: true, api_error_status: 401, result: 'Failed to authenticate' });

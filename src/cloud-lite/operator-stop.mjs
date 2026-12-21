@@ -50,11 +50,11 @@ export class NativeOperatorStop {
     if (initial.status === 'active') {
       if (!validIdentity(turn?.id) || turnStatus && turnStatus !== 'inProgress') throw new Error('Active native thread has no matching active turn identity.');
       targetTurnId = turn.id;
-      const terminal = this.waitForTerminal(targetTurnId);
-      // Do not acknowledge or report success unless native interrupt itself succeeded.
-      try { await this.rpc.request('turn/interrupt', { threadId: this.threadId, turnId: turn.id }, this.timeoutMs); }
-      catch (error) { this.cancelTerminalWait(targetTurnId); throw error; }
-      turnStatus = await terminal;
+      // Do not acknowledge or report success unless native interrupt itself succeeded. The wait for the turn's end
+      // starts only after that answer: a worker program slow to answer must fail this stop, not leave a timer that
+      // rejects while nobody waits on it (which ends the whole runtime). An end noted in the meantime is in `terminals`.
+      await this.within(this.rpc.request('turn/interrupt', { threadId: this.threadId, turnId: turn.id }, this.timeoutMs), 'Native interrupt did not answer before stop timeout.');
+      turnStatus = await this.waitForTerminal(targetTurnId);
       if (!controlledStopTurnStatuses.has(turnStatus)) throw new Error('The requested turn ended in failure, not a controlled stop.');
       turn = this.getTurn();
       if (turn?.id !== targetTurnId) throw new Error('A newer turn replaced the requested stop target.');
@@ -90,13 +90,19 @@ export class NativeOperatorStop {
     });
   }
 
-  cancelTerminalWait(turnId) {
-    const pending = this.terminalWaiters.get(turnId);
-    if (pending) { clearTimeout(pending.timer); this.terminalWaiters.delete(turnId); }
+  /**
+   * A request's answer, or a failure of this stop once the stop timeout has passed. Not every worker program honours the
+   * request's own timeout; an answer or error that comes later is dropped, and the next try of the stop asks again.
+   */
+  within(request, message) {
+    let timer;
+    const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), this.timeoutMs); });
+    const answer = Promise.resolve(request); answer.catch(() => {});
+    return Promise.race([answer, timeout]).finally(() => clearTimeout(timer));
   }
 
   async readThread() {
-    const result = await this.rpc.request('thread/read', { threadId: this.threadId, includeTurns: false }, this.timeoutMs);
+    const result = await this.within(this.rpc.request('thread/read', { threadId: this.threadId, includeTurns: false }, this.timeoutMs), 'Native thread readback did not answer before stop timeout.');
     if (result?.thread?.id !== this.threadId) throw new Error('Native thread readback identity did not match the stop target.');
     return { status: result.thread.status?.type };
   }

@@ -20,6 +20,7 @@ import { captureWorkspace, readWorkspaceManifest } from '../src/workflows/worksp
 import { Factory, flujoProviderModel, liteWorkerCommand, programApi, startLiteWorker } from '../src/public-sdk.mjs';
 import { FakeFlujo } from './fixtures/fake-flujo.mjs';
 import { tempDir } from './support/temp-dir.mjs';
+import { processAlive } from './support/process-alive.mjs';
 
 const fresh = () => tempDir('factory-cloud-lite-flujo-');
 const fakeProgram = fileURLToPath(new URL('./fixtures/fake-flujo.mjs', import.meta.url));
@@ -576,6 +577,22 @@ test('a FLUJO that runs but never becomes ready is ended, at the first start and
   program.watch(first); program.signal('SIGKILL');
   await exited;
   assert.equal(children.length, 3); assert.equal(alive(children[2].pid), false);
+});
+
+test('ending FLUJO also ends its tool processes that ignore SIGTERM, though FLUJO itself is gone', { skip: process.platform === 'win32' && 'process groups are Linux only' }, async () => {
+  // SIGKILL for the process group was called off as soon as FLUJO exited, so such processes kept running.
+  const root = fresh(), pidFile = join(root, 'child.pid');
+  const stubborn = fileURLToPath(new URL('./fixtures/stubborn-child.mjs', import.meta.url));
+  const parent = `require('node:child_process').spawn(process.execPath, [${JSON.stringify(stubborn)}, ${JSON.stringify(pidFile)}], { stdio: 'ignore' }); setInterval(() => {}, 1000);`;
+  const program = new FlujoProgram({ command: process.execPath, args: ['-e', parent, '--'], port: await freePort(), startTimeoutMs: 1500, stopGraceMs: 1500 });
+  await assert.rejects(program.start(), /did not become ready/);
+  const child = Number(readFileSync(pidFile, 'utf8'));
+  try {
+    assert.equal(program.child.exitCode !== null || program.child.signalCode !== null, true, 'FLUJO itself ended');
+    assert.equal(processAlive(child), true, 'SIGTERM alone did not end it');
+    for (const deadline = Date.now() + 10000; processAlive(child) && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(processAlive(child), false);
+  } finally { try { process.kill(child, 'SIGKILL'); } catch { /* Ended. */ } }
 });
 
 test('a driver owns its FLUJO process: it starts it, reports its version and ends with it', async () => {

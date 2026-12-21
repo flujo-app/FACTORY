@@ -14,6 +14,7 @@ import { CloudLiteTrace } from '../src/cloud-lite/trace.mjs';
 import { startCloudLiteCoordinator } from '../src/cloud-lite/server.mjs';
 import { nativeStopTurn } from '../src/cloud-lite/runtime.mjs';
 import { tempDir } from './support/temp-dir.mjs';
+import { processAlive } from './support/process-alive.mjs';
 
 const fresh = () => tempDir('factory-cloud-lite-claude-');
 const fake = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url));
@@ -277,6 +278,24 @@ test('an unanswered interrupt ends the process, and stop wins over a queued mess
   assert.deepEqual(output(queued.notes, 'agentMessage'), [], 'the queued message did not run');
   assert.deepEqual(await queued.driver.request('turn/interrupt', { threadId: second.thread.id, turnId: running.turn.id }), {}, 'interrupting a finished turn is harmless');
   await assert.rejects(queued.driver.request('turn/interrupt', { threadId: second.thread.id, turnId: 'other' }), error => error.code === -32600);
+});
+
+test('a forced stop also ends the commands that ignore SIGTERM, though Claude Code itself is gone', { skip: process.platform === 'win32' && 'process groups are Linux only' }, async () => {
+  // SIGKILL for the process group was called off as soon as Claude Code exited, so such commands kept running while
+  // the turn read as interrupted and the session as idle.
+  const root = fresh(), pidFile = join(root, 'child.pid');
+  const h = harness({ root, args: ['--fake-child-pid', pidFile], interruptGraceMs: 100, killGraceMs: 1500 });
+  const { thread } = await started(h);
+  const done = h.finished();
+  const { turn } = await h.driver.request('turn/start', { threadId: thread.id, input: text('STUBBORN job') });
+  await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8'));
+  const child = Number(readFileSync(pidFile, 'utf8'));
+  try {
+    await h.driver.request('turn/interrupt', { threadId: thread.id, turnId: turn.id });
+    assert.equal((await done).status, 'interrupted');
+    assert.equal(processAlive(child), true, 'SIGTERM alone did not end it');
+    await waitFor(() => !processAlive(child));
+  } finally { try { process.kill(child, 'SIGKILL'); } catch { /* Ended. */ } }
 });
 
 test('a crash, a refused key and a wrong session end the turn as failed without blocking the next one', async () => {
