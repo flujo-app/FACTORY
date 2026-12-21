@@ -127,8 +127,35 @@ const FILE_CALLS = new Set(['open', 'read', 'write', 'fsync', 'close', 'rename',
 const BUSY = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const fileError = error => typeof error?.path === 'string' && FILE_CALLS.has(error.syscall) && BUSY.has(error.code);
 const BUSY_ROUNDS = 3;
+/**
+ * Errors of a read from the coordinator (a lost connection, m0 restarting, a proxy that went away, a 5xx). They pass, so
+ * the supervisor goes on through them: without a deadline for this many rounds in a row, with one until the deadline.
+ */
+const COORDINATOR_ERRORS = new WeakSet();
+const READ_ROUNDS = 20;
+/** Shutdown errors after which the supervisor tries again in its next round. */
+const PENDING = ['EVIDENCE_PENDING', 'SHUTDOWN_PENDING'];
+/** After the deadline, how long a shutdown may stay pending before the machines stop without its proof. */
+const SHUTDOWN_GRACE_MS = 30 * 60 * 1000;
 // Machine states in which a machine is running or on its way there; an update brings it back to running.
 const RUNNING = new Set(['started', 'starting', 'replacing', 'updating']);
+/**
+ * A long fleet call (updatePlan, grow) that its caller asked to stop ends at its next step, before it changes the next
+ * machine. What it did so far is journaled: calling `again` with the same settings finishes it.
+ */
+function halt(signal, again) {
+  if (signal?.aborted) throw Object.assign(new Error(`Stopped on request; call ${again} again with the same settings to finish.`), { name: 'AbortError', code: 'ABORT_ERR' });
+}
+/** Wait `ms`, or less when `signal` aborts. */
+const pause = (ms, signal) => new Promise(resolve => {
+  if (signal?.aborted) return resolve();
+  const finish = () => { clearTimeout(timer); signal?.removeEventListener('abort', finish); resolve(); };
+  const timer = setTimeout(finish, ms); signal?.addEventListener('abort', finish, { once: true });
+});
+/** The machine name of m<index> in a run. */
+const machineName = (runId, index) => `factory-${runId}-m${index}`;
+/** 3 from factory-<run>-m3. */
+const indexOf = name => Number(/-m(\d+)$/.exec(name ?? '')?.[1] ?? NaN);
 /**
  * Run on a machine with `machine exec`: which settings its runtime really started with. It reads the environment of the
  * running factory-cloud-runtime process and prints only a fingerprint of the boot settings and the reasoning effort in
@@ -252,6 +279,27 @@ export class FactoryCloudLiteFleet {
       this.save(); this.event('provider.unknown', { key, error: this.state.operations[key].error }); throw error;
     }
   }
+  /** Whether the journal entry `entry` was begun and did not succeed (its outcome is unknown, or it is still running). */
+  #open(entry) {
+    const prior = this.state.operations[entry];
+    return prior ? prior.state !== 'succeeded' : existsSync(join(this.directory, 'intents', `${hash(entry)}.json`));
+  }
+  /** Whether a call made with #repeatable under `key` succeeded, on its first try or a later one. */
+  #succeeded(key) {
+    return Object.entries(this.state.operations ?? {}).some(([entry, operation]) => (entry === key || entry.startsWith(`${key}.retry-`)) && operation.state === 'succeeded');
+  }
+  /**
+   * A provider call that does no harm when it is sent twice (a stop, a start, a delete, an update to the same settings),
+   * under the journal entry `key`. Unlike a creation, a try whose outcome is unknown (a lost answer, a host that died)
+   * does not block it for good: the call is sent again, under an entry of its own (`key.retry-2`, `key.retry-3` ...).
+   * One that succeeded is not sent again.
+   */
+  async #repeatable(key, operation) {
+    if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
+    let entry = key;
+    for (let attempt = 2; this.#open(entry); attempt++) entry = `${key}.retry-${attempt}`;
+    return this.stage(entry, operation);
+  }
   /**
    * A plain-http model or MCP address is a server on the deploying computer. Machines can use it only where the
    * provider says under which name they reach that computer; Fly machines cannot reach it at all.
@@ -347,11 +395,27 @@ export class FactoryCloudLiteFleet {
    */
   async #createMachine(index, { image, bundlePath, bootstrapPath, metadata = {} }) {
     const plan = this.state.plan;
-    const name = `factory-${plan.runId}-m${index}`;
+    const name = machineName(plan.runId, index);
     const volume = await this.stage(`m${index}.volume`, async () => {
       const raw = await this.fly(['volumes', 'create', `factory_m${index}`, '--app', plan.app, '--region', plan.region, '--size', String(plan.diskGb), '--scheduled-snapshots=false', '--yes', '--json']);
       const parsed = JSON.parse(raw); return { id: parsed.id ?? parsed.ID };
     });
+    // A creation whose outcome was unknown: the provider may have made the machine and only its answer, or the read
+    // after it, was lost. Look for it by name. One that is there is the fleet's own from now on; one that is not is
+    // created again, under an entry of its own. That cannot make a second machine: the volume above holds on to the
+    // machine it is attached to, so the provider refuses another one with it.
+    const createKey = `m${index}.machine-create`;
+    let createEntry = createKey;
+    for (let attempt = 2; this.#open(createEntry); attempt++) {
+      const kept = this.state.machines.find(machine => machine.name === name);
+      if (kept) return kept;
+      const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', plan.app, '--json']) || '[]');
+      const { adopted, problems } = this.#adoptUncertain(inventory);
+      if (problems.length) throw new Error(problems.join(' '));
+      const found = adopted.find(machine => machine.name === name);
+      if (found) return found;
+      createEntry = `${createKey}.retry-${attempt}`;
+    }
     const upstream = await this.upstream();
     const base = upstream.buildMachineConfig({ image, volumeId: volume.id, owner: plan.runId }, { idle: false, memoryMb: plan.memoryMb });
     const config = { ...base, ...machineConfig(plan, { image, volumeId: volume.id, index, environment: {
@@ -369,10 +433,10 @@ export class FactoryCloudLiteFleet {
     // Fly's Machines API refuses a request body over 1 MB with a bare 400; refuse it here, before anything is journaled.
     const requestBytes = Buffer.byteLength(JSON.stringify({ name, region: plan.region, config }))
       + (bundlePath ? Math.ceil(statSync(bundlePath).size / 3) * 4 + Math.ceil(statSync(bootstrapPath).size / 3) * 4 + 200 : 0);
-    if (requestBytes > this.machineRequestLimit && !this.state.operations[`m${index}.machine-create`]) {
+    if (requestBytes > this.machineRequestLimit && !this.state.operations[createKey]) {
       throw new Error('The machine request is over the Machines API limit of 1 MB; pack the SDK bundle with packFactorySdk(file, { worker: true }).');
     }
-    const machine = await this.stage(`m${index}.machine-create`, async () => {
+    const machine = await this.stage(createEntry, async () => {
       if (bundlePath) config.files = [
         { guest_path: '/tmp/factory-sdk.tgz', raw_value: readFileSync(bundlePath).toString('base64') },
         { guest_path: '/opt/factory-bootstrap.sh', raw_value: readFileSync(bootstrapPath).toString('base64') },
@@ -392,13 +456,54 @@ export class FactoryCloudLiteFleet {
     return machine;
   }
   /**
+   * Machines whose creation had an unknown outcome and that the journal does not hold yet: found in the provider's
+   * `inventory` by name and run label, and recorded as the fleet's own (in index order), so a stop, the operator's
+   * health check and a pause see them like the others. Returns those recorded now, and a problem for each name that
+   * more than one machine of this run has (nothing is recorded for it).
+   */
+  /** The names of machines whose creation had an unknown outcome and that the journal does not hold. */
+  #uncertainNames() {
+    const names = new Set();
+    for (const [key, operation] of Object.entries(this.state?.operations ?? {})) {
+      const match = /^m(\d+)\.machine-create(?:\.retry-\d+)?$/.exec(key);
+      if (match && operation.state !== 'succeeded') names.add(machineName(this.state.plan.runId, Number(match[1])));
+    }
+    return [...names].filter(name => !this.state.machines.some(machine => machine.name === name));
+  }
+  #adoptUncertain(inventory) {
+    const plan = this.state.plan, adopted = [], problems = [];
+    for (const name of this.#uncertainNames()) {
+      const found = inventory.filter(value => (value.name ?? value.Name) === name && value.config?.metadata?.['factory.run'] === plan.runId
+        && !['destroyed', 'destroying'].includes(value.state));
+      if (found.length > 1) { problems.push(`${found.length} machines are named ${name} (${found.map(value => value.id ?? value.ID).join(', ')}); look at them before going on.`); continue; }
+      if (!found.length) continue;
+      const value = found[0], id = value.id ?? value.ID;
+      if (typeof id !== 'string' || !/^[a-zA-Z0-9-]+$/.test(id)) { problems.push(`The provider's machine ${name} has no usable id.`); continue; }
+      const index = indexOf(name), volumeId = value.config?.mounts?.[0]?.volume ?? this.state.operations[`m${index}.volume`]?.result?.id ?? null;
+      const machine = { id, name, volumeId, config: { cpuKind: plan.cpuKind, cpus: plan.cpus, memoryMb: plan.memoryMb, diskGb: plan.diskGb },
+        reconciled: 'Found by name at the provider after a creation with an unknown outcome.' };
+      this.state.machines.push(machine);
+      this.state.machines.sort((a, b) => indexOf(a.name) - indexOf(b.name));
+      adopted.push(machine);
+      this.event('machine.reconciled', { machineId: id, name });
+    }
+    if (adopted.length) this.save();
+    return { adopted, problems };
+  }
+  /**
    * Ask the coordinator through the fleet's one private connection, opened on first use and shared by calls at the same
    * time. When the coordinator refuses, the error carries the HTTP `status` and the coordinator's own words.
    */
   async request(path, body) {
-    const connection = this.connection ?? await this.#connect();
+    let connection;
+    try { connection = this.connection ?? await this.#connect(); }
+    catch (error) {
+      // m0 restarting or a proxy that is slow to come up passes; another owner of m0, or a fleet being stopped, does not.
+      if (/is not started|did not become ready/.test(error?.message ?? '')) COORDINATOR_ERRORS.add(error);
+      throw error;
+    }
     // Only a broken connection is dropped, and only by a caller that still uses it: others may already have a new one.
-    const drop = async error => { if (this.connection === connection) await this.disconnect(); throw error; };
+    const drop = async error => { if (typeof error === 'object' && error) COORDINATOR_ERRORS.add(error); if (this.connection === connection) await this.disconnect(); throw error; };
     try { connection.check(); } catch (error) { return drop(error); }
     const { operatorToken } = JSON.parse(readFileSync(join(this.directory, 'credentials.json')));
     let response, text;
@@ -410,7 +515,9 @@ export class FactoryCloudLiteFleet {
       text = await response.text();
     } catch (error) { return drop(error); }
     let reason; try { reason = JSON.parse(text).error; } catch { /* not the coordinator's own answer */ }
-    throw Object.assign(new Error(`Fleet coordinator ${path} returned ${response.status}${typeof reason === 'string' && reason ? `: ${reason.slice(0, 2000)}` : '.'}`), { status: response.status });
+    const error = Object.assign(new Error(`Fleet coordinator ${path} returned ${response.status}${typeof reason === 'string' && reason ? `: ${reason.slice(0, 2000)}` : '.'}`), { status: response.status });
+    if (response.status >= 500) COORDINATOR_ERRORS.add(error);
+    throw error;
   }
   /** Calls that need a connection at the same time open one together; it is the fleet's connection only once it answers. */
   async #connect() {
@@ -468,20 +575,29 @@ export class FactoryCloudLiteFleet {
     this.closing = false;
     // A stop that follows this start is a new stop, with its own journal entries (see stop()).
     if (this.state.startAttempt !== attempt) { this.state.startAttempt = attempt; this.save(); }
-    for (const machine of this.state.machines) {
+    // Every machine is tried: one the provider refuses does not keep the ones after it stopped. The error names those
+    // that did not start; calling start() again (with the same attempt, too) tries them again.
+    const failed = [];
+    for (const machine of [...this.state.machines]) {
       if (skip.has(machine.id)) continue;
-      await this.stage(`${machine.id}.start.${attempt}`, async () => {
-        const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']));
-        const original = inventory.find(value => value.id === machine.id);
-        if (!original || original.name !== machine.name || original.config?.metadata?.['factory.run'] !== this.state.plan.runId) throw new Error('Start requires the original owned Machine identity.');
-        if (original.state !== 'started') {
-          // 'created': updated while stopped (updatePlan), and not started since.
-          if (!['stopped', 'created'].includes(original.state)) throw new Error('Original Machine is transitioning; observe it before starting.');
-          await this.fly(['machine', 'start', machine.id, '--app', this.state.plan.app]);
-        }
-        const readback = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json'])).find(value => value.id === machine.id);
-        return { machineId: machine.id, state: readback?.state };
-      });
+      try {
+        await this.#repeatable(`${machine.id}.start.${attempt}`, async () => {
+          const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']));
+          const original = inventory.find(value => value.id === machine.id);
+          if (!original || original.name !== machine.name || original.config?.metadata?.['factory.run'] !== this.state.plan.runId) throw new Error('Start requires the original owned Machine identity.');
+          if (original.state !== 'started') {
+            // 'created': updated while stopped (updatePlan), and not started since; 'failed' and 'suspended' start as well.
+            if (!['stopped', 'created', 'failed', 'suspended'].includes(original.state)) throw new Error(`Original Machine is ${original.state}; observe it before starting.`);
+            await this.fly(['machine', 'start', machine.id, '--app', this.state.plan.app]);
+          }
+          const readback = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json'])).find(value => value.id === machine.id);
+          return { machineId: machine.id, state: readback?.state };
+        });
+      } catch (error) { failed.push({ machine, error }); }
+    }
+    if (failed.length) {
+      throw Object.assign(new Error(`Could not start ${failed.map(({ machine, error }) => `${machine.name ?? machine.id} (${redact(error.message, this.knownSecrets)})`).join(', ')}. Every other machine is started; call start() again to retry, or stop() to stop them.`,
+        { cause: failed[0].error }), { machineIds: failed.map(({ machine }) => machine.id) });
     }
     // A sealed fleet stays stopped in the journal: its sessions cannot resume work.
     if (this.state.status === 'stopped' && !this.state.shutdownIntent) { this.state.status = 'provisioned'; this.save(); }
@@ -557,6 +673,9 @@ export class FactoryCloudLiteFleet {
   async machineStates() {
     if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
     const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']) || '[]');
+    // A machine whose creation had an unknown outcome is one of them once the provider shows it.
+    const { problems } = this.#adoptUncertain(inventory);
+    for (const problem of problems) this.event('machine.uncertain', { problem });
     return this.state.machines.map((machine, index) => {
       const seen = inventory.find(value => value.id === machine.id && value.config?.metadata?.['factory.run'] === this.state.plan.runId);
       const exit = (seen?.events ?? []).filter(event => event?.type === 'exit').sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0))[0];
@@ -604,7 +723,8 @@ export class FactoryCloudLiteFleet {
     const bootstrapPath = join(this.directory, `bootstrap-${digest}.sh`);
     writeFileSync(bootstrapPath, cloudLiteBootstrap(digest, { workerProgram: this.state.plan.workerProgram }), { mode: 0o600 });
     for (const machine of selected) {
-      await this.stage(`${machine.id}.runtime.${digest}`, async () => {
+      // Updating a machine to the same bundle twice does no harm, so an update whose answer was lost is sent again.
+      await this.#repeatable(`${machine.id}.runtime.${digest}`, async () => {
         const original = await this.#ownedMachine(machine, 'Runtime update');
         const readback = await this.#replaceMachine(machine, original, { digest, bundlePath, bootstrapPath });
         return { machineId: machine.id, digest, state: readback.state };
@@ -677,7 +797,7 @@ export class FactoryCloudLiteFleet {
    * updated again, up to three times. Calling again with the same settings finishes an update that stopped part way,
    * and checks machines an earlier update counted as done without that proof.
    */
-  async updatePlan(changes, { bundlePath, githubToken, deployKey, providerKey, mcpSecrets, timeoutMs = 300000, pollMs = 5000 } = {}) {
+  async updatePlan(changes, { bundlePath, githubToken, deployKey, providerKey, mcpSecrets, timeoutMs = 300000, pollMs = 5000, signal } = {}) {
     if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
     if (!changes || typeof changes !== 'object' || Array.isArray(changes) || !Object.keys(changes).length) throw new TypeError(`Name the settings to change: ${PLAN_UPDATES.join(' or ')}.`);
     const others = Object.keys(changes).filter(name => !PLAN_UPDATES.includes(name));
@@ -719,7 +839,8 @@ export class FactoryCloudLiteFleet {
     let updated = 0;
     for (const machine of [...this.state.machines.slice(1), this.state.machines[0]]) {
       if (done[machine.id]) continue;
-      const outcome = await this.#loadSettings(machine, { digest, bundleDigest, bundlePath, bootstrapPath, settingsSha256, timeoutMs, pollMs, again: 'updatePlan' });
+      halt(signal, 'updatePlan');
+      const outcome = await this.#loadSettings(machine, { digest, bundleDigest, bundlePath, bootstrapPath, settingsSha256, timeoutMs, pollMs, again: 'updatePlan', signal });
       if (outcome.updated) updated++;
       done[machine.id] = outcome.state;
       this.state.planUpdate.done = done; this.save();
@@ -738,7 +859,7 @@ export class FactoryCloudLiteFleet {
    * app secret is updated again, up to three times. `again` names the call that finishes the work when this stops.
    * Returns whether the machine is now 'running' (proven) or 'stopped', and whether it was updated.
    */
-  async #loadSettings(machine, { digest, bundleDigest, bundlePath, bootstrapPath, settingsSha256, timeoutMs, pollMs, again }) {
+  async #loadSettings(machine, { digest, bundleDigest, bundlePath, bootstrapPath, settingsSha256, timeoutMs, pollMs, again, signal }) {
     const seconds = Math.round(timeoutMs / 1000), app = this.state.plan.app;
     let original = await this.#ownedMachine(machine, 'A plan update');
     const running = RUNNING.has(original.state);
@@ -755,12 +876,12 @@ export class FactoryCloudLiteFleet {
         const deadline = Date.now() + timeoutMs;
         while (running && observed?.state !== 'started') {
           if (Date.now() >= deadline) throw new Error(`Machine ${machine.name} has its new settings but did not run again within ${seconds} seconds. Look at it, then call ${again} again with the same settings to update the other machines.`);
-          await new Promise(resolve => setTimeout(resolve, pollMs));
+          await pause(pollMs, signal); halt(signal, again);
           observed = JSON.parse(await this.fly(['machine', 'list', '--app', app, '--json'])).find(value => value.id === machine.id);
         }
       }
       if (!running) return { state: 'stopped', updated };
-      const seen = await this.#runtimeSettings(machine, Date.now() + timeoutMs, pollMs, again);
+      const seen = await this.#runtimeSettings(machine, Date.now() + timeoutMs, pollMs, again, signal);
       if (seen.settingsSha256 === settingsSha256) {
         this.event('plan.machine_confirmed', { machineId: machine.id, reasoningEffort: seen.reasoningEffort });
         return { state: 'running', updated };
@@ -785,7 +906,7 @@ export class FactoryCloudLiteFleet {
    * A fleet never shrinks (stop the machines it no longer needs instead). Calling again with the same number finishes
    * a grow that stopped part way; once it is done, it changes nothing and returns `{ unchanged: true }`.
    */
-  async grow(size, { bundlePath, githubToken, deployKey, providerKey, mcpSecrets, evidenceTokens, timeoutMs = 300000, pollMs = 5000 } = {}) {
+  async grow(size, { bundlePath, githubToken, deployKey, providerKey, mcpSecrets, evidenceTokens, timeoutMs = 300000, pollMs = 5000, signal } = {}) {
     if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
     if (!size || typeof size !== 'object' || Array.isArray(size)) throw new TypeError('Select how many machines the fleet should have: grow({ machines }).');
     const others = Object.keys(size).filter(name => name !== 'machines');
@@ -867,16 +988,18 @@ export class FactoryCloudLiteFleet {
     // New machines first: their runtimes wait for the board until m0 knows their agents.
     const added = [];
     for (let index = from; index < machines; index++) {
+      halt(signal, 'grow');
       // flyctl may remember an older secrets version (see #syncSecrets); a new machine gets the latest one.
       if (!this.state.operations[`m${index}.machine-create`]) await this.#syncSecrets();
       const machine = await this.#createMachine(index, { image: this.state.image, bundlePath, bootstrapPath,
         metadata: { 'factory.bundle': bundleDigest, 'factory.plan': digest } });
       added.push(machine);
     }
-    const load = { digest, bundleDigest, bundlePath, bootstrapPath, settingsSha256, timeoutMs, pollMs, again: 'grow' };
+    const load = { digest, bundleDigest, bundlePath, bootstrapPath, settingsSha256, timeoutMs, pollMs, again: 'grow', signal };
     let updated = 0;
     for (const machine of [...added, this.state.machines[0]]) {
       if (done[machine.id]) continue;
+      halt(signal, 'grow');
       const outcome = await this.#loadSettings(machine, load);
       if (outcome.updated) updated++;
       done[machine.id] = outcome.state; this.state.grow.done = done; this.save();
@@ -893,7 +1016,7 @@ export class FactoryCloudLiteFleet {
    * The settings the runtime on a running machine started with, read with `machine exec` until the runtime runs (its
    * set-up may still be going after a new bundle) or `deadline` passes.
    */
-  async #runtimeSettings(machine, deadline, pollMs, again = 'updatePlan') {
+  async #runtimeSettings(machine, deadline, pollMs, again = 'updatePlan', signal) {
     let problem = 'its runtime did not start';
     for (;;) {
       try {
@@ -911,18 +1034,19 @@ export class FactoryCloudLiteFleet {
         problem = 'the settings check did not get through';
       }
       if (Date.now() >= deadline) throw new Error(`Machine ${machine.name} runs again, but ${problem} in time, so its new settings are not confirmed. Look at it (/data/factory/bootstrap.log), then call ${again} again with the same settings.`);
-      await new Promise(resolve => setTimeout(resolve, pollMs));
+      await pause(pollMs, signal); halt(signal, again);
     }
   }
   async quiesce({ timeoutMs = 120000, attempt = 'default' } = {}) { return this.#stopAgents({ timeoutMs, attempt }); }
   /**
    * Send every agent a durable stop and wait for the proof. With `anyReceipt` an agent that already proved its current
    * session and turn stopped gets no new stop, and whichever stop command proves it counts: at the plan's deadline each
-   * machine stops its own agents at the same moment as the host does.
+   * machine stops its own agents at the same moment as the host does. The agents of the machines in `skip` (m<i>, ones
+   * that are not running) get no stop and are not waited for: they cannot answer.
    */
-  async #stopAgents({ timeoutMs, attempt, anyReceipt = false }) {
+  async #stopAgents({ timeoutMs, attempt, anyReceipt = false, skip = [] }) {
     if (!/^[a-z0-9-]{3,48}$/.test(attempt)) throw new Error('Select a stable stop attempt identity.');
-    const inventory = agentInventory(this.state.plan);
+    const inventory = agentInventory(this.state.plan).filter(agent => !skip.includes(agent.machine));
     const initial = await this.request('/operator/status');
     const initialById = new Map(initial.agents.map(agent => [agent.id, agent]));
     const stopCommands = new Map();
@@ -939,7 +1063,7 @@ export class FactoryCloudLiteFleet {
     for (;;) {
       const snapshot = await this.request('/operator/status');
       const byId = new Map(snapshot.agents.map(agent => [agent.id, agent]));
-      const allStopped = snapshot.agents.length === inventory.length && inventory.every(expected => {
+      const allStopped = snapshot.agents.length === agentInventory(this.state.plan).length && inventory.every(expected => {
         const agent = byId.get(expected.id);
         const native = agent?.nativeRuntime;
         const receipt = native?.operatorStopReceipt;
@@ -959,7 +1083,7 @@ export class FactoryCloudLiteFleet {
       if (allStopped) {
         this.state.quiescedAt = new Date().toISOString(); this.save(); return { agents: inventory.length, quiescedAt: this.state.quiescedAt };
       }
-      if (Date.now() >= deadline) throw new Error('Original agents have not all acknowledged stop; retain the live fleet and inspect its commands.');
+      if (Date.now() >= deadline) throw Object.assign(new Error('Original agents have not all acknowledged stop; retain the live fleet and inspect its commands.'), { code: 'STOP_UNCONFIRMED' });
       await new Promise(resolve => setTimeout(resolve, 1000));
     }
   }
@@ -1046,12 +1170,23 @@ export class FactoryCloudLiteFleet {
     const cycle = name ? `.${name}` : this.state.startAttempt ? `.${this.state.startAttempt}` : '';
     const failed = [];
     try {
+      // A machine whose creation had an unknown outcome may run although the journal never recorded it: found by name,
+      // it is stopped with the others. When the provider cannot be asked, the error names it as not stopped.
+      const uncertain = this.#uncertainNames();
+      if (uncertain.length) {
+        try {
+          const { problems } = this.#adoptUncertain(JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']) || '[]'));
+          if (problems.length) throw new Error(problems.join(' '));
+        } catch (error) {
+          for (const name of this.#uncertainNames()) failed.push({ machine: { name }, error });
+        }
+      }
       for (const machine of [...this.state.machines].reverse()) {
         try { await this.#stopMachineOnce(machine, `${machine.id}.stop${cycle}`); } catch (error) { failed.push({ machine, error }); }
       }
       if (failed.length) {
         throw Object.assign(new Error(`Could not stop ${failed.map(({ machine, error }) => `${machine.name ?? machine.id} (${redact(error.message, this.knownSecrets)})`).join(', ')}. Every other machine is stopped; call stop() again to retry.`,
-          { cause: failed[0].error }), { machineIds: failed.map(({ machine }) => machine.id) });
+          { cause: failed[0].error }), { machineIds: failed.map(({ machine }) => machine.id).filter(Boolean), machineNames: failed.map(({ machine }) => machine.name ?? machine.id) });
       }
       this.state.status = 'stopped'; this.save();
     } finally { await this.disconnect().catch(() => {}); }
@@ -1061,11 +1196,7 @@ export class FactoryCloudLiteFleet {
    * is unknown (a lost answer, a host that died) is sent again, under an entry of its own.
    */
   async #stopMachineOnce(machine, key) {
-    if (existsSync(this.journalPath)) this.state = JSON.parse(readFileSync(this.journalPath, 'utf8'));
-    const open = entry => { const prior = this.state.operations[entry]; return prior ? prior.state !== 'succeeded' : existsSync(join(this.directory, 'intents', `${hash(entry)}.json`)); };
-    let entry = key;
-    for (let attempt = 2; open(entry); attempt++) entry = `${key}.retry-${attempt}`;
-    return this.stage(entry, async () => {
+    return this.#repeatable(key, async () => {
       try { await this.fly(['machine', 'stop', machine.id, '--app', this.state.plan.app]); }
       catch (error) {
         let found;
@@ -1088,10 +1219,27 @@ export class FactoryCloudLiteFleet {
     if(this.state.shutdownIntent && this.state.status!=='retired'){await this.recheckEvidence();await this.stopVerifiedResources({timeoutMs:providerTimeoutMs});}
     const expected=agentInventory(this.state.plan);
     const stopped=snapshot=>snapshot.agents.length===expected.length && expected.every(wanted=>provenStopped(snapshot.agents.find(a=>a.id===wanted.id)));
-    if(this.state.status!=='stopped' && this.state.status!=='retired'){
+    if(!this.state.shutdownIntent && this.state.status!=='retired'){
+      // Machines stopped by stop() or a pause have no stop proof and no sealed evidence: such a fleet is not shut down
+      // for good. Its machines are made sure to be stopped, and the error says how to verify it.
+      if(this.state.status==='stopped')return this.#stopUnverified(new Error('its machines were stopped without a stop proof of its agents and without sealed evidence'));
+      // A machine that does not run (parked, failing, stopped by hand) cannot stop its agents or seal its evidence:
+      // the agents on the running machines are stopped, and then the machines, without a verified shutdown.
+      const down=(await this.machineStates()).filter(machine=>!RUNNING.has(machine.state)).map(machine=>`m${indexOf(machine.name)}`);
+      if(down.length){
+        try{await this.#stopAgents({attempt,timeoutMs,anyReceipt:true,skip:down});}
+        catch(error){this.event('shutdown.agents_unconfirmed',{error:redact(error.message,this.knownSecrets)});}
+        return this.#stopUnverified(new Error(`${down.join(', ')} ${down.length>1?'do':'does'} not run, so ${down.length>1?'their':'its'} final evidence cannot be sealed`));
+      }
       let snapshot=await this.request('/operator/status');
-      if(!stopped(snapshot)){await this.#stopAgents({attempt,timeoutMs,anyReceipt:true});snapshot=await this.request('/operator/status');}
-      if(!stopped(snapshot))throw new Error('Native stop proof is incomplete. Preserve original machines.');
+      try{
+        if(!stopped(snapshot)){await this.#stopAgents({attempt,timeoutMs,anyReceipt:true});snapshot=await this.request('/operator/status');}
+        if(!stopped(snapshot))throw new Error('Native stop proof is incomplete. Preserve original machines.');
+      }catch(error){
+        // Receipts that never come do not keep the machines running.
+        if(error.code==='STOP_UNCONFIRMED' || /stop proof is incomplete/.test(error.message))return this.#stopUnverified(error);
+        throw error;
+      }
       const seal=await this.request('/operator/evidence-seal',{runId:this.state.plan.runId});
       if(!seal.sealed)throw new Error('Final collection seal is unconfirmed.');
       this.state.shutdownSessions=snapshot.agents.map(agent=>({agentId:agent.id,threadId:agent.nativeRuntime.threadId,stopId:agent.nativeRuntime.operatorStopReceipt.commandId}));this.save();
@@ -1127,6 +1275,22 @@ export class FactoryCloudLiteFleet {
     }
     return {status:this.state.status,shutdownVerifiedAt:this.state.shutdownVerifiedAt,evidence:this.state.verifiedEvidence};
   }
+  /**
+   * A shutdown that cannot be verified (`cause` says why) still stops every machine: volumes, sessions and the board
+   * stay, nothing runs on. Always throws, with code SHUTDOWN_UNVERIFIED: no shutdownVerifiedAt is recorded, so retire()
+   * keeps refusing. Starting the fleet again and calling verifiedShutdown() verifies it.
+   */
+  async #stopUnverified(cause) {
+    const why = redact(cause?.message ?? String(cause), this.knownSecrets);
+    try { await this.stop({ cycle: `unverified-${Date.now().toString(36)}` }); }
+    catch (error) {
+      throw Object.assign(new Error(`The shutdown could not be verified (${why}), and the machines could not all be stopped either: ${error.message}`, { cause: error }),
+        { code: 'SHUTDOWN_UNVERIFIED', machineIds: error.machineIds ?? [], machineNames: error.machineNames ?? [] });
+    }
+    this.event('shutdown.unverified', { error: why });
+    throw Object.assign(new Error(`The shutdown could not be verified (${why}). Every machine is stopped all the same; volumes, sessions and the board stay. To verify it, start the fleet again and call verifiedShutdown().`, { cause }),
+      { code: 'SHUTDOWN_UNVERIFIED', stopped: true });
+  }
   async recheckEvidence(){
     if(this.state.verifiedEvidence?.receipts?.length!==this.state.plan.machines)throw new Error('Incomplete verified evidence census.');
     const tokens=JSON.parse(readFileSync(join(this.directory,'evidence-credentials.json')));
@@ -1161,61 +1325,140 @@ export class FactoryCloudLiteFleet {
     }
     this.state.status='stopped';this.state.shutdownVerifiedAt=new Date().toISOString();this.save();
   }
-  /** Run this supervisor in a durable host process. No implicit duration or model calls. */
-  async supervise({ shouldStop, signal, intervalMs = 15000, platform = process.platform, ...shutdownOptions } = {}) {
+  /**
+   * Run this supervisor in a durable host process. No implicit duration or model calls.
+   *
+   * The deadline is checked first in every round, before anything is read, so a read that fails cannot keep the fleet
+   * from stopping on time. Reads from the coordinator that fail (a lost connection, m0 restarting) pass: with a deadline
+   * every failed read does, until the deadline; without one, `readRounds` of them in a row. Once the supervisor decides
+   * to shut down (deadline, signal or `shouldStop`), the machines stop in the end even when the shutdown cannot be
+   * verified: then supervise() ends with a SHUTDOWN_UNVERIFIED error, and the machines are stopped. A shutdown that is
+   * pending after the deadline (evidence not final yet) is tried again each round for `graceMs`, then the same happens.
+   */
+  async supervise({ shouldStop, signal, intervalMs = 15000, platform = process.platform, readRounds = READ_ROUNDS, graceMs = SHUTDOWN_GRACE_MS, ...shutdownOptions } = {}) {
     if(!this.state.plan.collection || !this.state.plan.shutdown && typeof shouldStop!=='function' && !signal)throw new Error('Configure collection and an explicit completion predicate, deadline or abort signal.');
     if(!Number.isSafeInteger(intervalMs)||intervalMs<1000)throw new TypeError('Supervisor interval must be at least 1000 ms.');
-    let busy=0;
+    if(!Number.isSafeInteger(readRounds)||readRounds<0||!Number.isSafeInteger(graceMs)||graceMs<0)throw new TypeError('readRounds and graceMs are whole numbers of at least 0.');
+    const deadline=this.state.plan.shutdown?Date.parse(this.state.plan.shutdown.deadlineUtc):null;
+    const passed=()=>deadline!==null && Date.now()>=deadline;
+    let busy=0,unread=0,pendingSince=null;
     for(;;){
       try{
-        if(this.state.shutdownIntent)return await this.verifiedShutdown(shutdownOptions);
-        // A local file that was briefly unavailable (on Windows, one a follower is reading) does not end the
-        // supervisor: the next round observes again, and the deadline below is still checked this round.
+        if(this.state.shutdownIntent || signal?.aborted || passed())return await this.#finalShutdown(shutdownOptions);
         let snapshot,observed=true;
-        try{snapshot=await this.observe();busy=0;}
-        catch(error){if(platform!=='win32'||!fileError(error)||++busy>BUSY_ROUNDS)throw error;observed=false;this.event('observe.failed',{error:error.message,code:error.code});}
-        if(signal?.aborted || this.state.plan.shutdown && Date.now()>=Date.parse(this.state.plan.shutdown.deadlineUtc) || observed && shouldStop && await shouldStop(snapshot))return await this.verifiedShutdown(shutdownOptions);
-      }catch(error){if(!['EVIDENCE_PENDING','SHUTDOWN_PENDING'].includes(error.code)||signal?.aborted)throw error;this.event('shutdown.pending',{error:error.message});}
+        try{snapshot=await this.observe();busy=0;unread=0;}
+        catch(error){
+          // A local file that was briefly unavailable (on Windows, one a follower is reading), or a coordinator that
+          // did not answer, does not end the supervisor: the next round observes again, after checking the deadline.
+          const local=platform==='win32' && fileError(error) && ++busy<=BUSY_ROUNDS;
+          const read=!local && (deadline!==null || COORDINATOR_ERRORS.has(error) && ++unread<=readRounds);
+          if(!local && !read)throw error;
+          observed=false;this.event('observe.failed',{error:redact(error.message,this.knownSecrets),code:error.code,status:error.status});
+        }
+        if(observed && shouldStop && await shouldStop(snapshot))return await this.#finalShutdown(shutdownOptions);
+      }catch(error){
+        if(!PENDING.includes(error.code)||signal?.aborted)throw error;
+        this.event('shutdown.pending',{error:error.message});
+        // Past the deadline, a shutdown that stays pending does not keep the machines running for ever.
+        if(passed()){pendingSince??=Date.now();if(Date.now()-pendingSince>=graceMs)return await this.#stopUnverified(error);}
+      }
       await new Promise(accept=>{const finish=()=>{clearTimeout(timer);signal?.removeEventListener('abort',finish);accept();};const timer=setTimeout(finish,intervalMs);signal?.addEventListener('abort',finish,{once:true});});
+    }
+  }
+  /** The supervisor's shutdown: verified where it can be; where it cannot, the machines stop all the same (SHUTDOWN_UNVERIFIED). */
+  async #finalShutdown(options) {
+    try { return await this.verifiedShutdown(options); }
+    catch (error) {
+      if (PENDING.includes(error.code) || error.code === 'SHUTDOWN_UNVERIFIED') throw error;
+      return this.#stopUnverified(error);
     }
   }
   async retire() {
     if(this.state.plan.collection && (!this.state.shutdownVerifiedAt || !this.state.verifiedEvidence?.receipts?.length))throw new Error('Verify final archive receipts and provider shutdown before retiring continuous-collection volumes.');
     if(this.state.plan.collection && this.state.status!=='retired')await this.recheckEvidence();
     if (this.state.plan.existingApp) return this.retireOwnedResources();
-    if (this.state.operations['app.retire']?.state !== 'succeeded') {
-      const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', this.state.plan.app, '--json']));
-      const volumes = JSON.parse(await this.fly(['volumes', 'list', '--app', this.state.plan.app, '--json']));
-      // A deployment can stop part way, so what this journal created is the inventory, not the plan's full size.
-      // A Machine whose creation has an unknown outcome still proves itself by its run label.
-      const journaledVolumes = new Set(Object.entries(this.state.operations).filter(([key, operation]) => /^m\d+\.volume$/.test(key) && operation.state === 'succeeded').map(([, operation]) => operation.result?.id));
-      const uncertainMachines = new Set(Object.entries(this.state.operations).filter(([key, operation]) => /^m\d+\.machine-create$/.test(key) && operation.state !== 'succeeded').map(([key]) => `factory-${this.state.plan.runId}-${key.split('.')[0]}`));
-      const labelled = value => value.config?.metadata?.['factory.run'] === this.state.plan.runId;
-      if (inventory.some(value => !labelled(value) || !(this.state.machines.some(machine => machine.id === value.id && machine.name === value.name && value.config?.mounts?.some(mount => mount.volume === machine.volumeId)) || uncertainMachines.has(value.name)))
-        || volumes.some(value => !journaledVolumes.has(value.id))) {
-        throw new Error('Retirement requires the exact original Machine and volume inventory; retain resources whose ownership differs.');
-      }
-    }
+    const app = this.state.plan.app;
     try {
-      await this.stage('app.retire', async () => { await this.fly(['apps', 'destroy', this.state.plan.app, '--yes']); return { app: this.state.plan.app, retired: true }; });
+      if (!this.#succeeded('app.retire')) {
+        let inventory, volumes;
+        try {
+          inventory = JSON.parse(await this.fly(['machine', 'list', '--app', app, '--json']));
+          volumes = JSON.parse(await this.fly(['volumes', 'list', '--app', app, '--json']));
+        } catch (error) {
+          // An earlier retire whose answer was lost may have deleted the app already: then there is nothing left to check.
+          if (!this.#open('app.retire') || await this.#appListed(app).catch(() => true)) throw error;
+          inventory = []; volumes = [];
+        }
+        // A deployment can stop part way, so what this journal created is the inventory, not the plan's full size.
+        // A Machine whose creation has an unknown outcome still proves itself by its run label.
+        const journaledVolumes = new Set(Object.entries(this.state.operations).filter(([key, operation]) => /^m\d+\.volume$/.test(key) && operation.state === 'succeeded').map(([, operation]) => operation.result?.id));
+        const uncertainMachines = new Set(this.#uncertainNames());
+        const labelled = value => value.config?.metadata?.['factory.run'] === this.state.plan.runId;
+        if (inventory.some(value => !labelled(value) || !(this.state.machines.some(machine => machine.id === value.id && machine.name === value.name && value.config?.mounts?.some(mount => mount.volume === machine.volumeId)) || uncertainMachines.has(value.name)))
+          || volumes.some(value => !journaledVolumes.has(value.id))) {
+          throw new Error('Retirement requires the exact original Machine and volume inventory; retain resources whose ownership differs.');
+        }
+      }
+      // Deleting an app twice does no harm: a delete whose answer was lost is sent again, and one the provider refuses
+      // counts as done only when the app is no longer listed.
+      await this.#repeatable('app.retire', async () => {
+        try { await this.fly(['apps', 'destroy', app, '--yes']); }
+        catch (error) { if (await this.#appListed(app).catch(() => true)) throw error; }
+        return { app, retired: true };
+      });
       this.state.status = 'retired'; this.save();
     } finally { await this.disconnect().catch(() => {}); }
   }
+  /** Whether the provider still lists the app `app`. */
+  async #appListed(app) {
+    const apps = JSON.parse(await this.fly(['apps', 'list', '--json']) || '[]');
+    if (!Array.isArray(apps)) throw new Error('The provider\'s app list could not be read.');
+    return apps.some(value => (value.Name ?? value.name ?? value.ID ?? value.id) === app);
+  }
+  /**
+   * Delete one machine or volume of the fleet's journal. A delete is safe to repeat: one whose answer was lost is sent
+   * again under an entry of its own, and one the provider refuses counts as done when the provider no longer lists it.
+   */
+  async #destroy(kind, id) {
+    const app = this.state.plan.app;
+    return this.#repeatable(`${id}.destroy`, async () => {
+      try {
+        if (kind === 'machine') await this.fly(['machine', 'destroy', id, '--app', app, '--force']);
+        else await this.fly(['volumes', 'destroy', id, '--app', app, '--yes']);
+      }
+      catch (error) {
+        let seen;
+        try {
+          const listed = kind === 'machine' ? await this.fly(['machine', 'list', '--app', app, '--json']) : await this.fly(['volumes', 'list', '--app', app, '--json']);
+          seen = JSON.parse(listed || '[]').find(value => (value.id ?? value.ID) === id);
+        } catch { throw error; }
+        if (seen && !['destroyed', 'destroying', 'pending_destroy'].includes(seen.state ?? seen.State)) throw error;
+      }
+      return kind === 'machine' ? { machineId: id, destroyed: true } : { volumeId: id, destroyed: true };
+    });
+  }
   /**
    * Retirement inside an existing app: the app stays. Only this run's own Machines (by run label and journal)
-   * and the volumes this journal created are deleted; anything else in the app is never touched.
+   * and the volumes this journal created are deleted; anything else in the app is never touched. Every one is tried;
+   * the error names those that could not be deleted, and calling retire() again tries them again.
    */
   async retireOwnedResources() {
     const plan = this.state.plan;
     try {
       const inventory = JSON.parse(await this.fly(['machine', 'list', '--app', plan.app, '--json']) || '[]');
-      const uncertain = new Set(Object.entries(this.state.operations).filter(([key, operation]) => /^m\d+\.machine-create$/.test(key) && operation.state !== 'succeeded').map(([key]) => `factory-${plan.runId}-${key.split('.')[0]}`));
+      const uncertain = new Set(this.#uncertainNames());
       const labelled = value => value.config?.metadata?.['factory.run'] === plan.runId;
       const owned = inventory.filter(value => labelled(value) && (this.state.machines.some(machine => machine.id === value.id && machine.name === value.name) || uncertain.has(value.name)));
-      for (const machine of owned) await this.stage(`${machine.id}.destroy`, async () => { await this.fly(['machine', 'destroy', machine.id, '--app', plan.app, '--force']); return { machineId: machine.id, destroyed: true }; });
+      const failed = [];
+      for (const machine of owned) {
+        try { await this.#destroy('machine', machine.id); } catch (error) { failed.push(`machine ${machine.name ?? machine.id} (${redact(error.message, this.knownSecrets)})`); }
+      }
       const volumes = JSON.parse(await this.fly(['volumes', 'list', '--app', plan.app, '--json']) || '[]');
       const journaled = new Set(Object.entries(this.state.operations).filter(([key, operation]) => /^m\d+\.volume$/.test(key) && operation.state === 'succeeded').map(([, operation]) => operation.result?.id));
-      for (const volume of volumes.filter(value => journaled.has(value.id))) await this.stage(`${volume.id}.destroy`, async () => { await this.fly(['volumes', 'destroy', volume.id, '--app', plan.app, '--yes']); return { volumeId: volume.id, destroyed: true }; });
+      for (const volume of volumes.filter(value => journaled.has(value.id))) {
+        try { await this.#destroy('volume', volume.id); } catch (error) { failed.push(`volume ${volume.id}${volume.name ? ` (${volume.name})` : ''} (${redact(error.message, this.knownSecrets)})`); }
+      }
+      if (failed.length) throw new Error(`Could not delete ${failed.join(', ')}. Everything else of this run is deleted; call retire() again to retry.`);
       // A volume whose creation had an unknown outcome may exist. Its name alone does not prove it is this run's in a shared
       // app, so it is not deleted here, but the run is not called retired while one that may be its own is still there.
       const unclear = new Set(Object.entries(this.state.operations).filter(([key, operation]) => /^m\d+\.volume$/.test(key) && operation.state !== 'succeeded').map(([key]) => `factory_${key.split('.')[0]}`));

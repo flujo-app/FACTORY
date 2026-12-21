@@ -211,7 +211,8 @@ test('in an app shared with others, the final shutdown looks only at this run\'s
   shared.fleet.state.shutdownIntent = { createdAt: 'now', evidence: [] }; shared.fleet.save();
   await shared.fleet.stopVerifiedResources({ timeoutMs: 5000 });
   assert.deepEqual([...shared.states.values()], ['stopped', 'stopped', 'stopped']); assert.equal(shared.sent.includes('theirs'), false);
-  delete shared.fleet.state.shutdownIntent; shared.fleet.state.plan.collection = {};
+  // A second call (as after a lost answer) checks the stop again, also only for this run's machines.
+  shared.fleet.state.plan.collection = {}; shared.fleet.recheckEvidence = async () => {};
   assert.equal((await shared.fleet.verifiedShutdown()).status, 'stopped');
   // In the fleet's own app, and for an unknown machine under this run's label, it still refuses.
   const own = threeMachines(); own.others.push(other); own.fleet.state.shutdownIntent = {};
@@ -231,4 +232,156 @@ test('in an app shared with others, a volume whose creation had an unknown outco
   volumes = volumes.slice(1);
   await fleet.retire();
   assert.equal(fleet.state.status, 'retired'); assert.deepEqual(destroyed, []);
+});
+
+/* ---------------- shutdown, supervise and retire paths that must end with stopped machines (FACTORY#165) ---------------- */
+const uuid = (n, kind) => `01a1394${n}-1da9-76a1-0a6e-${kind}f0c060ec3a4`;
+/** An agent of machine m<index> that is idle; with `proven`, its stop receipt is on the board. */
+function agentOn(index, { proven = false } = {}) {
+  const base = { threadId: uuid(index, 'a'), threadStatus: 'idle', turnId: uuid(index, 'b'), turnStatus: 'completed' };
+  return { id: `m${index}-a0`, nativeRuntime: { ...base, ...(proven ? { operatorStopReceipt: { ...base, commandId: `stop-m${index}` } } : {}) } };
+}
+/** Three machines with evidence collection (and a deadline, when given), whose coordinator answers with `agents()`. */
+function collecting({ deadlineUtc, agents = () => [0, 1, 2].map(index => agentOn(index)) } = {}) {
+  const setup = threeMachines({ collection: { url: 'https://archive.invalid' }, ...(deadlineUtc ? { shutdown: { deadlineUtc } } : {}) });
+  const commands = [], events = [];
+  setup.fleet.onEvent = event => events.push(event);
+  setup.fleet.command = async agent => { commands.push(agent); return { recorded: true }; };
+  setup.fleet.request = async path => { if (path === '/operator/status') return { traceSequence: 0, agents: agents() }; throw new Error(`unexpected ${path}`); };
+  return { ...setup, commands, events };
+}
+
+test('supervise checks the deadline before it reads, goes on through failed reads, and a passed deadline stops every machine (#165)', async () => {
+  // A deadline in the past and a coordinator read that fails: supervise() ended with the read error, and nothing stopped.
+  const reset = async () => { throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }); };
+  const past = collecting({ deadlineUtc: new Date(Date.now() - 60000).toISOString() });
+  past.fleet.request = reset;
+  await assert.rejects(past.fleet.supervise({ intervalMs: 1000 }), error => error.code === 'SHUTDOWN_UNVERIFIED' && /read ECONNRESET/.test(error.message) && /Every machine is stopped/.test(error.message));
+  assert.deepEqual([...past.states.values()], ['stopped', 'stopped', 'stopped']);
+  assert.equal(past.fleet.state.shutdownVerifiedAt, undefined);
+  // A deadline still ahead: failed reads pass, round after round, until it comes.
+  const soon = collecting({ deadlineUtc: new Date(Date.now() + 1500).toISOString() });
+  soon.fleet.request = reset;
+  await assert.rejects(soon.fleet.supervise({ intervalMs: 1000 }), error => error.code === 'SHUTDOWN_UNVERIFIED');
+  assert.ok(soon.events.filter(event => event.type === 'observe.failed').length >= 1);
+  assert.deepEqual([...soon.states.values()], ['stopped', 'stopped', 'stopped']);
+});
+
+test('without a deadline, a coordinator that does not answer is waited for a few rounds, not ended on at once (#165)', async t => {
+  let reads = 0;
+  const { fleet } = await fleetWithCoordinator(t, () => { reads++; return { status: 503, body: { error: 'restarting' } }; });
+  fleet.state.plan.collection = { url: 'https://archive.invalid' }; fleet.save();
+  const events = []; fleet.onEvent = event => events.push(event);
+  await assert.rejects(fleet.supervise({ intervalMs: 1000, readRounds: 1, shouldStop: () => false }), error => error.status === 503);
+  assert.equal(reads, 2, 'one failed read passed, the next one in a row ended it');
+  assert.equal(events.filter(event => event.type === 'observe.failed').length, 1);
+  await fleet.disconnect();
+});
+
+test('a shutdown skips the agents of machines that do not run, and stops the running machines without their proof (#165)', async () => {
+  // It waited for receipts from m2's agents, which never come, and threw: m0 and m1 kept running.
+  const parked = collecting({ agents: () => [agentOn(0, { proven: true }), agentOn(1, { proven: true }), agentOn(2)] });
+  parked.states.set('id2', 'stopped');
+  await assert.rejects(parked.fleet.verifiedShutdown({ timeoutMs: 0 }), error => error.code === 'SHUTDOWN_UNVERIFIED' && /m2 does not run/.test(error.message));
+  assert.deepEqual(parked.commands, [], 'no stop for an agent that cannot answer');
+  assert.deepEqual([...parked.states.values()], ['stopped', 'stopped', 'stopped']);
+  assert.equal(parked.fleet.state.shutdownIntent, undefined);
+  // Every machine runs, but receipts never come: the machines stop all the same.
+  const silent = collecting();
+  await assert.rejects(silent.fleet.verifiedShutdown({ timeoutMs: 0 }), error => error.code === 'SHUTDOWN_UNVERIFIED' && /not all acknowledged stop/.test(error.message));
+  assert.deepEqual(silent.commands, ['m0-a0', 'm1-a0', 'm2-a0']);
+  assert.deepEqual([...silent.states.values()], ['stopped', 'stopped', 'stopped']);
+  assert.equal(silent.fleet.state.shutdownVerifiedAt, undefined);
+});
+
+test('a fleet stopped by stop() or a pause is not called shut down without proof, and machines that run again are stopped (#165)', async () => {
+  // verifiedShutdown() skipped the stop proof, the seal and the evidence for a stopped fleet and still returned shutdownVerifiedAt.
+  const { fleet, states } = collecting();
+  await fleet.stop();
+  states.set('id1', 'started'); // a resume that started some machines and failed on the others
+  await assert.rejects(fleet.verifiedShutdown(), error => error.code === 'SHUTDOWN_UNVERIFIED' && /without a stop proof/.test(error.message));
+  assert.deepEqual([...states.values()], ['stopped', 'stopped', 'stopped']);
+  assert.equal(fleet.state.shutdownVerifiedAt, undefined);
+  await assert.rejects(fleet.retire(), /Verify final archive receipts/);
+});
+
+test('a start tries every machine: one in failed or suspended state starts, one the provider refuses is named (#165)', async () => {
+  const { fleet, states } = threeMachines();
+  await fleet.stop();
+  states.set('id0', 'failed'); states.set('id1', 'suspended');
+  const run = fleet.execute;
+  let refuseStart = true;
+  fleet.execute = async (bin, args, options) => { if (args[1] === 'start' && args[2] === 'id1' && refuseStart) throw new Error('HTTP 503'); return run(bin, args, options); };
+  await assert.rejects(fleet.start({ attempt: 'resume-1' }), error => /Could not start factory-lite-conn-m1 \(HTTP 503\)/.test(error.message) && error.machineIds.join() === 'id1');
+  assert.deepEqual([...states.values()], ['started', 'suspended', 'started'], 'm2 started although m1 did not');
+  refuseStart = false;
+  await fleet.start({ attempt: 'resume-1' });
+  assert.deepEqual([...states.values()], ['started', 'started', 'started']);
+  assert.equal(fleet.state.status, 'provisioned');
+});
+
+/** A provider for retire(): machines, volumes and apps that a delete removes, where a delete can fail or lose its answer. */
+function retiring(overrides = {}) {
+  const { fleet } = threeMachines(overrides);
+  const world = {
+    apps: new Set([fleet.state.plan.app]),
+    machines: new Map(['id0', 'id1', 'id2'].map((id, index) => [id, { id, name: `factory-lite-conn-m${index}`, state: 'stopped', config: { metadata: { 'factory.run': 'lite-conn' }, mounts: [{ volume: `v${index}` }] } }])),
+    volumes: new Map(['v0', 'v1', 'v2'].map((id, index) => [id, { id, name: `factory_m${index}` }])),
+    refuse: new Map(), lose: new Set(), sent: [],
+  };
+  for (const index of [0, 1, 2]) fleet.state.operations[`m${index}.volume`] = { state: 'succeeded', result: { id: `v${index}` } };
+  fleet.save();
+  fleet.execute = async (_bin, args) => {
+    const [noun, verb, id] = args, key = `${noun} ${verb} ${id}`;
+    if (noun === 'apps' && verb === 'list') return JSON.stringify([...world.apps].map(Name => ({ Name })));
+    if (noun === 'machine' && verb === 'list') { if (!world.apps.has(fleet.state.plan.app)) throw new Error('Could not find App'); return JSON.stringify([...world.machines.values()]); }
+    if (noun === 'volumes' && verb === 'list') return JSON.stringify([...world.volumes.values()]);
+    if (verb === 'destroy') {
+      world.sent.push(key);
+      if (world.refuse.get(key) > 0) { world.refuse.set(key, world.refuse.get(key) - 1); throw new Error('HTTP 502'); }
+      if (noun === 'apps') { if (!world.apps.delete(id)) throw new Error('Could not find App'); }
+      else if (!(noun === 'machine' ? world.machines : world.volumes).delete(id)) throw new Error('not found');
+      if (world.lose.delete(key)) throw new Error('net/http: timeout awaiting response headers');
+    }
+    return '';
+  };
+  return { fleet, world };
+}
+
+test('deletes in retire() can be retried: a refused one is named and sent again, a lost answer counts once the provider shows it gone (#165)', async () => {
+  // One failed delete left its journal entry unknown, and every later retire() refused before it reached the volumes.
+  const shared = retiring({ existingApp: true });
+  shared.world.refuse.set('machine destroy id1', 1); shared.world.refuse.set('volumes destroy v1', 1); shared.world.lose.add('volumes destroy v0');
+  await assert.rejects(shared.fleet.retire(), /Could not delete machine factory-lite-conn-m1 \(HTTP 502\), volume v1 \(factory_m1\)/);
+  assert.notEqual(shared.fleet.state.status, 'retired');
+  assert.deepEqual([...shared.world.machines.keys()], ['id1']); assert.deepEqual([...shared.world.volumes.keys()], ['v1']);
+  await shared.fleet.retire();
+  assert.equal(shared.fleet.state.status, 'retired');
+  assert.deepEqual([shared.world.machines.size, shared.world.volumes.size], [0, 0]);
+  assert.equal(shared.fleet.state.operations['id1.destroy.retry-2'].state, 'succeeded');
+  assert.equal(shared.world.sent.filter(call => call === 'volumes destroy v0').length, 1, 'a delete whose answer was lost and that is gone is not sent again');
+  // The fleet's own app: a refused delete is sent again by the next retire(), and one whose answer was lost counts once
+  // the app is no longer listed.
+  const own = retiring(), app = own.fleet.state.plan.app;
+  own.world.refuse.set(`apps destroy ${app}`, 1); own.world.lose.add(`apps destroy ${app}`);
+  await assert.rejects(own.fleet.retire(), /HTTP 502/);
+  assert.equal(own.world.apps.size, 1);
+  await own.fleet.retire();
+  assert.deepEqual([own.fleet.state.status, own.world.apps.size], ['retired', 0]);
+  // A process that died while the app was being deleted: its entry stays open and the app is gone, so the inventory
+  // can no longer be read. The next retire() asks whether the app is still listed instead of refusing for good.
+  const died = retiring();
+  died.fleet.state.operations['app.retire'] = { state: 'running', startedAt: new Date().toISOString() }; died.fleet.save();
+  died.world.apps.clear();
+  const reopened = new FactoryCloudLiteFleet({ directory: died.fleet.directory, infrastructure: {}, execute: died.fleet.execute });
+  await reopened.retire();
+  assert.equal(reopened.state.status, 'retired');
+  assert.equal(reopened.state.operations['app.retire.retry-2'].state, 'succeeded');
+  // While the app is still listed, an inventory that cannot be read still refuses.
+  const listed = retiring();
+  listed.fleet.state.operations['app.retire'] = { state: 'unknown' }; listed.fleet.save();
+  const read = listed.fleet.execute;
+  listed.fleet.execute = async (bin, args, options) => { if (args[0] === 'machine' && args[1] === 'list') throw new Error('HTTP 500'); return read(bin, args, options); };
+  await assert.rejects(listed.fleet.retire(), /HTTP 500/);
+  assert.equal(listed.world.apps.size, 1);
 });

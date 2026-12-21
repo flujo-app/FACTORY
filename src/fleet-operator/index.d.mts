@@ -13,6 +13,8 @@ export interface OperatorSettings {
   /** Passed to updatePlan and grow: how long one machine may take to run again, and how often it is checked. */
   timeoutMs?: number; pollMs?: number;
   feedLines?: number; staleLockMinutes?: number;
+  /** The most machines a resize may ask for (default and highest value 100; autoscale.maxMachines must not be above it). */
+  maxMachines?: number;
 }
 export interface OperatorKeys { providerKey?: string; deployKey?: string; githubToken?: string; mcpSecrets?: Record<string, string>; evidenceTokens?: Record<string, string> }
 export interface OperatorAutoscaleOptions {

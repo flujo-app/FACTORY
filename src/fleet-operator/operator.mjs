@@ -18,10 +18,14 @@ import { autoscalePolicy, decide } from '../pools/autoscale.mjs';
  */
 export const OPERATOR_DEFAULTS = Object.freeze({
   intervalMs: 60000, maxRestarts: 3, restartWindowMinutes: 60, retryMinutes: 5, maxAttempts: 3, drainMinutes: 120,
-  timeoutMs: 300000, pollMs: 5000, feedLines: 5000, staleLockMinutes: 10,
+  timeoutMs: 300000, pollMs: 5000, feedLines: 5000, staleLockMinutes: 10, maxMachines: 100,
 });
+/** The most machines a resize may ask for (an operator's `maxMachines` can only lower it). */
+export const RESIZE_MAX_MACHINES = 100;
 /** Fly states of a machine that is down and can be started again. */
 const DOWN = new Set(['stopped', 'failed', 'suspended', 'created']);
+/** States of a machine that does not run: what a pause waits for before it says the machines are stopped. */
+const OFF = new Set([...DOWN, 'missing', 'destroyed']);
 /** Board statuses of a task nobody works on any more. A paused one stays on the board for good. */
 const OFF_BOARD = new Set(['accepted', 'delivered', 'paused', 'cancelled']);
 /** The locks the operators of this process hold, also those of a second copy of this module. */
@@ -100,7 +104,7 @@ export function validateOperatorRequest(request) {
     if (request.bundlePath !== undefined && (!isAbsolute(request.bundlePath) || !existsSync(request.bundlePath))) throw new TypeError('A rollout\'s bundlePath is the absolute path of an existing SDK tarball.');
     if (request.bundlePath === undefined && !Object.keys(changes).length) throw new TypeError('Name what to roll out: a new bundlePath, a reasoningEffort or a modelProvider.');
   }
-  if (request.kind === 'resize' && (!Number.isSafeInteger(request.machines) || request.machines < 1)) throw new TypeError('A resize names how many machines should work: a whole number of at least 1 (m0 always stays).');
+  if (request.kind === 'resize' && (!Number.isSafeInteger(request.machines) || request.machines < 1 || request.machines > RESIZE_MAX_MACHINES)) throw new TypeError(`A resize names how many machines should work: a whole number of at least 1 (m0 always stays) and at most ${RESIZE_MAX_MACHINES}.`);
   if (request.kind === 'clear' && (typeof request.machine !== 'string' || !/^m\d+$/.test(request.machine))) throw new TypeError('Name the machine to clear, for example m3.');
   if (request.by !== undefined && request.by !== null && (!plainText(request.by, LIMITS.by) || /[\n\r\t]/.test(request.by))) throw new TypeError(`by names who sent the request: one line of 1 to ${LIMITS.by} characters.`);
   if (request.kind === 'pause' && !plainText(request.why, LIMITS.why)) throw new TypeError(`A pause says why, in 1 to ${LIMITS.why} characters (shown while the fleet is paused).`);
@@ -172,6 +176,8 @@ export class FleetOperator {
     for (const name of ['intervalMs', 'maxRestarts', 'restartWindowMinutes', 'retryMinutes', 'maxAttempts', 'drainMinutes', 'timeoutMs', 'pollMs', 'feedLines', 'staleLockMinutes']) {
       if (!Number.isFinite(this.cfg[name]) || this.cfg[name] < 0) throw new TypeError(`${name} must be a number of at least 0.`);
     }
+    if (!Number.isSafeInteger(this.cfg.maxMachines) || this.cfg.maxMachines < 1 || this.cfg.maxMachines > RESIZE_MAX_MACHINES) throw new TypeError(`maxMachines must be a whole number from 1 to ${RESIZE_MAX_MACHINES}.`);
+    if (this.autoscale && this.autoscale.maxMachines > this.cfg.maxMachines) throw new TypeError(`autoscale.maxMachines must be at most maxMachines (${this.cfg.maxMachines}).`);
     Object.assign(this, { fleet, keys, planFile, logger: log, clock: now });
     this.directory = operatorDirectory(fleet.directory);
     mkdirSync(join(this.directory, 'requests'), { recursive: true, mode: 0o700 });
@@ -184,6 +190,8 @@ export class FleetOperator {
     this.#restartAutoscaleClocks(); // nobody watched the fleet while no operator ran
     this.secrets = [];
     this.inFlight = null; this.m0Away = false; this.running = null; this.ticks = 0; this.locked = false; this.problems = [];
+    // Aborted when the operator stops: a running job ends at its next step (see run()).
+    this.halting = new AbortController();
     this.intake = intake && typeof intake.tick !== 'function' ? createIssueIntake({ board: fleetBoard(fleet), ...intake }) : intake;
     // The intake hands work only to teams whose machines are not parked.
     if (this.intake) {
@@ -251,7 +259,6 @@ export class FleetOperator {
     const filed = readdirSync(folder).filter(name => name.endsWith('.json')).sort().map(name => ({ name, request: readJson(join(folder, name)) }));
     const at = ({ request }) => Date.parse(request?.requestedAt) || 0;
     for (const { name, request } of filed.sort((a, b) => at(a) - at(b))) {
-      rmSync(join(folder, name), { force: true });
       const id = typeof request?.id === 'string' ? request.id : name.replace(/\.json$/, '');
       try { this.#accept(validateOperatorRequest(request ?? {})); }
       catch (error) {
@@ -259,7 +266,10 @@ export class FleetOperator {
         this.note('operator.request_refused', `Request ${name} refused: ${errorText(error)}`, { request: id, by: request?.by ?? null });
       }
     }
+    // The files go only once the state that records them is saved: a process that ends in between takes them again (each
+    // id once: #accept skips a request it already took).
     this.#save();
+    for (const { name } of filed) rmSync(join(folder, name), { force: true });
   }
   /** Remember where a request stands, for readFleetOperatorRequest (the last 200). */
   #record(request, status, text) {
@@ -292,11 +302,13 @@ export class FleetOperator {
     if (request.kind === 'pause') {
       const before = this.state.paused, why = request.why.trim();
       if (before?.request && before.request !== request.id && !before.stopped) this.#record({ id: before.request }, 'done', `Replaced by pause request ${request.id}.`);
-      this.state.paused = { since: before?.since ?? at, why, by, request: request.id, stopped: before?.stopped ?? false, stoppedAt: before?.stoppedAt ?? null, tries: before?.tries ?? 0 };
+      // A new pause asks the provider again which machines run: one before it may have said stopped, and a resume that
+      // started only some of them since leaves those running.
+      this.state.paused = { since: before?.since ?? at, why, by, request: request.id, stopped: false, stoppedAt: null, tries: before?.tries ?? 0 };
       this.#restartAutoscaleClocks();
       if (this.state.resume) { this.#record({ id: this.state.resume.request }, 'refused', `The fleet was paused again by request ${request.id} before it was resumed.`); this.state.resume = null; }
       this.note('operator.paused', before ? `Pause reason changed${who}: ${why}` : `Fleet paused${who}: ${why}. Its machines stop${this.running ? ' once the running job ends' : ''}; requests are still taken.`, { why, ...tag });
-      this.#record(request, this.state.paused.stopped ? 'done' : 'running', this.state.paused.stopped ? 'The fleet is paused; its machines are stopped.' : 'Stopping the machines.');
+      this.#record(request, 'running', 'Stopping the machines.');
       return;
     }
     if (request.kind === 'resume') {
@@ -327,6 +339,11 @@ export class FleetOperator {
       return;
     }
     if (this.state.jobs.some(job => job.id === request.id) || this.state.history.some(job => job.id === request.id)) return;
+    if (request.kind === 'resize' && request.machines > this.cfg.maxMachines) {
+      this.#record(request, 'refused', `This operator runs at most ${this.cfg.maxMachines} machines (maxMachines).`);
+      this.note('operator.request_refused', `Request ${request.id} refused: a resize to ${request.machines} machines is over this operator's limit of ${this.cfg.maxMachines}.`, tag);
+      return;
+    }
     const job = { id: request.id, kind: request.kind, by, requestedAt: request.requestedAt ?? at, status: 'pending', attempts: 0 };
     if (request.kind === 'rollout') Object.assign(job, { bundlePath: request.bundlePath ?? null, changes: request.changes ?? {} });
     else job.machines = request.machines;
@@ -394,6 +411,11 @@ export class FleetOperator {
         if (!retired && (paused.stopped || paused.tries > 0 || this.fleet.state?.status === 'stopped')) {
           await this.fleet.start({ attempt: `resume-${resume.request.slice(-40)}-${resume.tries}`, exclude: parkedIds });
         }
+        // A pause filed while the machines were starting stands: the machines stop again in the next round.
+        if (this.state.resume !== resume || this.state.paused !== paused) {
+          this.note('operator.resume_overtaken', 'A pause came in while the machines were starting: they stop again.', { request: resume.request });
+          return this.#save();
+        }
         // Parked machines were left stopped; clear restart counts on all machines.
         for (const record of Object.values(this.state.machines)) {
           record.restarts = []; record.start = null;
@@ -406,6 +428,7 @@ export class FleetOperator {
         this.note('operator.resumed', `Fleet resumed${resume.by ? ` (${resume.by})` : ''} after a pause since ${paused.since}: its machines start, the intake goes on.`, { request: resume.request, by: resume.by ?? null });
       } catch (error) {
         const text = errorText(error, this.secrets);
+        if (this.state.resume !== resume) return this.#save(); // a new pause replaced this resume meanwhile
         this.#problem(`The machines could not be started again: ${text}`);
         this.#record({ id: resume.request }, 'running', `Starting the machines failed (try ${resume.tries}); tried again next round: ${text}`);
         this.note('operator.resume_failed', `The machines could not be started again (try ${resume.tries}); the next round tries again: ${text}`, { request: resume.request });
@@ -415,7 +438,17 @@ export class FleetOperator {
     if (paused.stopped) return;
     paused.tries = (paused.tries ?? 0) + 1;
     try {
-      if (!retired && this.fleet.state?.status !== 'stopped') await this.fleet.stop({ cycle: `pause-${(paused.request ?? 'app').slice(-40)}-${paused.tries}` });
+      if (!retired) {
+        // The provider, not the fleet's journal, says which machines run: after a resume that started only some of
+        // them, the journal still says stopped. Stopped is recorded only once the provider shows none running.
+        const running = machines => machines.filter(machine => !OFF.has(machine.state));
+        if (this.fleet.state?.status !== 'stopped' || running(await this.fleet.machineStates()).length) {
+          await this.fleet.stop({ cycle: `pause-${(paused.request ?? 'app').slice(-40)}-${paused.tries}` });
+          const left = running(await this.fleet.machineStates());
+          if (left.length) throw new Error(`${left.map(machine => `${shortName(machine.name)} (${machine.state})`).join(', ')} still ${left.length > 1 ? 'run' : 'runs'} at the provider.`);
+        }
+      }
+      if (this.state.paused !== paused) return this.#save(); // a new pause came in meanwhile: it asks the provider again
       Object.assign(paused, { stopped: true, stoppedAt: at });
       if (paused.request) this.#record({ id: paused.request }, 'done', 'The fleet is paused; its machines are stopped.');
       this.note('operator.machines_stopped', `Fleet paused: every machine is stopped. Volumes, sessions and the board stay; requests are still taken.`, { request: paused.request ?? null });
@@ -553,8 +586,10 @@ export class FleetOperator {
     if ((busy || !this.lastObservation) && !waited) return;
     // Autoscale parks to save; it never stops a team at work that nobody else can take over from.
     if (record.parked.by === 'autoscale' && this.#tasksNobodyTakes(shortName(machine.name)).length) return;
+    const parked = record.parked;
     try {
       if (!DOWN.has(machine.state)) await this.fleet.stopMachine(machine.id);
+      if (record.parked !== parked) return; // unparked (by a resize) while it was being stopped: that stands
       record.parked = { ...record.parked, draining: false, stoppedAt: iso(this.clock()) };
       this.note('operator.machine_parked', `${shortName(machine.name)} is parked${busy ? ` after ${this.cfg.drainMinutes} minutes with ${busy} piece(s) still open` : ': its team has no work left'}; its volume and sessions stay.`, { machine: shortName(machine.name) });
     } catch (error) { this.note('operator.machine_park_failed', `${shortName(machine.name)} could not be stopped: ${errorText(error, this.secrets)}`); }
@@ -591,6 +626,7 @@ export class FleetOperator {
   #drive() {
     if (this.running) return this.running;
     if (this.state.paused) return null; // jobs wait for the resume
+    if (this.halting.signal.aborted) return null; // the operator is stopping: the next one runs them
     const now = this.clock();
     const job = this.state.jobs.find(value => value.status === 'pending' || value.status === 'retry' && Date.parse(value.nextAt) <= now);
     if (!job) return null;
@@ -620,7 +656,12 @@ export class FleetOperator {
       }
     } catch (error) {
       job.lastError = errorText(error, this.secrets);
-      if (job.attempts >= this.cfg.maxAttempts) {
+      if (this.halting.signal.aborted) {
+        // Stopped with the operator, at a step it can go on from: not a failed try. The next operator finishes it.
+        Object.assign(job, { status: 'pending', attempts: job.attempts - 1 });
+        this.#record(job, 'queued', 'Stopped with the operator where it was; the next operator finishes it.');
+        this.note('operator.job_halted', `${describe(job)}: stopped with the operator; the next operator finishes it from where it stopped.`, { job: job.id });
+      } else if (job.attempts >= this.cfg.maxAttempts) {
         Object.assign(job, { status: 'failed', completedAt: iso(this.clock()) });
         if (job.kind === 'resize' && job.by === 'autoscale') this.#holdAutoscale(job.machines);
         this.#record(job, 'failed', `Failed after ${job.attempts} tries and needs a person: ${job.lastError}`);
@@ -644,7 +685,7 @@ export class FleetOperator {
     if (!bundlePath) throw new Error('No SDK bundle: give the operator the bundlePath the fleet runs, or roll out a new one.');
     // A bundle-only rollout keeps the plan: the same reasoning effort, staged again with the new bundle.
     const changes = Object.keys(job.changes ?? {}).length ? job.changes : { reasoningEffort: plan.reasoningEffort };
-    const result = await this.fleet.updatePlan(changes, { bundlePath, ...await this.#keys(), timeoutMs: this.cfg.timeoutMs, pollMs: this.cfg.pollMs });
+    const result = await this.fleet.updatePlan(changes, { bundlePath, ...await this.#keys(), timeoutMs: this.cfg.timeoutMs, pollMs: this.cfg.pollMs, signal: this.halting.signal });
     this.state.bundlePath = bundlePath;
     return result;
   }
@@ -654,6 +695,7 @@ export class FleetOperator {
     for (const machine of this.fleet.state.machines.slice(0, Math.min(target, plan.machines))) {
       const name = shortName(machine.name), record = this.state.machines[name];
       if (!record?.parked) continue;
+      this.#halted();
       record.parked = null; record.restarts = []; record.failing = null; record.start = null; this.#save();
       await this.fleet.startMachine(machine.id);
       outcome.started.push(name);
@@ -665,13 +707,15 @@ export class FleetOperator {
     const unfinished = this.fleet.state.grow && !this.fleet.state.grow.completedAt ? this.fleet.state.grow : null;
     if (unfinished && target > unfinished.from) {
       if (!this.state.bundlePath) throw new Error('No SDK bundle: give the operator the bundlePath the fleet runs.');
+      this.#halted();
       outcome.grow = await this.fleet.grow({ machines: unfinished.machines },
-        { bundlePath: this.state.bundlePath, ...await this.#keys(), timeoutMs: this.cfg.timeoutMs, pollMs: this.cfg.pollMs });
+        { bundlePath: this.state.bundlePath, ...await this.#keys(), timeoutMs: this.cfg.timeoutMs, pollMs: this.cfg.pollMs, signal: this.halting.signal });
     }
     if (target > this.fleet.state.plan.machines) {
       if (!this.state.bundlePath) throw new Error('No SDK bundle: give the operator the bundlePath the fleet runs.');
+      this.#halted();
       outcome.grow = await this.fleet.grow({ machines: target },
-        { bundlePath: this.state.bundlePath, ...await this.#keys(), timeoutMs: this.cfg.timeoutMs, pollMs: this.cfg.pollMs });
+        { bundlePath: this.state.bundlePath, ...await this.#keys(), timeoutMs: this.cfg.timeoutMs, pollMs: this.cfg.pollMs, signal: this.halting.signal });
     }
     for (const machine of this.fleet.state.machines.slice(Math.max(1, target))) {
       const name = shortName(machine.name), record = this.#machine(name);
@@ -682,6 +726,10 @@ export class FleetOperator {
     }
     this.#save();
     return outcome;
+  }
+  /** A job of an operator that is stopping ends here, before its next step. */
+  #halted() {
+    if (this.halting.signal.aborted) throw Object.assign(new Error('The operator is stopping.'), { name: 'AbortError', code: 'ABORT_ERR' });
   }
   #writePlan() {
     if (!this.planFile || !this.fleet.state?.plan) return;
@@ -805,6 +853,7 @@ export class FleetOperator {
   /** Run rounds until the signal aborts. One process per fleet: the lock is taken first and given back at the end. */
   async run({ signal } = {}) {
     this.acquire();
+    if (this.halting.signal.aborted) this.halting = new AbortController();
     this.note('operator.started', `Operator started for fleet ${this.fleet.state?.plan?.app ?? this.fleet.directory} (process ${process.pid}).`);
     try {
       while (!signal?.aborted) {
@@ -813,8 +862,13 @@ export class FleetOperator {
         try { writeFileSync(this.paths.lock, JSON.stringify({ pid: process.pid, host: hostname(), startedAt: this.lockedAt, at: iso(this.clock()) }), { mode: 0o600 }); } catch { /* the next round writes it */ }
         await sleep(this.cfg.intervalMs - (this.clock() - started), signal);
       }
-      // A job in progress ends at its next step on its own; its state lets the next operator finish it.
-      if (this.running) await Promise.race([this.running, sleep(1000)]);
+      // A job in progress is told to stop and ends at its next step, before it changes the next machine; its state lets
+      // the next operator finish it. The lock stays until it has ended, so no other operator drives the fleet beside it.
+      this.halting.abort();
+      if (this.running) {
+        this.note('operator.stopping', 'Operator stopping: the running job ends at its next step first (Ctrl+C again ends at once; the next operator finishes the job).');
+        await this.running;
+      }
     } finally {
       this.note('operator.stopped', 'Operator stopped.');
       this.release();

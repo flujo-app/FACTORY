@@ -28,6 +28,10 @@ with the board as last seen. See *Pause and resume*.
 
 One fleet has one operator: it holds a lock file in the fleet folder, and a second one refuses to start. The lock of
 an operator that is gone is taken over, also when the new one got the same process id (a container that starts again).
+When the operator stops (Ctrl+C, or `run`'s signal), a running rollout or resize is told to stop and ends at its next
+step, before it changes the next machine; the operator keeps the lock until it has, so no second operator drives the
+fleet beside it. The job stays queued, and the next operator finishes it from where it stopped. A second Ctrl+C ends
+the process at once; the next operator then finishes the job the same way.
 
 ## Changes, one call each
 
@@ -95,14 +99,18 @@ is paused until an issue comes in. What it does not do:
 
 `pause { why }` stops the fleet on purpose: a person at night, or an app's money guard when credit runs out (it files
 the same request, with its reason). The operator lets a running rollout or resize finish, then stops every machine
-(`fleet.stop()`, m0 last); volumes, sessions and the board stay. While paused:
+(`fleet.stop()`, m0 last); volumes, sessions and the board stay. It asks the provider which machines run, not the
+fleet's journal (after a resume that started only some machines, the journal still says stopped), and says the
+machines are stopped only once the provider shows none running. A new pause, also one filed while a resume is
+starting the machines, asks the provider again. While paused:
 
 - the operator keeps doing light rounds, so its status stays fresh with `state: "paused"` and
   `paused: { since, why, by, stopped, resuming }`, and the fleet view shows **paused** with the reason (not
   "not reporting", which stays for an operator that really stopped writing);
 - requests are still taken: a rollout or resize filed now is queued and runs after the resume; goal, priority and
   task actions take effect at once;
-- the health check starts nothing and the intake does no rounds.
+- the health check starts nothing and the intake does no rounds; only a pause by autoscale keeps the intake's
+  GitHub-side rounds (without the board), so new work can wake the fleet.
 
 `resume` starts every machine again (`fleet.start()`); a parked machine that came up with them stops again once its
 team has no work. A pause or a resume that fails (the provider refused a call) is tried again in the next round and
@@ -142,7 +150,7 @@ token's), never the viewer token. With it:
   |---|---|
   | `pause` | `why` (1 to 300 characters) |
   | `resume`, `pause-intake`, `resume-intake` | none |
-  | `resize` | `machines` (whole number ≥ 1) |
+  | `resize` | `machines` (whole number from 1 to 100, and at most the operator's `maxMachines`) |
   | `rollout` | `reasoningEffort` (one the model lists in `efforts`) and/or `endpoints` (1 to 8 https addresses of the same served model) |
   | `clear` | `machine` (`m3`) |
   | `set-goal` | `text` (1 to 4000 characters) |
@@ -258,7 +266,8 @@ fleets, each run by its own operator. FLUJO's Waves FACTORY view reads it throug
 
 `intervalMs` (60000), `maxRestarts` (3) and `restartWindowMinutes` (60), `retryMinutes` (5), `maxAttempts` (3),
 `drainMinutes` (120), `timeoutMs` (300000) and `pollMs` (5000) for each machine of a rollout or grow,
-`feedLines` (5000), `staleLockMinutes` (10, for a lock written on another computer).
+`feedLines` (5000), `staleLockMinutes` (10, for a lock written on another computer), `maxMachines` (100: the most machines
+a resize may ask for; it can only be lowered, and `autoscale.maxMachines` must not be above it).
 
 ## What it does not do
 

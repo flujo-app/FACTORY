@@ -12,7 +12,7 @@ import { cloudLiteImageSetup } from './bootstrap.mjs';
 export const DOCKER_WORKER_IMAGE = 'node:24-bookworm-slim';
 
 /** The provider commands a fleet sends. A fleet command missing here would fail on Docker, so a test compares the two. */
-export const DOCKER_FLEET_COMMANDS = Object.freeze(['apps create', 'apps destroy', 'secrets import', 'secrets sync', 'volumes create', 'volumes list',
+export const DOCKER_FLEET_COMMANDS = Object.freeze(['apps create', 'apps destroy', 'apps list', 'secrets import', 'secrets sync', 'volumes create', 'volumes list',
   'volumes destroy', 'machine destroy', 'machine list', 'machine start', 'machine stop', 'machine update', 'machine exec', 'ssh sftp']);
 
 const APP_LABEL = 'factory.docker.app', ID_LABEL = 'factory.docker.id', CONFIG_LABEL = 'factory.docker.config', VOLUME_LABEL = 'factory.docker.volume';
@@ -190,6 +190,8 @@ export function createDockerInfrastructure({ directory, command = 'docker', env 
         if (secrets[name]) { delete secrets[name]; writePrivate(secretsFile, JSON.stringify(secrets)); }
         return '';
       }
+      // The fleets on this Docker: the networks a fleet made (a retire whose answer was lost asks whether its app is gone).
+      case 'apps list': return JSON.stringify(lines(await docker(['network', 'ls', '--filter', `label=${APP_LABEL}`, '--format', '{{.Name}}'])).map(name => ({ Name: name })));
       // Fly remembers on this computer which version of the app's secrets to load; here every update reads the file itself.
       case 'secrets sync': app(); return '';
       case 'secrets import': {
