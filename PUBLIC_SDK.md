@@ -1024,11 +1024,32 @@ validation evidence and durable steer/stop commands. Agent-reported work status
 is distinct from independently verified GitHub delivery.
 
 Provider mutations retain durable intents. An uncertain operation blocks another
-mutation under that key rather than launching duplicate infrastructure. Only a
-machine stop is sent again, since stopping twice does no harm: `stop()` tries every
-machine, counts one that is gone as stopped, and ends with an error that names those
-it could not stop; call it again to retry, or `start()` to resume. When the coordinator
-refuses a request, the error carries its HTTP `status` and its own words. Stop,
+mutation under that key rather than launching duplicate infrastructure. Calls that do
+no harm when sent twice (a machine stop or start, a runtime update, a delete) are sent
+again under an entry of their own. `stop()` and `start()` try every machine, count one
+that is gone as stopped, and end with an error that names those they could not stop or
+start; call them again to retry. A machine in `failed` or `suspended` state starts like
+a stopped one. A machine whose creation got no answer is looked up by its name: one the
+provider shows is recorded as the fleet's own (so `stop()`, `machineStates()` and the
+fleet operator see it), and one it does not show is created again, which cannot make a
+second machine because its volume is already attached to the first. `retire()` tries
+every delete, names those that failed, and sends them again on the next call; a delete
+whose answer was lost counts as done once the provider no longer lists the machine,
+volume or app. When the coordinator refuses a request, the error carries its HTTP
+`status` and its own words.
+
+`verifiedShutdown()` stops every agent, seals the evidence and then stops the machines.
+When that proof cannot be had, it still stops every machine and throws an error with
+code `SHUTDOWN_UNVERIFIED` (no `shutdownVerifiedAt` is recorded, so `retire()` keeps
+refusing): when a machine does not run (parked, failing, stopped by hand; its agents
+are skipped, since they cannot answer), when stop receipts never come, and for a fleet
+that `stop()` or a pause stopped earlier. Start the fleet again and call
+`verifiedShutdown()` to verify it. `supervise()` checks the plan's deadline first in
+every round, before it reads anything. Failed reads from the coordinator do not end
+it: with a deadline none do, until the deadline; without one, `readRounds` (20) in a
+row. Once it decides to shut down, the machines stop in the end: an error other than
+pending evidence stops them without the proof (`SHUTDOWN_UNVERIFIED`), and a shutdown
+still pending `graceMs` (30 minutes) after the deadline does the same. Stop,
 artifact collection, owned retirement, provider billing and filesystem cleanup
 remain distinct stages. Native histories and local trace outboxes survive on
 the volumes; collect them before retirement. `quiesce()` sends durable stop

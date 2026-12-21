@@ -1321,7 +1321,7 @@ test('the final shutdown stops only agents without a proof and accepts the machi
     return { id: `m0-a${agent}`, nativeRuntime: { ...base, ...native, operatorStopReceipt: { ...base, commandId: `deadline-lite-test-m0-a${agent}`, ...receipt } } }; };
   const running = agent => ({ id: `m0-a${agent}`, nativeRuntime: { threadId: id(agent, 'a'), threadStatus: 'active', turnId: id(agent, 'b'), turnStatus: 'inProgress' } });
   const shutdown = async after => {
-    const fleet = new FactoryCloudLiteFleet({ directory: fresh() }); fleet.state = { plan: p, machines: [], operations: {}, status: 'provisioned' };
+    const fleet = new FactoryCloudLiteFleet({ directory: fresh(), execute: async () => '[]' }); fleet.state = { plan: p, machines: [], operations: {}, status: 'provisioned' };
     const sent = []; let reads = 0;
     fleet.command = async agent => { sent.push(agent); return { recorded: true }; };
     fleet.request = async path => { if (path === '/operator/evidence-seal') throw new Error('all proven'); return { agents: [stopped(0), reads++ < 2 ? running(1) : after] }; };

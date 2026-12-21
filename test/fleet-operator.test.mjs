@@ -1010,3 +1010,182 @@ test('every export of the operator, the intake and the parts ledger is declared 
   for (const part of ['pause(', 'resume(', 'setGoal(', 'setPriority(', 'controlToken?', "'paused'", 'controls:', 'gpuPool?:', ...OPERATOR_REQUESTS.map(kind => "'" + kind + "'")]) assert.ok(operator.includes(part), part);
   for (const call of ['cancelTask(', 'retryTask(', 'releaseTeam(', 'ciGraceSeconds?', 'minWaitMs?']) assert.ok(typesOf('issue-intake').includes(call), call);
 });
+
+/* ---------------- stops that must be true (FACTORY#165, FACTORY#166) ---------------- */
+test('a pause after a resume that started only some machines asks the provider and stops the ones that run (#166)', async () => {
+  // The new pause took over "stopped" from the earlier one, and the fleet's journal still said stopped: m0 and m1 ran on.
+  const { fly, fleet, operator, tick, up } = await rigged({ intake: fakeIntake() });
+  await tick();
+  await operator.pause({ why: 'night' });
+  assert.equal((await tick()).paused.stopped, true);
+  let bad = true; const m2 = fly.state.machines[2].id;
+  refuse(fleet, 'start', id => bad && id === m2);
+  await operator.resume({ by: 'mario' });
+  let status = await tick();
+  assert.deepEqual(up(), [true, true, false], 'the provider refused m2; m0 and m1 run');
+  assert.equal(fleet.state.status, 'stopped', 'the journal still says stopped');
+  assert.match(status.problems.join('\n'), /could not be started again: Could not start factory-operator-test-m2/);
+  // The money guard pauses the fleet now.
+  const pauseId = requestFleetOperator(fleet.directory, { kind: 'pause', why: 'GPU credit is used up', by: 'money guard' });
+  status = await tick();
+  assert.deepEqual(up(), [false, false, false], 'every machine is stopped');
+  assert.deepEqual([status.paused.stopped, status.paused.resuming], [true, false]);
+  assert.equal(readFleetOperatorRequest(fleet.directory, pauseId).status, 'done');
+  // A pause whose stop the provider does not confirm is not recorded as stopped.
+  bad = false;
+  await operator.resume({ by: 'mario' });
+  assert.deepEqual(up(), [false, false, false]);
+  await tick();
+  assert.deepEqual(up(), [true, true, true]);
+  const run = fleet.infrastructure.run;
+  fleet.infrastructure.run = async (args, options) => args[0] === 'machine' && args[1] === 'stop' && args[2] === m2 ? '' : run(args, options);
+  const again = requestFleetOperator(fleet.directory, { kind: 'pause', why: 'night' });
+  status = await tick();
+  assert.equal(status.paused.stopped, false);
+  assert.match(status.problems.join('\n'), /m2 \(started\) still runs at the provider/);
+  assert.equal(readFleetOperatorRequest(fleet.directory, again).status, 'running');
+  fleet.infrastructure.run = run;
+  status = await tick();
+  assert.deepEqual([up(), status.paused.stopped], [[false, false, false], true]);
+  operator.release();
+});
+
+test('a pause filed while a resume starts the machines stands, and stops them again (#166)', async () => {
+  const { fleet, operator, tick, up } = await rigged({ intake: fakeIntake() });
+  await tick();
+  await operator.pause({ why: 'night' });
+  await tick();
+  const start = fleet.start.bind(fleet);
+  let pauseId;
+  fleet.start = async (...args) => {
+    const started = await start(...args);
+    pauseId = (await operator.pause({ why: 'GPU credit is used up', by: 'money guard' })).id;
+    return started;
+  };
+  await operator.resume({ by: 'mario' });
+  let status = await tick();
+  assert.equal(status.state, 'paused', 'the resume did not undo the pause filed during it');
+  assert.equal(status.paused.why, 'GPU credit is used up');
+  status = await tick();
+  assert.deepEqual(up(), [false, false, false]);
+  assert.equal(status.paused.stopped, true);
+  assert.equal(readFleetOperatorRequest(fleet.directory, pauseId).status, 'done');
+  operator.release();
+});
+
+test('Ctrl+C tells a running rollout to stop and keeps the lock until it has; the next operator finishes it (#166)', async () => {
+  const setup = await deployed(), { fly, fleet } = setup;
+  let reached, open;
+  const atFirstCheck = new Promise(resolve => { reached = resolve; }), gate = new Promise(resolve => { open = resolve; });
+  fly.state.onExec = async () => { reached(); await gate; };
+  const operator = operatorFor(setup, { intervalMs: 20 });
+  const id = requestFleetOperator(fleet.directory, { kind: 'rollout', changes: { reasoningEffort: 'xhigh' } });
+  const controller = new AbortController();
+  const running = operator.run({ signal: controller.signal });
+  await atFirstCheck;
+  controller.abort();
+  // The old operator gave the lock back after one second while the job went on changing the fleet.
+  await new Promise(resolve => setTimeout(resolve, 1500));
+  const lock = join(fleet.directory, 'operator', 'lock');
+  assert.ok(existsSync(lock), 'the lock stays while the job runs');
+  assert.throws(() => operatorFor(setup).acquire(), /Another fleet operator runs this fleet/);
+  open();
+  await running;
+  assert.equal(existsSync(lock), false);
+  const saved = JSON.parse(readFileSync(join(fleet.directory, 'operator', 'state.json'), 'utf8'));
+  assert.deepEqual(saved.jobs.map(job => [job.id, job.status, job.attempts]), [[id, 'pending', 0]], 'stopped where it was, not a failed try');
+  assert.equal(Object.keys(fleet.state.planUpdate.done).length, 1, 'it stopped before the next machine');
+  assert.equal(fleet.state.planUpdate.completedAt, undefined);
+  fly.state.onExec = null;
+  const next = operatorFor(setup);
+  next.acquire();
+  await next.tick(); await next.settle();
+  assert.equal(next.writeStatus().history[0].status, 'done');
+  assert.ok(fly.state.machines.every(machine => effortOf(machine.secret) === 'xhigh'));
+  next.release();
+});
+
+test('resize needs a number of machines and stays within an upper limit (#166)', async () => {
+  const setup = await deployed(), { fleet } = setup;
+  const err = [], io = { out: { write: () => {} }, err: { write: text => err.push(text) } };
+  // "--machines" with no number became Number(true) === 1: the fleet was parked down to m0.
+  for (const args of [['--machines'], ['--machines', '--by', 'mario'], ['--machines', 'two'], ['--machines=']]) {
+    assert.equal(await runOperatorCli(['resize', fleet.directory, ...args], io), 1, args.join(' '));
+    assert.match(err.at(-1), /--machines <n>/);
+  }
+  assert.equal(await runOperatorCli(['resize', fleet.directory, '--machines', '101'], io), 1);
+  assert.match(err.at(-1), /at most 100/);
+  assert.throws(() => validateOperatorRequest({ kind: 'resize', machines: 1e6 }), /at most 100/);
+  assert.equal(existsSync(join(fleet.directory, 'operator', 'requests')) ? readdirSync(join(fleet.directory, 'operator', 'requests')).length : 0, 0);
+  // An operator may set a lower limit; autoscale stays within it.
+  assert.throws(() => operatorFor(setup, { maxMachines: 4, autoscale: { maxMachines: 6 } }), /autoscale.maxMachines must be at most maxMachines \(4\)/);
+  assert.throws(() => operatorFor(setup, { maxMachines: 101 }), /maxMachines must be a whole number from 1 to 100/);
+  const operator = operatorFor(setup, { maxMachines: 4 });
+  operator.acquire();
+  assert.equal((await operator.resize({ machines: 5 })).status, 'refused');
+  assert.match(operator.writeStatus().requests[0].text, /at most 4 machines/);
+  assert.equal(fleet.state.plan.machines, 3);
+  operator.release();
+});
+
+/** A deploy whose machine m<index> is made by the provider, but the read right after it fails once (or, with `lost`, the creation itself fails first). */
+async function deployLosing(index, { lost = false } = {}) {
+  const fly = fakeFly(), directory = fresh(), keys = { providerKey: secret(), deployKey: fixtureDeployKey() };
+  const bundlePath = join(directory, 'sdk.tgz'); writeFileSync(bundlePath, 'sdk-bytes');
+  const fleet = new FactoryCloudLiteFleet({ directory: join(directory, 'fleet'), infrastructure: fly.infrastructure });
+  const create = fly.infrastructure.createMachine, run = fly.infrastructure.run;
+  let failRead = false, failCreate = lost;
+  fly.infrastructure.createMachine = async input => {
+    if (input.name.endsWith(`-m${index}`) && failCreate) { failCreate = false; throw new Error('net/http: request canceled'); }
+    await create(input);
+    if (input.name.endsWith(`-m${index}`) && !lost && !fly.created) { fly.created = true; failRead = true; }
+  };
+  fly.infrastructure.run = async (args, options) => {
+    if (failRead && args[0] === 'machine' && args[1] === 'list') { failRead = false; throw new Error('read tcp: connection reset by peer'); }
+    return run(args, options);
+  };
+  const deploy = () => fleet.deploy(plan(), { image, bundlePath, ...keys });
+  await assert.rejects(deploy(), lost ? /request canceled/ : /connection reset by peer/);
+  assert.equal(fleet.state.operations[`m${index}.machine-create`].state, 'unknown');
+  return { fly, fleet, deploy, keys, bundlePath };
+}
+
+test('a machine whose creation got no answer is found by name: stop(), the operator\'s pause and the next deploy see it (#165)', async () => {
+  // It was never recorded, so stop() and the operator left it running, and deploy refused its creation for good.
+  const { fly, fleet, deploy } = await deployLosing(2);
+  assert.equal(fleet.state.machines.length, 2);
+  assert.deepEqual(fly.state.machines.map(machine => machine.state), ['started', 'started', 'started'], 'm2 runs at the provider');
+  await fleet.stop();
+  assert.deepEqual(fly.state.machines.map(machine => machine.state), ['stopped', 'stopped', 'stopped']);
+  assert.deepEqual(fleet.state.machines.map(machine => machine.name), [0, 1, 2].map(i => `factory-operator-test-m${i}`));
+  assert.equal(fleet.state.machines[2].reconciled.startsWith('Found by name'), true);
+  // The next deploy finishes with that machine; it makes no second one.
+  await deploy();
+  assert.equal(fleet.state.status, 'provisioned'); assert.equal(fly.state.machines.length, 3);
+  // The operator: a machine like that shows in its status, and its pause stops it.
+  const other = await deployLosing(1);
+  assert.equal(other.fleet.state.machines.length, 1);
+  const operator = createFleetOperator({ fleet: other.fleet, keys: () => other.keys, bundlePath: other.bundlePath, intervalMs: 1000 });
+  operator.acquire();
+  const status = await operator.tick();
+  assert.deepEqual(status.machines.map(machine => [machine.name, machine.state]), [['m0', 'started'], ['m1', 'started']]);
+  await operator.pause({ why: 'night' });
+  assert.equal((await operator.tick()).paused.stopped, true);
+  assert.deepEqual(other.fly.state.machines.map(machine => machine.state), ['stopped', 'stopped']);
+  operator.release();
+});
+
+test('a creation that got no answer and made no machine is sent again under an entry of its own (#165)', async () => {
+  const { fly, fleet, deploy } = await deployLosing(1, { lost: true });
+  assert.equal(fly.state.machines.length, 1);
+  await deploy();
+  assert.equal(fleet.state.status, 'provisioned');
+  assert.deepEqual(fly.state.machines.map(machine => machine.name), [0, 1, 2].map(i => `factory-operator-test-m${i}`));
+  assert.equal(fleet.state.operations['m1.machine-create.retry-2'].state, 'succeeded');
+  // Two machines of this run under one name are not guessed at: the fleet says so and records neither.
+  const twice = await deployLosing(2);
+  twice.fly.state.machines.push({ ...structuredClone(twice.fly.state.machines[2]), id: 'machine-copy' });
+  await assert.rejects(twice.deploy(), /2 machines are named factory-operator-test-m2/);
+  await assert.rejects(twice.fleet.stop(), /Could not stop factory-operator-test-m2 \(2 machines are named/);
+  assert.equal(twice.fleet.state.machines.length, 2);
+});

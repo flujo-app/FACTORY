@@ -83,7 +83,7 @@ test('supervise() still keeps the shutdown deadline when the observation write f
   let calls = 0;
   const { fleet } = supervisedFleet(async () => { calls++; throw busy(); }, { shutdown: { deadlineUtc: new Date(Date.now() - 1000).toISOString() } });
   assert.equal((await fleet.supervise({ intervalMs: 1000, platform: 'win32' })).status, 'stopped');
-  assert.equal(calls, 1);
+  assert.equal(calls, 0, 'the deadline is checked before anything is read');
 });
 
 test('supervise() ends on a permission error that lasts, and on any permission error outside Windows', async () => {

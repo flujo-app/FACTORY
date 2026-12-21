@@ -12,7 +12,7 @@ export const OPERATOR_USAGE = `Usage: factory operator <command> ...
   status <fleet folder> [--json]      the operator's latest status.
   rollout <fleet folder> [--bundle <tarball>] [--effort <effort>] [--endpoint <url>[,<url>...]]
                                       rolls a new SDK bundle, reasoning effort or model endpoint through every machine.
-  resize <fleet folder> --machines <n>  grows the fleet, or parks its highest machines (m0 always stays).
+  resize <fleet folder> --machines <n>  grows the fleet (to at most 100 machines), or parks its highest machines (m0 always stays).
   clear <fleet folder> --machine <mN>   a machine reported as failing is started again when it stops.
   pause-intake | resume-intake <fleet folder>
   pause <fleet folder> --why <reason>  stops every machine (after a running job); requests and light rounds go on.
@@ -87,7 +87,11 @@ export async function runOperatorCli(argv, { out = process.stdout, err = process
       const bundlePath = typeof values.bundle === 'string' ? resolve(values.bundle) : undefined;
       if (bundlePath && !isAbsolute(bundlePath)) throw new Error('Give the bundle as a path.');
       request = { kind: 'rollout', bundlePath, changes };
-    } else if (command === 'resize') request = { kind: 'resize', machines: Number(values.machines) };
+    } else if (command === 'resize') {
+      // `--machines` alone (no number) is a mistake, not 1 machine.
+      if (typeof values.machines !== 'string' || !/^\s*\d+\s*$/.test(values.machines)) throw new Error('Give how many machines should work: --machines <n>.');
+      request = { kind: 'resize', machines: Number(values.machines) };
+    }
     else if (command === 'clear') request = { kind: 'clear', machine: values.machine };
     else if (['pause-intake', 'resume-intake', 'resume'].includes(command)) request = { kind: command };
     else if (command === 'pause') request = { kind: 'pause', why: values.why };
