@@ -172,21 +172,23 @@ export function attemptTaskId(parent, part, attempt, digest) {
 /**
  * The problem text of one attempt of one part: the point itself, when it is done, its test, what it builds on, why an
  * earlier attempt ended, and the rules every part follows. Short and concrete, so a small model can finish it.
+ * `changed` is the text the part was given later instead (factory_change_task); later attempts keep it.
  */
-export function partProblem({ parent, part, plan, attempt, why, builtOn, previous, staleBecause, together }) {
-  const lines = [`Part "${part.id}" of ${parent}: ${part.title}`, ''];
-  if (part.together) {
+export function partProblem({ parent, part, plan, attempt, why, builtOn, previous, staleBecause, together, changed }) {
+  const lines = changed ? [changed.problem] : [`Part "${part.id}" of ${parent}: ${part.title}`, ''];
+  if (!changed && part.together) {
     lines.push('Every part of this job is accepted. Put all of them together and check them as one:');
     for (const item of together) lines.push(`- ${item.id} (${item.title}): done when ${short(item.acceptance, 300)} Test: ${short(item.test, 200)} Accepted work: candidate ${item.candidateId} (task ${item.taskId}).`);
     lines.push('', 'Apply or copy every part\'s accepted work into one place, run every test the parts name together, and fix only what breaks when the parts come together. Hand in the combined result.');
-  } else lines.push(part.problem);
-  lines.push('', `Done when: ${part.acceptance}`, `Test that proves it: ${part.test}`);
-  if (builtOn.length && !part.together) {
+  } else if (!changed) lines.push(part.problem);
+  if (!changed) lines.push('', `Done when: ${part.acceptance}`, `Test that proves it: ${part.test}`);
+  if (builtOn.length && (changed || !part.together)) {
     lines.push('', 'This part builds on accepted parts; read their files with factory_candidate_files:');
     for (const dep of builtOn) lines.push(`- ${dep.id} (${dep.title}): candidate ${dep.candidateId} (task ${dep.taskId})`);
   }
   if (staleBecause?.length && previous) lines.push('', `A new check: ${staleBecause.join(', ')} changed after this part was accepted. Its last accepted work is candidate ${previous.candidateId} (task ${previous.taskId}): start from it, check that this part still meets "Done when" and its test passes with the new work, and fix only what the change broke. If nothing needs to change, hand in the same files unchanged.`);
   else if (attempt > 1 && why) lines.push('', `Attempt ${attempt}. Why this part is done again: ${why.replace(/[.\s]+$/, '')}. Start from this text; do not wait for whoever had it before.`);
+  if (changed) return lines.join('\n');
   lines.push('', `This is one small part of a larger job: do only this part, completely, with its test, and hand it in. The whole job, if you need it: factory_workflow {action:"get", taskId:"${parent}"}.`);
   if (plan.instructions) lines.push('', 'How to work (every part of this job):', plan.instructions);
   return lines.join('\n');

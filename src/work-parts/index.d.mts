@@ -14,7 +14,7 @@ export function waves(graph: Graph, partOf: Int32Array, count: number, foundatio
 /** The order of a short list of named items, with the circles and unknown names it has. */
 export function dependencyWaves(items: { id: string; dependsOn?: string[] }[]): { wave: Map<string, number>; waves: number; cycles: string[][]; unknown: { id: string; needs: string }[] };
 
-export type PartStatus = 'planned' | 'running' | 'done' | 'needs-check' | 'failed';
+export type PartStatus = 'planned' | 'running' | 'done' | 'needs-check' | 'failed' | 'dropped';
 export const PART_STATUSES: PartStatus[];
 export const STATUS_WORDS: Record<PartStatus, string>;
 export type Amounts = Record<string, number>;
@@ -44,6 +44,9 @@ export class PartLedger {
   finish(id: string, options: { output: string; spent?: Amounts; at?: number }): { state: PartState; stale: string[] };
   fail(id: string, options?: { reason?: string; spent?: Amounts; at?: number }): PartState;
   retry(id: string, options?: { reason?: string; at?: number }): PartState;
+  /** The part is no longer wanted: the others go on without it, until `resume` puts it back where it stood. */
+  drop(id: string, options?: { spent?: Amounts; at?: number }): PartState;
+  resume(id: string, options?: { at?: number }): PartState;
   delivered(key: string, digest: string, options?: { at?: number; except?: string }): string[];
   inputsOf(id: string): Record<string, string>;
   ready(options?: { statuses?: PartStatus[] }): string[];

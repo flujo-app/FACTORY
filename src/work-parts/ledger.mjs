@@ -2,7 +2,7 @@
 // One small record per part, each written on its own and atomically: after a power cut each record is the old one or the
 // new one, so a finished part is never redone and a half-finished one goes on from its last finished stage.
 //
-//   status: planned | running | done | needs-check | failed
+//   status: planned | running | done | needs-check | failed | dropped (no longer wanted: nothing waits for it)
 //   stage (while running): the last finished stage of the plan's `stages`, or null
 //   inputs: { key: digest } of everything the part read when it started (other parts' outputs, files, objects)
 //   changed (while running): { key: digest } of the inputs that were delivered in another version since it started
@@ -16,8 +16,9 @@ import { replaceFile } from '../cloud-lite/replace-file.mjs';
 import { contentDigest } from '../workflows/artifacts.mjs';
 import { dependencyWaves } from './partition.mjs';
 
-export const PART_STATUSES = ['planned', 'running', 'done', 'needs-check', 'failed'];
-export const STATUS_WORDS = { planned: 'not started', running: 'being worked on', done: 'finished', 'needs-check': 'finished, needs a new check', failed: 'did not finish' };
+export const PART_STATUSES = ['planned', 'running', 'done', 'needs-check', 'failed', 'dropped'];
+export const STATUS_WORDS = { planned: 'not started', running: 'being worked on', done: 'finished', 'needs-check': 'finished, needs a new check', failed: 'did not finish', dropped: 'taken back' };
+const NOT_WAITED_FOR = ['done', 'dropped'];
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 const partId = (value) => { if (typeof value !== 'string' || !ID.test(value)) throw new TypeError(`A part id is 1 to 128 letters, digits, '.', '_' or '-' (got ${JSON.stringify(value)?.slice(0, 60)}).`); return value; };
 const amounts = (value, name) => {
@@ -183,6 +184,17 @@ export class PartLedger {
     if (state.status === 'running') throw new Error(`Part ${id} is being worked on; let that attempt end first.`);
     return this.#write({ ...state, status: 'planned', why: reason ?? null }, at);
   }
+  /** The part is no longer wanted: the others go on without it. `resume` puts it back where it stood. */
+  drop(id, { spent = {}, at = Date.now() } = {}) {
+    const state = this.part(id);
+    if (NOT_WAITED_FOR.includes(state.status)) throw new Error(`Part ${id} is ${STATUS_WORDS[state.status]}; only a part still to be done is taken back.`);
+    return this.#write({ ...state, status: 'dropped', stood: state.status, spent: add(state.spent, amounts(spent, 'spent')) }, at);
+  }
+  resume(id, { at = Date.now() } = {}) {
+    const { stood, ...state } = this.part(id);
+    if (state.status !== 'dropped') throw new Error(`Part ${id} is ${STATUS_WORDS[state.status]}; only a part that was taken back is brought back.`);
+    return this.#write({ ...state, status: stood, ...(stood === 'running' ? { startedAt: at } : {}) }, at);
+  }
   /**
    * Something with this key now has this digest (a part's output, a file, an object). Every finished part that read
    * another digest of it needs a new check; parts that read the same digest stay as they are. Returns their ids. A part
@@ -204,23 +216,24 @@ export class PartLedger {
     }
     return marked;
   }
-  /** What another part delivered last, for a key that names a part; undefined for any other key. */
+  /** What another part delivered last ('dropped' for one taken back before it delivered), for a key that names a part; undefined for any other key. */
   #current(key) {
     if (!this.#plan.parts.some((part) => part.id === key)) return undefined;
-    return this.part(key).output ?? undefined;
+    const { output, status } = this.part(key);
+    return output ?? (status === 'dropped' ? 'dropped' : undefined);
   }
   /** The digests of the outputs of the parts `id` depends on, as a part starting now reads them. */
-  inputsOf(id) { return Object.fromEntries(this.planned(id).dependsOn.map((dep) => [dep, this.part(dep).output]).filter(([, digest]) => digest)); }
+  inputsOf(id) { return Object.fromEntries(this.planned(id).dependsOn.map((dep) => [dep, this.#current(dep)]).filter(([, digest]) => digest)); }
   /**
    * The parts that can start now, in the order they run: not started, or in need of a new check, and every part they
-   * depend on in an earlier wave is finished. Parts in a circle share a wave and do not wait for each other.
+   * depend on in an earlier wave is finished or taken back. Parts in a circle share a wave and do not wait for each other.
    */
   ready({ statuses = ['planned', 'needs-check'] } = {}) {
     const states = new Map(this.parts().map((state) => [state.id, state]));
     return this.ids().filter((id) => {
       const part = this.planned(id);
       return statuses.includes(states.get(id).status)
-        && part.dependsOn.every((dep) => this.planned(dep).wave >= part.wave || states.get(dep).status === 'done');
+        && part.dependsOn.every((dep) => this.planned(dep).wave >= part.wave || NOT_WAITED_FOR.includes(states.get(dep).status));
     });
   }
   /** How many parts stand where. */
@@ -229,7 +242,7 @@ export class PartLedger {
     for (const state of this.parts()) counts[state.status]++;
     return counts;
   }
-  complete() { return this.parts().every((state) => state.status === 'done'); }
+  complete() { return this.parts().every((state) => NOT_WAITED_FOR.includes(state.status)); }
   /** Spent by every attempt of every part, and held for the parts being worked on now. */
   totals() {
     let spent = {}, reserved = {};

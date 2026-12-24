@@ -221,6 +221,7 @@ export function pieceStatusOf(boardStatus) {
 /** A piece the board took back (released to the supervisor) or whose part plan is stuck: the reason, or null. */
 export function boardStuck(t) {
   if (!t) return null;
+  if (t.status === 'cancelled') return 'its task was taken back on the board';
   const last = t.releases?.at(-1);
   if ((t.paused || t.status === 'paused') && last?.to === 'supervisor') return `the board took it back: ${last.reason ?? last.rule ?? 'a limit was reached'}`;
   const plan = t.parts?.status ?? t.parts?.state?.status;

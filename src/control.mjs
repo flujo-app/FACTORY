@@ -534,7 +534,7 @@ export class FactoryControl {
   enrollCell(cellId) { return this.transaction(() => this.#enrollCell(cellId)); }
   #enrollCell(cellId) { this.active(); const cell = this.db.prepare('SELECT * FROM cells WHERE id=?').get(id(cellId)); if (!cell || cell.status === 'retired') fail('CELL', 'Cell is unavailable.'); this.db.prepare('UPDATE cells SET status=?,heartbeat=? WHERE id=?').run('ready',this.clock(),cellId); this.event('cell_enrolled',cellId); return { cellId, status: 'ready' }; }
   heartbeat(cellId) { const result = this.db.prepare("UPDATE cells SET heartbeat=? WHERE id=? AND status='ready'").run(this.clock(),id(cellId)); if (!result.changes) fail('CELL','Ready cell is required.'); return { cellId, observed: this.clock() }; }
-  createTask({ taskId, projectId, branch, specification }) {
+  createTask({ taskId, projectId, branch, specification }, { whilePaused = false } = {}) {
     id(taskId); id(projectId);
     if (typeof branch !== 'string' || !/^codex\/[a-zA-Z0-9/_-]+$/.test(branch) || !specification?.problem || !specification?.acceptance || !specification?.baseline) fail('INVALID', 'Task requires a codex branch, problem, acceptance and baseline.');
     if (Object.hasOwn(specification,'taskType') && !['software','operation','conversation'].includes(specification.taskType)) fail('INVALID', 'Unsupported immutable task type.');
@@ -552,7 +552,7 @@ export class FactoryControl {
     }
     const payload = canonical(specification), hash = digest(specification);
     return this.transaction(() => {
-      this.active(); const previous = this.db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
+      if (!whilePaused) this.active(); const previous = this.db.prepare('SELECT * FROM tasks WHERE id=?').get(taskId);
       if (previous) { if (previous.project_id !== projectId || previous.branch !== branch || previous.spec_digest !== hash) fail('CONFLICT', 'Task key has different input.'); return this.task(taskId); }
       if(specification.nativeMission && this.db.prepare('SELECT specification FROM tasks').all().some(row=>JSON.parse(row.specification).nativeMission?.missionId===specification.nativeMission.missionId))fail('NATIVE_MISSION_ID','Mission identity is already assigned to another task.');
       this.db.prepare('INSERT INTO tasks(id,project_id,branch,specification,spec_digest,status) VALUES(?,?,?,?,?,?)').run(taskId,projectId,branch,payload,hash,'ready');
@@ -1282,6 +1282,17 @@ export class FactoryControl {
       if(task.status!=='verified') fail('DELIVERY','Successful matching delivery receipt is required.');
       this.db.prepare('UPDATE tasks SET status=? WHERE id=?').run('delivered',taskId);
       this.event('task_delivered',taskId,{effectKey:key}); return this.task(taskId);
+    });
+  }
+  /** Puts a board task where a change leaves it (FactoryWorkflow.changeTask). Its claim ends; 'ready' also starts it over. */
+  placeTask(taskId, status) {
+    return this.transaction(() => {
+      const task = this.task(taskId);
+      if (this.openTaskEffects(taskId).length) fail('UNRECONCILED','Task effects must be settled before the task changes.');
+      const other = task.status==='cancelled' && this.db.prepare("SELECT id FROM tasks WHERE project_id=? AND branch=? AND id<>? AND status IN ('ready','running','review','verified')").get(task.project_id,task.branch,taskId);
+      if (other) fail('CONFLICT',`Task ${other.id} uses the branch ${task.branch} now.`);
+      this.db.prepare(`UPDATE tasks SET status=?,token_hash=NULL,expires=NULL${status==='ready'?',owner=NULL,candidate=NULL,review=NULL':''} WHERE id=?`).run(status,taskId);
+      this.event('task_placed',taskId,{from:task.status,to:status}); return this.task(taskId);
     });
   }
   sendMessage({ sender, messageId, recipient, taskId=null, attempt=null, payload }) {

@@ -88,7 +88,7 @@ test('a lead splits a large task: parts start once what they build on is accepte
 
   const done = w.partPlan('guide');
   assert.equal(done.status, 'done');
-  assert.deepEqual(done.counts, { planned: 0, running: 0, done: 5, 'needs-check': 0, failed: 0 });
+  assert.deepEqual(done.counts, { planned: 0, running: 0, done: 5, 'needs-check': 0, failed: 0, dropped: 0 });
   const woken = f.events(['dependency_ready'], { actor: 'lead' });
   assert.equal(woken.length, 1);
   assert.equal(woken[0].body.parts, 'done');

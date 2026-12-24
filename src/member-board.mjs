@@ -1,7 +1,7 @@
 import { unreadCounts } from './team-messages.mjs';
 
 // An earlier attempt at a planned part, replaced by a later one, is no longer anyone's open work.
-const isOpen = task => !['accepted', 'delivered'].includes(task.status) && !(task.part && !task.part.current);
+const isOpen = task => !['accepted', 'delivered', 'cancelled'].includes(task.status) && !(task.part && !task.part.current);
 
 /**
  * What the board holds for one agent right now: how much is still open for it (its own tasks, and while its lead's

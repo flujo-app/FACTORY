@@ -191,7 +191,7 @@ test('a part whose input changed while it worked needs a new check at once; a fa
   assert.deepEqual(state.staleBecause, ['intro']);
 
   ledger.fail('setup', { reason: 'no hand-in after 3 hours', spent: { minutes: 180 } });
-  assert.deepEqual(ledger.counts(), { planned: 1, running: 0, done: 1, 'needs-check': 1, failed: 1 });
+  assert.deepEqual(ledger.counts(), { planned: 1, running: 0, done: 1, 'needs-check': 1, failed: 1, dropped: 0 });
   assert.deepEqual(ledger.ready(), ['faq'], 'a failed part waits for its retry');
   assert.deepEqual(ledger.ready({ statuses: ['planned', 'needs-check', 'failed'] }), ['setup', 'faq']);
   ledger.start('setup', { inputs: ledger.inputsOf('setup') });

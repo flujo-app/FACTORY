@@ -6,6 +6,7 @@ import { herdrPane, workerJob } from './herdr.mjs';
 import { openAgentPane, paneReporter } from './herdr-panes.mjs';
 import { LocalWorkers, workerActivity } from './local-workers.mjs';
 import { currentOwners } from './workflows/limits.mjs';
+import { NOT_WAITED_FOR, latestChanges, withCurrentText } from './workflows/changes.mjs';
 
 /** The program a herdr pane runs to follow one agent: `factory-herdr`. */
 export const FOLLOW_PROGRAM = fileURLToPath(new URL('../bin/factory-herdr.mjs', import.meta.url));
@@ -50,16 +51,16 @@ function readTasks(database) {
     db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000; BEGIN;');
     const core = new Map(db.prepare('SELECT id,status FROM tasks').all().map(row => [row.id, row.status]));
     const rows = db.prepare('SELECT w.id, w.body, w.paused, (SELECT body FROM workflow_reviews WHERE candidate=w.current) AS review FROM workflow_tasks w ORDER BY w.id').all();
-    const owners = currentOwners(db);
+    const owners = currentOwners(db), changes = latestChanges(db);
     db.exec('COMMIT');
     // The same statuses FactoryWorkflow.getTask gives.
     return rows.map(row => {
       const spec = JSON.parse(row.body), status = core.get(row.id), accepted = row.review ? JSON.parse(row.review).accepted : false;
-      const waiting = (spec.dependencies ?? []).some(dependency => !['verified', 'delivered'].includes(core.get(dependency)));
-      const shown = row.paused ? 'paused' : waiting ? 'waiting_dependency'
+      const waiting = (spec.dependencies ?? []).some(dependency => !NOT_WAITED_FOR.includes(core.get(dependency)));
+      const shown = status === 'cancelled' ? status : row.paused ? 'paused' : waiting ? 'waiting_dependency'
         : ({ ready: 'ready', running: 'running', review: accepted ? 'verification' : 'review', verified: 'accepted', rejected: 'revision_required', delivered: 'delivered' })[status] ?? status;
       const owner = owners.get(row.id);
-      return { ...spec, ...(owner ? { assignee: owner.assignee, reviewerId: owner.reviewerId } : {}), status: shown, paused: Boolean(row.paused) };
+      return { ...withCurrentText(spec, changes.get(row.id)), ...(owner ? { assignee: owner.assignee, reviewerId: owner.reviewerId } : {}), status: shown, paused: Boolean(row.paused) };
     });
   } catch { return null; }
   finally { try { db?.close(); } catch {} }

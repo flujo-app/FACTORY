@@ -5,6 +5,7 @@ import { FactoryControl } from './control.mjs';
 import { LocalWorkers } from './local-workers.mjs';
 import { localWorkflowTools, callLocalWorkflowTool } from './workflows/local.mjs';
 import { FactoryWorkflow } from './workflows/engine.mjs';
+import { latestChanges, withCurrentText } from './workflows/changes.mjs';
 import { MESSAGE_KINDS, readTeamInbox, sendTeamMessage, unreadCounts } from './team-messages.mjs';
 
 /**
@@ -130,7 +131,7 @@ function boardExtras(database) {
     const workflow = control.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_tasks'").get() ? new FactoryWorkflow(database, { control }) : null;
     const checklists = workflow ? Object.fromEntries(workflow.listTasks().filter(task => task.checklist).map(task => [task.taskId, task.checklist.summary])) : {};
     const total = control.db.prepare('SELECT count(*) AS n FROM messages').get().n;
-    return { unread, checklists, total };
+    return { unread, checklists, total, changes: latestChanges(control.db) };
   });
 }
 
@@ -190,8 +191,10 @@ export function localBoard(database, { actor = 'root', allowedScopes = ['develop
     factory_add_task: args => factory.addTask(args),
     factory_claim_task: args => factory.claimTask(args),
     factory_status: () => {
-      const { unread, checklists } = boardExtras(board);
-      return { ...factory.status(), ...(Object.keys(checklists).length ? { checklists } : {}),
+      const { unread, checklists, changes } = boardExtras(board), status = factory.status();
+      // The text each task has now, not the one it was given out with.
+      const tasks = status.tasks.map(task => changes.has(task.id) ? { ...task, specification: { ...withCurrentText(task.specification, changes.get(task.id)), workflow: withCurrentText(task.specification.workflow, changes.get(task.id)) } } : task);
+      return { ...status, tasks, ...(Object.keys(checklists).length ? { checklists } : {}),
         ...(Object.values(unread).some(Boolean) ? { unreadMessages: Object.fromEntries(Object.entries(unread).filter(([, count]) => count > 0)) } : {}) };
     },
     factory_pause: () => factory.pause(),
