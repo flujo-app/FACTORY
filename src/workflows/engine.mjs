@@ -570,9 +570,12 @@ export class FactoryWorkflow {
     if (!takenBack) this.#restartClock(taskId);
     if (task.part && !withParent) this.#changePartOf(task, { newText, gone, back, now, at });
 
-    const inReview = coreStatus === 'review' && (newText || gone), again = back && stands === 'review';
+    const reviewed = task.review?.accepted;
+    const inReview = coreStatus === 'review' && !reviewed && (newText || gone), again = back && stands === 'review' && !reviewed;
     const concerned = [...new Set([task.assignee, now.assignee, ...(inReview || again ? [reviewerId] : [])])].filter(Boolean);
-    for (const agent of concerned.length ? concerned : [null]) this.event('task_changed', taskId, agent, { revision, what, by });
+    // `ended`: what this member was doing on the task ended with the change.
+    const ended = agent => agent === (inReview ? reviewerId : coreStatus === 'running' ? task.assignee : null);
+    for (const agent of concerned.length ? concerned : [null]) this.event('task_changed', taskId, agent, { revision, what, by, ...(agent && ended(agent) ? { ended: true } : {}) });
     if (handedOn && now.assignee && !takenBack) this.event('assignment_available', taskId, now.assignee, { givenBy: by, from: task.assignee });
     this.#tellOfChange({ task, now, by, reason, what, stands, takenBack, textRevision, inReview, parent, withParent });
 

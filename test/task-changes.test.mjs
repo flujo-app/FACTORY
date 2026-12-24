@@ -106,6 +106,19 @@ test('a member that read the new text goes on without a refusal, and a hand-in t
   assert.equal(w.review('intro-3', 'rev', { accepted: true, rationale: 'One page.' }).status, 'accepted');
 });
 
+test('a hand-in the reviewer accepted and whose tests still wait: a new text ends that too, and the reviewer is left alone', t => {
+  const f = board('factory-change-gates-'), { w } = f;
+  t.after(() => w.close());
+  f.task('intro', 'b1', { verificationPolicy: undefined, gates: [{ id: 'tests', command: '$node', args: ['--test'], adapter: 'node-tap', scope: 'development' }] });
+  w.claim('intro', 'b1');
+  f.handIn('intro', 'b1', 'intro-1');
+  w.review('intro-1', 'rev', { accepted: true, rationale: 'Good.' });
+  assert.equal(w.getTask('intro').status, 'verification');
+  assert.equal(f.change('intro', { problem: 'Write a poem' }).status, 'ready');
+  assert.deepEqual(f.inbox('rev'), []);
+  assert.deepEqual(w.events({ taskId: 'intro', limit: 100 }).events.filter(event => event.type === 'task_changed').map(event => event.actor), ['b1']);
+});
+
 test('files frozen for the earlier text are not handed in for the new one, also after a crash between the two', async t => {
   const dir = tempDir('factory-change-frozen-'), team = new FactoryTeam(join(dir, 'team.sqlite'));
   t.after(() => team.close());
@@ -415,12 +428,13 @@ test('a team in your own app: a waiting member is woken by the change, and its t
   await root.call('factory_change_task', { taskId: 'intro', assignee: 'b2' });
   assert.deepEqual((await waiting).actions.map(action => action.action), ['claim', 'read_messages']);
   await root.call('factory_change_task', { taskId: 'faq', takenBack: true });
+  await b2.call('factory_workflow', { action: 'claim', taskId: 'intro' });
   await root.call('factory_change_task', { taskId: 'intro', takenBack: true });
   await b2.call('factory_inbox');
   assert.equal((await b2.waitForWork()).reason, 'done');
   await new Promise(done => setTimeout(done, 200));
-  assert.deepEqual(events.filter(event => event.type === 'task_changed').map(event => [event.topic, event.taskId, event.agentId, event.details.what]),
-    [['task', 'intro', 'b1', ['assignee']], ['task', 'intro', 'b2', ['assignee']], ['task', 'faq', 'b2', ['taken_back']], ['task', 'intro', 'b2', ['taken_back']]]);
+  assert.deepEqual(events.filter(event => event.type === 'task_changed').map(event => [event.topic, event.taskId, event.agentId, event.details.what, event.details.ended ?? false]),
+    [['task', 'intro', 'b1', ['assignee'], false], ['task', 'intro', 'b2', ['assignee'], false], ['task', 'faq', 'b2', ['taken_back'], false], ['task', 'intro', 'b2', ['taken_back'], true]], 'and only b2 was at work on something that ended');
 });
 
 test('cloud board: a lead changes the tasks of its own machine, and reading the inbox is enough to know the new text', t => {

@@ -81,7 +81,8 @@ Everyone the change concerns gets a team message at once: the owner, the one who
 task, the reviewer of a hand-in, the lead, and the owners of tasks that waited for it. A
 local worker's running turn goes on to its end, but its claim and its old hand-in no longer
 count; a host that runs its agents itself (`FactoryTeam`) sees a `task_changed` event for
-each of them and can end the running turn. Nothing starts while the factory is paused, and
+each member, with `ended: true` where its claim or its review ended with the change, and
+can end that member's running turn. Nothing starts while the factory is paused, and
 a task that was paused stays paused when only its text changes.
 
 `factory_workflow {action: "history", taskId}` lists the task as it was given out and every

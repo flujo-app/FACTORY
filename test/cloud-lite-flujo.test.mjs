@@ -696,6 +696,7 @@ test('a worker bundle holds only what worker machines run, and fits one Machines
   assert.equal(spawnSync('tar', ['-xzf', join(root, 'worker.tgz'), '-C', unpacked]).status, 0);
   for (const file of ['package.json', 'bin/factory-cloud-runtime.mjs', 'src/cloud-lite/runtime.mjs']) assert.equal(existsSync(join(unpacked, 'package', file)), true, file);
   assert.equal(existsSync(join(unpacked, 'package', 'selfhost')), false);
+  assert.equal(existsSync(join(unpacked, 'package', 'src', 'workflows', 'index.d.mts')), false, 'types run nowhere');
   // Everything the worker runtime and its board server import is in the bundle.
   symlinkSync(fileURLToPath(new URL('../node_modules', import.meta.url)), join(unpacked, 'package', 'node_modules'), 'junction');
   for (const entry of ['src/cloud-lite/runtime.mjs', 'src/cloud-lite/mcp.mjs', 'src/public-sdk.mjs']) {
