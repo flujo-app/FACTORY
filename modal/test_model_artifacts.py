@@ -241,7 +241,10 @@ class ModelArtifactTests(unittest.TestCase):
             result = real_stream(*args, **kwargs)
             calls += 1
             if calls == 2:
-                target.write_bytes(b"x" * len(self.contents["LICENSE"]))
+                before = target.stat().st_mtime_ns
+                # Linux stamps two writes within the same few milliseconds with the same time.
+                while target.stat().st_mtime_ns == before:
+                    target.write_bytes(b"x" * len(self.contents["LICENSE"]))
             return result
         with patch.object(artifacts, "_stream_file", side_effect=mutate), self.assertRaises(artifacts._InvalidArtifact):
             self.scan_fixture()
