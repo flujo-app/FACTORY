@@ -1,14 +1,18 @@
 # Public local Factory SDK, CLI, and MCP
 
-FACTORY is on npm as `flujo-factory`. Version 0.16.0 is in
-[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.16.0) with checksums:
+FACTORY is on npm as `flujo-factory`. Version 0.18.0 is in
+[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.18.0) with checksums:
 
 ```sh
 npm install flujo-factory
-npm install https://github.com/flujo-app/FACTORY/releases/download/v0.16.0/flujo-factory-0.16.0.tgz
+npm install https://github.com/flujo-app/FACTORY/releases/download/v0.18.0/flujo-factory-0.18.0.tgz
 ```
 
-New in 0.16.0: a team with a lead finishes on its own. One `factory_create` makes a lead with its
+New in 0.18.0: a task that is already given out can be changed. It gets a new text, goes to another
+member, or is taken back, and everyone it concerns knows at once; see "Changing a task" in
+[Let your agent run the team](#let-your-agent-run-the-team).
+
+Since 0.16.0 a team with a lead finishes on its own. One `factory_create` makes a lead with its
 builders and its reviewer, the lead splits the job and is woken to put it together once every piece is
 accepted, and its team stays on call until then; checks that must pass are run on a clean copy of the
 handed-in files. herdr panes stay an even grid for ten agents and more; see
@@ -173,6 +177,13 @@ parts of what counts as done. The task's owner reports progress with
 owner leaves out stays on the list with its last status. `factory_status`, `factory_wait`, the
 observatory feed and the reviewer's packet show "3 of 5 done", and the items still open travel
 with the hand-in, so the reviewer sees them.
+
+**Changing a task.** `factory_change_task {taskId, problem, acceptance, assignee, takenBack, reason}`
+changes a task that is already given out: its text, who has it (`null` for nobody), or whether it is
+still to be done. Everyone it concerns is told at once, and what was handed in for the earlier text does
+not count for the new one. A task that is done keeps its accepted work; a new text makes a new task from
+it. `factory_workflow {action: "history", taskId}` shows who changed what, when, and the earlier text.
+See "Change a task" in [WORKFLOWS.md](WORKFLOWS.md).
 
 **Limits for long tasks.** `factory_assign` also takes `maxTaskMinutes` (no accepted hand-in
 this many minutes after the task was given to its owner) and `maxIdleTurns` (this many turns of
@@ -1796,7 +1807,7 @@ Configure a local stdio MCP server with command pointing to your project's
 `factory_pause`, `factory_resume`, the worker tools `factory_start_worker`,
 `factory_workers`, `factory_wait` and `factory_stop_worker` (see
 [Let your agent run the team](#let-your-agent-run-the-team)), the messages `factory_message` and
-`factory_inbox`, plus the workflow tools (`factory_assign`, `factory_task_progress`,
+`factory_inbox`, plus the workflow tools (`factory_assign`, `factory_change_task`, `factory_task_progress`,
 `factory_workflow`, `factory_submit_workspace`, `factory_review` and others; see
 [WORKFLOWS.md](WORKFLOWS.md)). Started this way it is the supervisor (`root`): the MCP
 client running this process can mutate that database and receive task leases, so run it
