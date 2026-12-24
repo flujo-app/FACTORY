@@ -58,9 +58,10 @@ export async function submitWorkspaceCandidate({client,cwd,directory,boardPaths=
   const store=new FactoryArtifactStore(resolve(directory,'objects'));
   let state=existsSync(file)?JSON.parse(readFileSync(file)):null;
   if(state && state.key!==key)throw new Error('Submission identity is already bound to different inputs.');
-  if(!state){const task=await client.task(taskId);const frozen=captureWorkspace(store,cwd,{paths,baseline:task.baseline,rootExclude:boardFiles(cwd,boardPaths)});state={key,submission:{submissionId,source:frozen.source,artifacts:frozen.artifacts,summary,resolvedFindings},objects:[...frozen.objects,...frozen.artifacts],uploaded:[]};persist(state);}
+  const task=await client.task(taskId),text=task.textRevision??0;
+  if(state && (state.text??0)!==text)throw new Error(`The text of ${taskId} changed after these files were frozen for ${submissionId}. Check your work against the new text (factory_workflow {action:"get", taskId:"${taskId}"}) and hand in with a new submissionId.`);
+  if(!state){const frozen=captureWorkspace(store,cwd,{paths,baseline:task.baseline,rootExclude:boardFiles(cwd,boardPaths)});state={key,text,submission:{submissionId,source:frozen.source,artifacts:frozen.artifacts,summary,resolvedFindings},objects:[...frozen.objects,...frozen.artifacts],uploaded:[]};persist(state);}
   if(state.candidate)return state.candidate;
-  const task=await client.task(taskId);
   if(task.candidate?.id===submissionId){state.candidate=task.candidate;persist(state);return state.candidate;}
   for(const artifact of state.objects){
     if(state.uploaded.includes(artifact.ref))continue;

@@ -7,7 +7,7 @@ const PACKAGE_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const FOLDERS = ['src', 'bin', 'scripts', 'selfhost'];
 const FILES = ['package.json', 'README.md', 'PUBLIC_SDK.md', 'WORKFLOWS.md', 'LICENSE'];
 // What a fleet's worker machine runs: the runtime and its board server (plus the scripts the published package ships),
-// nothing to deploy models or run benchmarks.
+// nothing to deploy models or run benchmarks, and no type declarations.
 const WORKER_FOLDERS = ['src', 'bin'];
 const WORKER_FILES = ['package.json', 'README.md', 'LICENSE'];
 
@@ -55,6 +55,7 @@ export function packFactorySdk(destination, { root = PACKAGE_ROOT, worker = fals
   const [names, folders] = worker ? [[...WORKER_FILES, ...shipped], WORKER_FOLDERS] : [FILES, FOLDERS];
   const files = [...names.map(name => join(root, name)).filter(path => statSync(path, { throwIfNoEntry: false })?.isFile()),
     ...folders.map(name => join(root, name)).filter(path => statSync(path, { throwIfNoEntry: false })?.isDirectory()).flatMap(listFiles)]
+    .filter(path => !(worker && path.endsWith('.d.mts')))
     .map(path => ({ path, name: relative(root, path).split(/[\\/]/).join('/') }))
     .sort((a, b) => (a.name < b.name ? -1 : 1));
   const parts = [];

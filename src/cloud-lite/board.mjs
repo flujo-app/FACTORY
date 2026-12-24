@@ -245,7 +245,7 @@ export class CloudLiteBoard {
       return callWorkflowTool(this.workflow, actor.id === 'operator' ? 'root' : actor.id, name, args, {
         supervisor: actor.role === 'operator', authorize: task => {
           if (actor.role === 'operator') return;
-          for (const member of [task.assignee,task.reviewerId,...(Array.isArray(task.releaseTo) ? task.releaseTo : [])]) {
+          for (const member of [task.assignee,task.reviewerId,...(Array.isArray(task.releaseTo) ? task.releaseTo : [])].filter(Boolean)) {
             if (this.db.prepare('SELECT machine FROM cloud_lite_agents WHERE id=?').get(member)?.machine !== actor.machine) throw new Error('An orchestrator assigns only its own machine; the supervisor may coordinate cross-machine work.');
           }
         },
@@ -259,6 +259,7 @@ export class CloudLiteBoard {
       const messages = this.control.inbox(actor.id, { unreadOnly: args.unreadOnly ?? false, markRead: args.markRead ?? false });
       // The agent now knows every message up to here, so its runtime does not wake it for them again.
       this.db.prepare('INSERT INTO cloud_lite_inbox_seen VALUES(?,?) ON CONFLICT(agent_id) DO UPDATE SET version=excluded.version').run(actor.id, this.inboxVersion(actor.id));
+      this.workflow?.newTextsRead(actor.id);
       return { messages };
     }
     if (name === 'factory_message') {

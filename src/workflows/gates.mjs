@@ -1,4 +1,5 @@
 import { currentOwner } from './limits.mjs';
+import { NOT_WAITED_FOR } from './changes.mjs';
 
 /** Shared by the core controller and workflow service: the core cannot bypass workflow gates. */
 export function assertWorkflowAcceptance(control, task, reviewerId, accepted) {
@@ -22,9 +23,9 @@ export function assertWorkflowTransition(control, taskId, action, input) {
   const row = control.db.prepare('SELECT body,current,paused FROM workflow_tasks WHERE id=?').get(taskId);
   if (!row) return;
   const spec = JSON.parse(row.body);
-  if (row.paused || spec.dependencies.some(dependency => !['verified','delivered'].includes(control.task(dependency).status))) throw new Error('Workflow task is paused or waiting for a dependency.');
-  // A task a limit took from its owner is claimed by its new owner (see limits.mjs).
-  if (action === 'claim' && (currentOwner(control.db, taskId)?.assignee ?? spec.assignee) !== input) throw new Error('Only the assigned workflow implementer may claim.');
+  if (row.paused || spec.dependencies.some(dependency => !NOT_WAITED_FOR.includes(control.task(dependency).status))) throw new Error('Workflow task is paused or waiting for a dependency.');
+  // A task that went to another owner is claimed by that one (see limits.mjs).
+  if (action === 'claim' && (currentOwner(control.db, taskId) ?? spec).assignee !== input) throw new Error('Only the assigned workflow implementer may claim.');
   if (action === 'submit') {
     const candidate = control.db.prepare('SELECT body FROM workflow_candidates WHERE id=? AND task=?').get(row.current,taskId);
     if (!candidate || JSON.parse(candidate.body).manifestRef !== 'sha256:' + input.sha256) throw new Error('Submit through the immutable workflow candidate registry.');

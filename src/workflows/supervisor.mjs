@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { FactoryControl } from '../control.mjs';
 import { FactoryWorkflow } from './engine.mjs';
 import { contentDigest } from './artifacts.mjs';
+import { NOT_WAITED_FOR } from './changes.mjs';
 import { runVerification } from './verifier.mjs';
 import { materializeWorkspace, readWorkspaceManifest } from './workspace.mjs';
 
@@ -66,12 +67,12 @@ export class FactoryWorkflowSupervisor {
         const importContext = async (contextId, requiredAccepted) => {
           if (imported.has(contextId)) return; imported.add(contextId);
           const { coreStatus } = await this.client.task(contextId), context = await this.client.taskSpecification(contextId);
-          if (requiredAccepted && !['verified','delivered'].includes(coreStatus)) throw new Error('Dependency is no longer accepted.');
+          if (requiredAccepted && !NOT_WAITED_FOR.includes(coreStatus)) throw new Error('Dependency is no longer accepted.');
           for (const dependency of context.dependencies ?? []) await importContext(dependency,true);
           if (context.parentTask) await importContext(context.parentTask,false);
           if (!control.db.prepare('SELECT id FROM workflow_tasks WHERE id=?').get(contextId)) {
             control.createTask({taskId:contextId,projectId:context.projectId,branch:context.branch,specification:{problem:context.problem,acceptance:context.acceptance,baseline:context.baseline}});
-            control.db.prepare('UPDATE tasks SET status=? WHERE id=?').run(['verified','delivered'].includes(coreStatus) ? 'verified' : 'ready',contextId);
+            control.db.prepare('UPDATE tasks SET status=? WHERE id=?').run(NOT_WAITED_FOR.includes(coreStatus) ? 'verified' : 'ready',contextId);
             control.db.prepare('INSERT INTO workflow_tasks(id,body) VALUES(?,?)').run(contextId,JSON.stringify(context));
           }
         };

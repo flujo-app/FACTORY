@@ -36,6 +36,8 @@ The recommended agent operations are:
   team's sole reviewer. Review-only acceptance requires a reason; objective mode
   requires declared executable gates. An optional `checklist` lists short items
   its owner ticks off.
+* `factory_change_task`: a task that is already given out gets a new text, goes to
+  another member or to nobody, or is taken back; see "Change a task".
 * `factory_task_progress`: the owner's whole checklist, every item with its status
   (pending, in_progress, done or cancelled). Items given out with the task stay on
   it. The candidate records the items still open at hand-in, and the review packet
@@ -46,6 +48,48 @@ The recommended agent operations are:
   renews the claim and submits the same candidate. Use a new submission ID for edits.
 * `factory_candidate_files`: list or read bounded ranges of the immutable files.
 * `factory_review`: exact candidate ID, boolean verdict, rationale and any findings.
+
+### Change a task
+
+`factory_change_task {taskId, problem, acceptance, assignee, takenBack, reason}` changes a
+task that is already given out. Give only what changes; `FactoryWorkflow.changeTask` and
+the client's `changeTask` do the same. The supervisor may change every task; a lead those
+of its team and the child tasks of its own tasks, but not its own job. Anyone else asks
+their lead.
+
+* **The text** (`problem`, `acceptance`). Whatever was handed in for the earlier text is
+  not reviewed any more, and the claim ends. The owner gets the new text as a message and
+  claims the task again. A hand-in made for the earlier text is not taken: the answer
+  brings the new text, and the owner hands in again under a new submission ID once its
+  work does what the task says now.
+* **The owner** (`assignee`). Another builder or lead has the task from now on, or nobody
+  with `assignee: null`; it then waits until someone gets it. A hand-in that is with the
+  reviewer stays there. What comes back goes to the new owner, who is told which files were
+  handed in last. A paused task goes on with its new owner, and its limits start afresh.
+* **Taken back** (`takenBack: true`). The task is no longer to be done: its status is
+  `cancelled`, nobody is held up by it, and its open child tasks go with it.
+  `takenBack: false` brings it and them back as they stood, unless the whole was handed in
+  without it.
+* **A task that is done** keeps its accepted work. A new text makes a new task from it
+  (`<task>-2`, then `<task>-3`, ...), with the accepted candidate named in
+  `context.madeFrom`; the answer is that new task.
+* **A planned part** keeps a new text in its later attempts. Taken back, the parts that
+  build on it go on without it. Changing a part that is done or out of tries starts it
+  again, with the member it is given to.
+
+Everyone the change concerns gets a team message at once: the owner, the one who had the
+task, the reviewer of a hand-in, the lead, and the owners of tasks that waited for it. A
+local worker's running turn goes on to its end, but its claim and its old hand-in no longer
+count; a host that runs its agents itself (`FactoryTeam`) sees a `task_changed` event for
+each member, with `ended: true` where its claim or its review ended with the change, and
+can end that member's running turn. Nothing starts while the factory is paused, and
+a task that was paused stays paused when only its text changes.
+
+`factory_workflow {action: "history", taskId}` lists the task as it was given out and every
+change since, with who changed what, when, why, and the text it had from then on. Of two
+changes at the same moment both count, the later one last. The stored task keeps its
+original text and owner, so retrying the original `factory_assign` still finds it. Boards
+made by an earlier FACTORY work as they are.
 
 ### Stop rules for long tasks
 
@@ -123,7 +167,8 @@ it builds on. The board then does the rest:
   points is refused, with every problem named in one message, so whoever splits the
   job can fix them all at once.
 * **A ledger.** Each part has a record on the board (`src/work-parts/ledger.mjs`, in
-  the board's database): planned, running, done, needs-check or failed, its attempts
+  the board's database): planned, running, done, needs-check, failed or dropped (its
+  task was taken back, see "Change a task"), its attempts
   and what each spent. A finished part is never done again by accident.
 * **A failed part is tried again alone.** Each attempt is a child task
   (`<parent>.<part>`, then `<parent>.<part>.a2`, ...) with the plan's limits:
@@ -379,7 +424,8 @@ A rejected review includes stable findings `{id, requirement, description}`.
 Call `revise`, claim again, and submit another candidate with `resolvedFindings`.
 That field records the implementer's disposition; the reviewer independently
 checks the repair. Candidate history, original requirements, findings and
-diagnostics survive restarts. Tasks freeze their assignments and dependencies.
+diagnostics survive restarts. A task keeps its original assignment
+and dependencies; what was changed since is listed beside it ("Change a task").
 Create dependencies before dependents; cross-project dependencies support
 integration work, and `parentTask` records delegation.
 

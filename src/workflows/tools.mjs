@@ -32,6 +32,12 @@ export const workflowTools = [
       budget:{type:'object',additionalProperties:false,properties:{minutes:{type:'integer',minimum:1},attempts:{type:'integer',minimum:1}}},
     }},
   }],
+  ['factory_change_task', 'Change a task that is already given out: its text, who has it, or whether it is still to be done. Give only what changes. Everyone it concerns gets a message at once, whoever works on it claims it again, and only a hand-in made for the new text counts. The earlier text stays readable with factory_workflow {action:"history", taskId}. A task that is done is not changed: with a new text, a new task is made from it, and the answer is that one. A lead changes the child tasks of its own tasks and the tasks of its team.', {
+    taskId:{type:'string'}, problem:{type:'string',description:'The new text of the task: what is to be done, in full.'}, acceptance:{type:'string',description:'The new text of when it is done, in full.'},
+    assignee:{type:['string','null'],description:'The agent who has the task from now on; null for nobody.'},
+    takenBack:{type:'boolean',description:'true: the task is no longer to be done, and nothing waits for it any more. false: it is to be done after all, and goes on where it stood.'},
+    reason:{type:'string',description:'Optional: why, in short words. Everyone it concerns reads it.'},
+  }],
   ['factory_plan_parts', 'Split a large task you own into small parts, so each builder gets one concrete point it can finish. Give each part an id, a title, its problem (one point, a few sentences), its acceptance, the test that proves it, and the parts it builds on (dependsOn). The board gives a part to a builder once the parts it builds on are accepted, tries a failed part again alone with another builder, checks all parts together at the end, and shares one budget between them. You are woken to integrate once every part is finished. action "get" reads the plan; "redo" has one finished or failed part done again (part, reason); "budget" changes the budget (supervisor only).', {
     action:{type:'string',enum:['plan','get','redo','budget'],description:'plan (the default), get, redo or budget.'},
     parentTask:{type:'string',description:'The task you split: the one you own.'},
@@ -65,7 +71,7 @@ export const workflowTools = [
     candidateId:{type:'string'}, accepted:{type:'boolean'}, rationale:{type:'string'}, findings:{type:'array',items:{type:'object',required:['id','requirement','description'],properties:{id:{type:'string'},requirement:{type:'string'},description:{type:'string'}},additionalProperties:false}},
   }],
   ['factory_workflow', 'Read or advance durable candidate/review workflows. Acceptance is derived from independent review plus executable gates.', {
-    action: { type: 'string', enum: ['create','get','list','claim','submit','review','revise','pause','packet','next','specification'] },
+    action: { type: 'string', enum: ['create','get','list','claim','submit','review','revise','pause','packet','next','specification','history'] },
     taskId: { type: 'string' }, candidateId: { type: 'string' }, paused: { type: 'boolean' }, input: { type: 'object' },
   }],
   ['factory_workflow_events', 'Read filtered incremental workflow events. Persist the returned cursor, including empty pages.', {
@@ -81,7 +87,7 @@ export const workflowTools = [
     action: { type: 'string', enum: ['list','get','build'] }, name: { type: 'string' }, input: { type: 'object' },
   }],
 ].map(([name,description,properties]) => ({ name, description, inputSchema: { type: 'object', properties, additionalProperties: false,
-  ...(name==='factory_assign'?{required:['taskId','assignee','problem','acceptance','verificationPolicy']}:name==='factory_review'?{required:['candidateId','accepted','rationale']}:name==='factory_task_progress'?{required:['taskId','items']}:name==='factory_plan_parts'?{required:['parentTask']}:{}),
+  ...(name==='factory_assign'?{required:['taskId','assignee','problem','acceptance','verificationPolicy']}:name==='factory_review'?{required:['candidateId','accepted','rationale']}:name==='factory_task_progress'?{required:['taskId','items']}:name==='factory_plan_parts'?{required:['parentTask']}:name==='factory_change_task'?{required:['taskId']}:{}),
 } }));
 
 export function callWorkflowTool(workflow, actor, name, args = {}, { supervisor = false, authorize = () => {} } = {}) {
@@ -109,6 +115,7 @@ export function callWorkflowTool(workflow, actor, name, args = {}, { supervisor 
     if(reviewers.length!==1)throw new Error('A team must have exactly one independent reviewer.');
     const input={...args,reviewerId:reviewers[0].id};authorize(input);return workflow.createTask(input);
   }
+  if(name==='factory_change_task')return workflow.changeTask(args.taskId,args,actor,{supervisor,authorize});
   if(name==='factory_review')return workflow.review(args.candidateId,actor,args);
   if(name==='factory_plan_parts'){
     const {action='plan',...input}=args;
@@ -126,6 +133,7 @@ export function callWorkflowTool(workflow, actor, name, args = {}, { supervisor 
     const look = operation => workflow.control.snapshot(operation);
     if (args.action === 'get') return look(() => workflow.getTask(args.taskId));
     if (args.action === 'specification') return workflow.taskSpecification(args.taskId);
+    if (args.action === 'history') return look(() => workflow.taskHistory(args.taskId));
     if (args.action === 'list') return look(() => ({ tasks: workflow.listTasks() }));
     if (args.action === 'packet') return look(() => workflow.reviewPacket(args.candidateId));
     if (args.action === 'next') return look(() => ({ actions: workflow.nextActions(actor) }));
