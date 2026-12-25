@@ -1,4 +1,4 @@
-import { unreadCounts } from './team-messages.mjs';
+import { mailCounts } from './team-messages.mjs';
 
 // An earlier attempt at a planned part, replaced by a later one, is no longer anyone's open work.
 const isOpen = task => !['accepted', 'delivered', 'cancelled'].includes(task.status) && !(task.part && !task.part.current);
@@ -9,19 +9,28 @@ const isOpen = task => !['accepted', 'delivered', 'cancelled'].includes(task.sta
  * progress. A local worker's runner and an in-process host both wake an agent from this, and stop it once `open` is 0.
  * It is read as one moment: a hand-in by another process halfway would show a task to review without what to review.
  */
-export function memberBoard(workflow, agentId) { return workflow.control.snapshot(() => readMemberBoard(workflow, agentId)); }
+export function memberBoard(workflow, agentId) { return workflow.control.snapshot(() => readMemberBoard(workflow, agentId, readBoard(workflow))); }
 
-function readMemberBoard(workflow, agentId) {
-  const tasks = workflow.listTasks();
-  const mine = tasks.filter(task => task.assignee === agentId || task.reviewerId === agentId);
+/** What every look at a board needs of it, read once for all its agents. */
+export function readBoard(workflow) {
+  const cells = workflow.db.prepare("SELECT c.id,c.role,c.status,p.id AS leadId,p.role AS leadRole FROM cells c LEFT JOIN cells p ON p.id=c.parent_id ORDER BY c.rowid").all();
+  return { tasks: workflow.listTasks(), cells: new Map(cells.map(cell => [cell.id, cell])), mail: mailCounts(workflow.db).mail };
+}
+
+/** How many tasks are still open for one agent. */
+export function openFor({ tasks, cells }, agentId) {
   // A member of a lead's team stays while the lead's own work is open: the lead hands out its tasks, and any fixes, later.
-  const lead = workflow.db.prepare('SELECT p.id, p.role FROM cells c JOIN cells p ON p.id = c.parent_id WHERE c.id = ?').get(agentId);
-  const team = lead?.role === 'coordinator' && lead.id !== 'root' ? tasks.filter(task => task.assignee === lead.id && isOpen(task)) : [];
-  const unread = unreadCounts(workflow.db)[agentId] ?? 0;
-  const { latest } = workflow.db.prepare('SELECT max(rowid) AS latest FROM messages WHERE recipient=?').get(agentId);
+  const { leadId, leadRole } = cells.get(agentId) ?? {}, inTeam = leadRole === 'coordinator' && leadId !== 'root';
+  return tasks.filter(task => isOpen(task) && (task.assignee === agentId || task.reviewerId === agentId)).length
+    + (inTeam ? tasks.filter(task => isOpen(task) && task.assignee === leadId).length : 0);
+}
+
+export function readMemberBoard(workflow, agentId, board) {
+  const { tasks, mail } = board, { unread = 0, latest = null } = mail.get(agentId) ?? {};
+  const mine = tasks.filter(task => task.assignee === agentId || task.reviewerId === agentId);
   const actions = [...workflow.nextActions(agentId, tasks), ...(unread ? [{ action: 'read_messages', unread }] : [])];
   return {
-    open: mine.filter(isOpen).length + team.length,
+    open: openFor(board, agentId),
     actions,
     unread,
     // The actions are part of it, so a lead wakes once all its child tasks are accepted and it can integrate them.

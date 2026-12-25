@@ -7,6 +7,7 @@ const REVIEW = new Set(['review_recorded', 'candidate_accepted', 'revision_requi
 const CONTROL = ['message_recorded', 'messages_read', 'paused', 'resumed'];
 const PAGE = 500;
 const iso = ms => new Date(ms).toISOString();
+const inOrder = events => events.sort((a, b) => a.order - b.order).map(({ order, ...event }) => event);
 /** Whether an error only says that another process holds the board for a moment. */
 export const locked = error => /database is (locked|busy)/i.test(error?.message ?? '') || [5, 6].includes((error?.errcode ?? 0) & 0xff);
 
@@ -20,10 +21,12 @@ export const locked = error => /database is (locked|busy)/i.test(error?.message 
  */
 export class TeamFeed {
   #database; #listeners = new Set(); #watchers = new Map(); #timer = null; #safety = null; #workflow = null;
-  #cursor; #stream; #workers = new Map(); #safetyMs; #closed = false;
+  #cursor; #stream; #workers = new Map(); #safetyMs; #closed = false; #shared;
 
-  constructor(database, { after, safetyMs = 15000 } = {}) {
+  /** `workflow`: read through this open board instead of one of its own; whoever opened it closes it. */
+  constructor(database, { after, safetyMs = 15000, workflow: shared } = {}) {
     this.#database = database;
+    this.#shared = shared;
     this.#safetyMs = safetyMs;
     const workflow = this.#open();
     this.#stream = workflow.db.prepare('SELECT stream FROM workflow_meta WHERE id=1').get().stream;
@@ -41,10 +44,10 @@ export class TeamFeed {
 
   get cursor() { return 'tf1:' + Buffer.from(JSON.stringify({ s: this.#stream, ...this.#cursor })).toString('base64url'); }
 
-  #open() {
-    if (!this.#workflow) this.#workflow = new FactoryWorkflow(this.#database);
-    return this.#workflow;
-  }
+  #open() { return this.#shared ?? (this.#workflow ??= new FactoryWorkflow(this.#database)); }
+
+  /** The board this feed keeps open, for others to read. */
+  get workflow() { return this.#open(); }
   #heads(workflow) {
     return { w: workflow.db.prepare('SELECT COALESCE(max(seq),0) AS n FROM workflow_events').get().n,
       c: workflow.db.prepare('SELECT COALESCE(max(seq),0) AS n FROM events').get().n };
@@ -70,9 +73,34 @@ export class TeamFeed {
   /** Reads what is new since the cursor without waiting, and moves the cursor past it. */
   pull() {
     const workflow = this.#open(), db = workflow.db;
-    const heads = this.#heads(workflow), events = [];
+    const heads = this.#heads(workflow);
     const taskRows = db.prepare('SELECT * FROM workflow_events WHERE seq>? AND seq<=? ORDER BY seq LIMIT ?').all(this.#cursor.w, heads.w, PAGE);
     const controlRows = db.prepare(`SELECT * FROM events WHERE seq>? AND seq<=? AND type IN (${CONTROL.map(() => '?').join(',')}) ORDER BY seq LIMIT ?`).all(this.#cursor.c, heads.c, ...CONTROL, PAGE);
+    const events = this.#eventsOf(db, taskRows, controlRows);
+    this.#cursor = { w: taskRows.length === PAGE ? taskRows.at(-1).seq : heads.w, c: controlRows.length === PAGE ? controlRows.at(-1).seq : heads.c };
+    const now = Date.now();
+    for (const worker of this.#workerStates()) {
+      const key = this.#workerKey(worker);
+      if (this.#workers.get(worker.agentId) === key) continue;
+      this.#workers.set(worker.agentId, key);
+      events.push({ topic: 'worker', type: 'worker_state', agentId: worker.agentId, state: worker.state, turns: worker.turns,
+        ...(worker.reason ? { reason: worker.reason } : {}), ...(worker.error ? { error: worker.error } : {}), at: iso(now), order: now });
+    }
+    return { events: inOrder(events), cursor: this.cursor, more: taskRows.length === PAGE || controlRows.length === PAGE };
+  }
+
+  /** The newest `count` events, read from the end, and moves the cursor to now. */
+  newest(count) {
+    const workflow = this.#open(), db = workflow.db;
+    const heads = this.#heads(workflow);
+    const taskRows = db.prepare('SELECT * FROM workflow_events WHERE seq<=? ORDER BY seq DESC LIMIT ?').all(heads.w, count);
+    const controlRows = db.prepare(`SELECT * FROM events WHERE seq<=? AND type IN (${CONTROL.map(() => '?').join(',')}) ORDER BY seq DESC LIMIT ?`).all(heads.c, ...CONTROL, count);
+    this.#cursor = heads;
+    return { events: inOrder(this.#eventsOf(db, taskRows.reverse(), controlRows.reverse())).slice(-count), cursor: this.cursor, more: false };
+  }
+
+  #eventsOf(db, taskRows, controlRows) {
+    const events = [];
     for (const row of taskRows) events.push({ topic: REVIEW.has(row.type) ? 'review' : 'task', type: row.type, taskId: row.task, agentId: row.actor,
       details: JSON.parse(row.body), at: iso(row.observed), order: row.observed });
     for (const row of controlRows) {
@@ -89,17 +117,7 @@ export class TeamFeed {
       } else if (row.type === 'messages_read') events.push({ topic: 'message', type: 'messages_read', agentId: row.subject, count: details.count, messageIds: details.messageIds ?? [], at: iso(row.observed), order: row.observed });
       else events.push({ topic: 'team', type: row.type, at: iso(row.observed), order: row.observed });
     }
-    this.#cursor = { w: taskRows.length === PAGE ? taskRows.at(-1).seq : heads.w, c: controlRows.length === PAGE ? controlRows.at(-1).seq : heads.c };
-    const now = Date.now();
-    for (const worker of this.#workerStates()) {
-      const key = this.#workerKey(worker);
-      if (this.#workers.get(worker.agentId) === key) continue;
-      this.#workers.set(worker.agentId, key);
-      events.push({ topic: 'worker', type: 'worker_state', agentId: worker.agentId, state: worker.state, turns: worker.turns,
-        ...(worker.reason ? { reason: worker.reason } : {}), ...(worker.error ? { error: worker.error } : {}), at: iso(now), order: now });
-    }
-    events.sort((a, b) => a.order - b.order);
-    return { events: events.map(({ order, ...event }) => event), cursor: this.cursor, more: taskRows.length === PAGE || controlRows.length === PAGE };
+    return events;
   }
 
   #emit() {
@@ -107,9 +125,10 @@ export class TeamFeed {
     let batch;
     try { batch = this.pull(); }
     catch (error) {
-      // Another writer holds the board for a moment: look again shortly instead of losing the change.
-      if (locked(error)) { setTimeout(() => this.poke(), 200); return; }
-      throw error;
+      // Another writer holds the board for a moment, or its disk gives an error: look again instead of losing the change.
+      // Whoever reads or writes the board itself is told what is wrong.
+      setTimeout(() => this.poke(), locked(error) ? 200 : 2000).unref();
+      return;
     }
     this.#watchWorkers();
     if (batch.events.length) for (const listener of [...this.#listeners]) {

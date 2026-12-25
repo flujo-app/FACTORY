@@ -49,8 +49,14 @@ export class FactoryTeamMember {
   recordTurn(options?: { turnId?: string }): { agentId: string; counted: { taskId: string; idleTurns: number }[]; released: TaskRelease[]; duplicate?: boolean; progressed?: boolean };
 }
 
+export interface TeamAgentNow { id: string; role: AgentRole; status: string; unread: number; open: number; done: boolean }
+/** `tasks` as factory_workflow {action:"list"} gives them, `workers` as factory_workers does. */
+export interface TeamOverview { tasks: any[]; workers: any[]; agents: TeamAgentNow[] }
+/** The newest `last` events, or the next page after a cursor (0: from the beginning). */
+export type TeamEventsWanted = { after?: string | 0; last?: undefined } | { last: number };
+
 export class FactoryTeam {
-  constructor(database: string, options?: { cwd?: string; env?: Record<string, string | undefined>; allowedScopes?: string[] });
+  constructor(database: string, options?: { cwd?: string; env?: Record<string, string | undefined>; allowedScopes?: string[]; keepOpen?: boolean });
   readonly database: string;
   readonly cwd: string;
   readonly workers: unknown;
@@ -60,12 +66,48 @@ export class FactoryTeam {
   member(agentId: string, options?: { cwd?: string; allowedScopes?: string[] }): FactoryTeamMember;
   supervisor(options?: { cwd?: string }): FactoryTeamMember;
   status(): Promise<any>;
+  /** The whole team in one look at the board. */
+  overview(): TeamOverview;
+  /** Events that are there already, at once. */
+  events(options?: TeamEventsWanted): TeamBatch;
   subscribe(listener: (batch: TeamBatch) => void): () => void;
   changes(options?: { after?: string | 0; signal?: AbortSignal }): AsyncGenerator<TeamBatch>;
   /** Releases the tasks whose time limit (maxTaskMinutes) passed. */
   enforceLimits(options?: { now?: number }): { released: TaskRelease[] };
   notify(): void;
   close(): void;
+}
+
+/** What stays the same of one agent. */
+export interface BesideMemberAbout { role: AgentRole; cwd: string; tools: BoardTool[]; instructions: string }
+
+/** One agent of a `BesideTeam`. An agent the team does not have is refused by the first call. */
+export class BesideMember {
+  readonly agentId: string;
+  about(): Promise<BesideMemberAbout>;
+  prompt(options?: { instructions?: string; rolePrompt?: string }): Promise<string>;
+  call(name: string, args?: Record<string, unknown>): Promise<any>;
+  pending(): Promise<MemberPending>;
+  waitForWork(options?: { signal?: AbortSignal; nudgeMs?: number; limitCheckMs?: number }): Promise<WaitResult>;
+  recordTurn(options?: { turnId?: string }): Promise<ReturnType<FactoryTeamMember['recordTurn']>>;
+}
+
+/** A `FactoryTeam` whose board is read and written in a thread of its own, so a slow disk never holds up the host. */
+export class BesideTeam {
+  constructor(database: string, options?: { cwd?: string; allowedScopes?: string[] });
+  readonly database: string;
+  create(input: TeamInput): Promise<unknown>;
+  addMember(input: TeamAgentInput): Promise<unknown>;
+  members(): Promise<TeamMemberRecord[]>;
+  member(agentId: string, options?: { cwd?: string; allowedScopes?: string[] }): BesideMember;
+  supervisor(options?: { cwd?: string; allowedScopes?: string[] }): BesideMember;
+  status(): Promise<any>;
+  overview(): Promise<TeamOverview>;
+  events(options?: TeamEventsWanted): Promise<TeamBatch>;
+  subscribe(listener: (batch: TeamBatch) => void): () => void;
+  enforceLimits(options?: { now?: number }): Promise<{ released: TaskRelease[] }>;
+  notify(): void;
+  close(): Promise<void>;
 }
 
 /** One time a limit took a task from its owner: to its lead, another agent, or the supervisor (paused). */

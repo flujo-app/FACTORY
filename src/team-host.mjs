@@ -4,7 +4,7 @@ import { Factory } from './factory.mjs';
 import { FactoryControl } from './control.mjs';
 import { LocalWorkers, localWorkerPrompt } from './local-workers.mjs';
 import { localBoard, localBoardInstructions } from './local-board.mjs';
-import { memberBoard } from './member-board.mjs';
+import { openFor, readBoard, readMemberBoard } from './member-board.mjs';
 import { FactoryWorkflow } from './workflows/engine.mjs';
 import { TeamFeed, locked } from './team-feed.mjs';
 
@@ -17,16 +17,17 @@ const ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
  * feed. Outside workers started with factory_start_worker can use the same board file at the same time.
  *
  * `cwd` is the folder under which each member gets a work folder of its own (default: `<board>.work` next to it).
+ * `keepOpen` keeps the board open between two looks, until `close()`; it is kept open anyway while anyone subscribes.
  */
 export class FactoryTeam {
-  #feed = null; #env; #allowedScopes; #workers;
+  #feed = null; #env; #allowedScopes; #workers; #keepOpen; #kept = null; #board = null;
 
-  constructor(database, { cwd, env = process.env, allowedScopes = ['development'] } = {}) {
+  constructor(database, { cwd, env = process.env, allowedScopes = ['development'], keepOpen = false } = {}) {
     if (typeof database !== 'string' || !database.trim()) throw new TypeError('database path is required');
     this.database = resolve(database);
     this.cwd = cwd === undefined ? join(dirname(this.database), basename(this.database) + '.work') : cwd;
     if (!isAbsolute(this.cwd)) throw new TypeError('cwd must be an absolute path');
-    this.#env = env; this.#allowedScopes = allowedScopes;
+    this.#env = env; this.#allowedScopes = allowedScopes; this.#keepOpen = keepOpen;
     this.#workers = new LocalWorkers(this.database, { env });
   }
 
@@ -54,6 +55,54 @@ export class FactoryTeam {
   /** A handle for root, the supervisor: every tool, as plain `factory-mcp <board>` offers them. */
   supervisor(options = {}) { return this.member('root', options); }
 
+  /** Runs `read` on the board that is open already, or on one opened just for this. */
+  #reading(read) {
+    const kept = this.#feed?.workflow ?? (this.#keepOpen ? this.#kept ??= new FactoryWorkflow(this.database) : null);
+    const workflow = kept ?? new FactoryWorkflow(this.database);
+    try { return read(workflow); } finally { if (!kept) workflow.close(); }
+  }
+
+  /** One moment of the board for `look`. While nothing on it changed, everybody gets what was read before. */
+  #look(look) {
+    return this.#reading(workflow => workflow.control.snapshot(() => {
+      const { data_version: version } = workflow.db.prepare('PRAGMA data_version').get();
+      if (this.#board?.workflow !== workflow || this.#board.version !== version) this.#board = { workflow, version, ...readBoard(workflow) };
+      return look(workflow, this.#board);
+    }));
+  }
+
+  /**
+   * The whole team in one look: `tasks` as factory_workflow {action:"list"} gives them, `workers` as factory_workers does,
+   * and for each agent how many messages are `unread`, how many tasks still `open` for it, and `done` once there are none.
+   */
+  overview() {
+    const workers = this.#workers.list({ lines: 1 });
+    return this.#look((workflow, board) => ({
+      tasks: structuredClone(board.tasks), workers,
+      agents: [...board.cells.values()].filter(cell => cell.id !== 'root').map(({ id, role, status }) => {
+        const open = openFor(board, id);
+        return { id, role, status, unread: board.mail.get(id)?.unread ?? 0, open, done: open === 0 };
+      }),
+    }));
+  }
+
+  /** What is waiting for one agent (`FactoryTeamMember.pending`). */
+  pendingFor(agentId) {
+    const board = this.#look((workflow, seen) => readMemberBoard(workflow, agentId, seen));
+    return { ...board, done: board.open === 0 };
+  }
+
+  /**
+   * Events that are there already, at once: the newest `last` ones, or the next page after a batch's cursor
+   * (`after`, 0: from the beginning; `more` says whether another page is there).
+   */
+  events({ after = 0, last } = {}) {
+    return this.#reading(workflow => {
+      const feed = new TeamFeed(this.database, { after, workflow });
+      return last === undefined ? feed.pull() : feed.newest(last);
+    });
+  }
+
   /** The board as factory_status shows it. */
   status() { return this.supervisor().call('factory_status'); }
 
@@ -66,17 +115,22 @@ export class FactoryTeam {
   subscribe(listener) { return this.#feedNow().subscribe(listener); }
 
   /**
-   * The same changes as an async iterator of batches. `after` continues from a batch's cursor (0: every event so far).
-   * Ends when `signal` aborts.
+   * The same changes as an async iterator of batches. `after` continues from a batch's cursor (0: every event so far):
+   * what is there already comes at once, page after page, then what happens next. Ends when `signal` aborts.
    */
   async *changes({ after, signal } = {}) {
     const feed = after === undefined ? this.#feedNow() : new TeamFeed(this.database, { after });
-    const queue = []; let wake = null;
-    const stop = feed.subscribe(batch => { queue.push(batch); wake?.(); });
+    const queue = []; let wake = null, stop = () => {};
     const onAbort = () => wake?.();
     signal?.addEventListener('abort', onAbort, { once: true });
     try {
-      if (after !== undefined) { const first = feed.pull(); if (first.events.length) yield first; }
+      for (let more = after !== undefined; more && !signal?.aborted;) {
+        const page = feed.pull();
+        more = page.more;
+        if (page.events.length) yield page;
+      }
+      stop = feed.subscribe(batch => { queue.push(batch); wake?.(); });
+      if (after !== undefined) feed.poke();
       while (!signal?.aborted) {
         if (!queue.length) await new Promise(done => { wake = done; });
         wake = null;
@@ -103,7 +157,11 @@ export class FactoryTeam {
   /** Tell the feed that this process changed the board (member handles do this after every tool call). */
   notify() { this.#feed?.poke(); }
 
-  close() { this.#feed?.close(); this.#feed = null; }
+  close() {
+    this.#feed?.close(); this.#feed = null;
+    this.#kept?.close(); this.#kept = null;
+    this.#board = null;
+  }
 }
 
 /** One agent's handle: its tools, its instructions, and calls under its own name only. */
@@ -150,11 +208,7 @@ export class FactoryTeamMember {
    * What is waiting for this agent now: `actions` (claim, review, integrate, revise, read_messages ...), `unread`
    * messages, how much is still `open` for it, and `done` once nothing assigned to it or its lead is left open.
    */
-  pending() {
-    const workflow = new FactoryWorkflow(this.#team.database);
-    try { const board = memberBoard(workflow, this.agentId); return { ...board, done: board.open === 0 }; }
-    finally { workflow.close(); }
-  }
+  pending() { return this.#team.pendingFor(this.agentId); }
 
   /**
    * Tells the board that one turn of this agent ended (done, failed or stopped), for the no-progress limit of its
@@ -222,3 +276,4 @@ export class FactoryTeamMember {
 
 export { MESSAGE_KINDS } from './team-messages.mjs';
 export { CHECKLIST_STATUSES } from './workflows/checklist.mjs';
+export { BesideMember, BesideTeam } from './team-beside.mjs';
