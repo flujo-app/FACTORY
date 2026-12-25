@@ -181,6 +181,16 @@ test('stopping a worker ends it and everything it started; a running agent is no
   assert.throws(() => workers.list({ agentId: '..' }), /agentId/);
 });
 
+test('a worker that was stopped says stopped, also when its runner saw its agent end first', async () => {
+  const { dir, database } = team('factory-local-worker-stop-seen-');
+  const env = { ...process.env, FAKE_WORKER_OUT: join(dir, 'started.json'), FAKE_WORKER_WAIT: '1' };
+  delete env.CLAUDECODE;
+  const agentFirst = () => { try { process.kill(workers.get('reviewer').pid, 'SIGKILL'); } catch { /* It is gone already. */ } };
+  const workers = new LocalWorkers(database, { env, killImpl: agentFirst, program: spec => ({ command: process.execPath, args: [fake, ...spec.args] }) });
+  await workers.start({ agentId: 'reviewer', provider: 'codex', cwd: dir });
+  assert.equal((await workers.stop('reviewer')).state, 'stopped');
+});
+
 test('a program that cannot start is reported, not left as running', async () => {
   const { dir, database } = team('factory-local-worker-missing-');
   const workers = new LocalWorkers(database, { env: { ...process.env, CLAUDECODE: '' }, program: () => ({ command: join(dir, 'no-such-program') }) });
