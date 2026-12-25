@@ -28,7 +28,6 @@ if (command === 'router') {
     if (mutating !== (rest.length === 1)) throw new Error(mutating ? 'Exactly one JSON argument is required.' : 'Unexpected arguments.');
     const source = mutating ? rest[0] === '-' ? readFileSync(0, 'utf8')
       : rest[0].startsWith('@') ? readFileSync(rest[0].slice(1), 'utf8') : rest[0] : undefined;
-    if (source && source.length > 1024 * 1024) throw new Error('Input exceeds 1 MiB.');
     const input = mutating ? JSON.parse(source) : undefined;
     const [{ Factory }, { callLocalWorkflowTool }] = await Promise.all([import('../src/public-sdk.mjs'), import('../src/workflows/local.mjs')]);
     const factory = new Factory(database);

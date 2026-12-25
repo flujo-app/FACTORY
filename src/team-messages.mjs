@@ -12,7 +12,8 @@ import { randomBytes, createHash } from 'node:crypto';
  * A worker never reaches another team.
  */
 export const MESSAGE_KINDS = ['question', 'answer', 'progress', 'blocker', 'handoff'];
-export const MESSAGE_TEXT_LIMIT = 20000;
+/** How much of one message the inbox shows at once, so a long one never fills its reader's context. Nothing is cut away: the reader reads on. */
+const SHOWN_CHARACTERS = 20000;
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 const MENTION = /(?:^|[^A-Za-z0-9_.-])@([A-Za-z0-9][A-Za-z0-9_.-]{0,127})/g;
 const KIND_WORDS = { ask: 'question', q: 'question', reply: 'answer', response: 'answer', update: 'progress', status: 'progress',
@@ -81,8 +82,7 @@ function readsTable(db) { return Boolean(db.prepare("SELECT 1 FROM sqlite_master
 
 /** The messages to or from one agent with this id. Ids are only unique per sender, so there can be one from each of several. */
 function findMessages(db, agentId, id) {
-  const rows = db.prepare('SELECT sender,message_id,recipient,payload FROM messages WHERE (recipient=? OR sender=?)').all(agentId, agentId);
-  return rows.filter(row => row.message_id === id || JSON.parse(row.payload)?.groupId === id);
+  return db.prepare("SELECT sender,message_id,recipient FROM messages WHERE (recipient=? OR sender=?) AND (message_id=? OR json_extract(payload,'$.groupId')=?)").all(agentId, agentId, id, id);
 }
 
 /**
@@ -96,7 +96,6 @@ export function sendTeamMessage(control, senderId, input = {}) {
   const nested = input.message && typeof input.message === 'object' && !Array.isArray(input.message) ? input.message : {};
   const text = [input.text, typeof input.message === 'string' ? input.message : undefined, nested.text, nested.body, input.body].find(value => typeof value === 'string' && value.trim());
   if (!text) fail('INVALID', 'The message needs its text.');
-  if (text.length > MESSAGE_TEXT_LIMIT) fail('MESSAGE_SIZE', `Keep a message under ${MESSAGE_TEXT_LIMIT} characters; hand in longer work with factory_submit_workspace.`);
   const kind = messageKind(input.kind ?? nested.kind);
   const replyTo = input.replyTo ?? nested.replyTo;
   const sender = cells(db).find(cell => cell.id === senderId);
@@ -133,11 +132,26 @@ export function sendTeamMessage(control, senderId, input = {}) {
     ...(mentions.length ? { mentions } : {}), ...(kind ? { kind } : {}) };
 }
 
-function entry(row, cellId) {
+/** Whether `at` is in the middle of one character, such as an emoji, that takes two places in a text. */
+const insideCharacter = (text, at) => at > 0 && /^[\uD800-\uDBFF][\uDC00-\uDFFF]$/.test(text.slice(at - 1, at + 1));
+
+/** `length` characters of a message from `offset` on. Unless that is all of it, with how long it is and how to read on. */
+export function messagePart(text, { messageId, from, offset = 0, length = SHOWN_CHARACTERS }) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > text.length) fail('INVALID', `offset is where to read on, from 0 to ${text.length}, the length of this message.`);
+  if (!Number.isSafeInteger(length) || length < 1) fail('INVALID', 'length is how many characters to show, at least 1.');
+  const start = insideCharacter(text, offset) ? offset - 1 : offset;
+  let end = Math.min(text.length, offset + length);
+  if (insideCharacter(text, end)) end += 1;
+  if (start === 0 && end === text.length) return { text };
+  return { text: text.slice(start, end), offset: start, size: text.length, done: end === text.length,
+    ...(end < text.length ? { nextOffset: end, readOn: `This message has ${text.length} characters, and these are ${start} to ${end}. Read on with factory_inbox {messageId:"${messageId}", from:"${from}", offset:${end}}.` } : {}) };
+}
+
+function entry(row, cellId, part) {
   let payload; try { payload = JSON.parse(row.payload); } catch { payload = {}; }
   const plain = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : { text: String(payload) };
   return { messageId: row.message_id, from: row.sender, to: plain.audience === 'team' ? 'team' : row.recipient,
-    text: typeof plain.text === 'string' ? plain.text : JSON.stringify(plain), ...(plain.kind ? { kind: plain.kind } : {}),
+    ...messagePart(typeof plain.text === 'string' ? plain.text : JSON.stringify(plain), { ...part, messageId: row.message_id, from: row.sender }), ...(plain.kind ? { kind: plain.kind } : {}),
     ...(plain.replyTo ? { replyTo: plain.replyTo } : {}), ...(plain.groupId ? { groupId: plain.groupId } : {}),
     ...(plain.taskId ?? row.task_id ? { taskId: plain.taskId ?? row.task_id } : {}),
     ...(plain.mentions?.length ? { mentions: plain.mentions, mentioned: plain.mentions.includes(cellId) } : {}),
@@ -153,17 +167,20 @@ export function unreadCounts(db) {
 /**
  * The inbox of one agent: unread messages by default, oldest first, those that @mention it first. `markRead`
  * (true by default) marks what is returned as read; a list of message ids marks just those; false leaves them unread.
+ * `messageId` reads that message, read or not, from `offset` on: a long one arrives in parts of `length` characters.
  */
-export function readTeamInbox(control, cellId, { unreadOnly = true, markRead = true, limit = 50, from } = {}) {
+export function readTeamInbox(control, cellId, { unreadOnly = true, markRead = true, limit = 50, from, messageId, offset, length } = {}) {
   const db = control.db;
   if (!ID.test(cellId ?? '')) fail('INVALID', 'Unknown agent.');
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) fail('INVALID', 'limit is 1 to 200.');
   if (typeof unreadOnly !== 'boolean') fail('INVALID', 'unreadOnly is true or false.');
   if (!(typeof markRead === 'boolean' || Array.isArray(markRead) && markRead.every(id => typeof id === 'string'))) fail('INVALID', 'markRead is true, false or a list of message ids.');
+  if (offset !== undefined && messageId === undefined) fail('INVALID', 'offset reads on in one message: name its messageId.');
   const reads = readsTable(db);
   const rows = db.prepare(`SELECT m.*, ${reads ? 'r.read_at' : 'NULL'} AS read_at FROM messages m ${reads ? 'LEFT JOIN message_reads r ON r.sender=m.sender AND r.message_id=m.message_id' : ''}
-    WHERE m.recipient=? ${unreadOnly && reads ? 'AND r.read_at IS NULL' : ''} ${from ? 'AND m.sender=?' : ''} ORDER BY m.created, m.message_id`).all(...[cellId, ...(from ? [from] : [])]);
-  const all = rows.map(row => entry(row, cellId));
+    WHERE m.recipient=? ${messageId ? 'AND m.message_id=?' : unreadOnly && reads ? 'AND r.read_at IS NULL' : ''} ${from ? 'AND m.sender=?' : ''} ORDER BY m.created, m.message_id`).all(...[cellId, ...(messageId ? [messageId] : []), ...(from ? [from] : [])]);
+  if (messageId && !rows.length) fail('MESSAGE_UNKNOWN', `There is no message ${messageId}${from ? ` from ${from}` : ''} to you. See factory_inbox {unreadOnly:false} for the ids.`);
+  const all = rows.map(row => entry(row, cellId, { offset, length }));
   const shown = [...all.filter(message => message.mentioned), ...all.filter(message => !message.mentioned)].slice(0, limit);
   // Ids are only unique per sender: what is shown is marked exactly, and an id in a list stands for every message that has it.
   const marking = markRead === true ? shown.map(message => message.messageId) : Array.isArray(markRead) ? markRead : [];

@@ -22,7 +22,7 @@ import { MAX_TASK_MINUTES, MAX_IDLE_TURNS } from './limits.mjs';
 export const PART_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/;
 export const TOGETHER = 'together';
 export const PLAN_DEFAULTS = { maxAttempts: 3, maxRejections: 3, minPartMinutes: 10, maxPartChars: 1500, finalCheck: true };
-const LIMITS = { parts: 50, builders: 50, title: 120, acceptance: 1000, test: 470, instructions: 8000, points: 6 };
+const LIMITS = { parts: 50, builders: 50, title: 120, acceptance: 1000, test: 470, points: 6 };
 const DEFAULT_POLICY = { mode: 'review-only', reason: 'The reviewer reads the part and runs the test it names.' };
 const given = value => value !== undefined && value !== null;
 const whole = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
@@ -98,7 +98,6 @@ export function partPlanInput(input, { checkGates = () => {}, partInstructions, 
   const { budget = {}, ...chosen } = stricter(partDefaults, planOptions(input, problems));
   const options = { ...PLAN_DEFAULTS, ...chosen };
   const instructions = given(input.instructions) ? text(input.instructions) : text(partInstructions ?? '');
-  if (instructions.length > LIMITS.instructions) problems.push(`instructions are at most ${LIMITS.instructions} characters.`);
   let builders;
   if (given(input.builders)) {
     if (!Array.isArray(input.builders) || !input.builders.length || input.builders.length > LIMITS.builders || input.builders.some(id => typeof id !== 'string') || new Set(input.builders).size !== input.builders.length)

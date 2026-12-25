@@ -22,7 +22,8 @@ export class FactoryWorkflowSupervisor {
     const original = await this.client.taskSpecification(candidate.taskId);
     const workspace = candidate.source.kind === 'workspace';
     if ((!workspace && !repositoryPath) || task.candidate?.id !== candidateId) throw new Error('Candidate is superseded or its repository is not configured for this verifier.');
-    const key = contentDigest({ candidateId, manifestRef: candidate.manifestRef, gateId });
+    const changedGate = task.testsRevision ? task.gates.find(gate => gate.id === gateId) : undefined;
+    const key = contentDigest({ candidateId, manifestRef: candidate.manifestRef, gateId, ...(changedGate ? { gate: changedGate } : {}) });
     const directory = resolve(this.directory,key.slice(0,24)); mkdirSync(directory,{recursive:true,mode:0o700});
     const database = resolve(directory,'control.sqlite'), cwd = resolve(directory,'source');
     const control = new FactoryControl(database);
@@ -78,7 +79,7 @@ export class FactoryWorkflowSupervisor {
         };
         for (const dependency of original.dependencies ?? []) await importContext(dependency,true);
         if (original.parentTask) await importContext(original.parentTask,false);
-        workflow.checkGates(original.gates);
+        workflow.checkGates(task.gates);
         // The board already checked this task against its own members, who are not all in this mirror, so it is stored
         // as given out instead of being created again. All or nothing: a crash never leaves a task without its candidate.
         control.transaction(()=>{
@@ -86,6 +87,8 @@ export class FactoryWorkflowSupervisor {
             specification:{problem:original.problem,acceptance:original.acceptance,baseline:original.baseline,workflow:original}});
           if (control.task(original.taskId).spec_digest !== candidate.specDigest) throw new Error('Original workflow specification differs from the imported candidate.');
           workflow.db.prepare('INSERT INTO workflow_tasks(id,body) VALUES(?,?)').run(original.taskId,JSON.stringify(original));
+          if (changedGate) workflow.db.prepare('INSERT INTO workflow_task_changes VALUES(?,1,?)').run(original.taskId,JSON.stringify({ at: task.changedAt, by: task.changedBy, what: ['tests'],
+            problem: original.problem, acceptance: original.acceptance, textRevision: 0, gates: task.gates, verificationPolicy: task.verificationPolicy, testsRevision: 1, assignee: original.assignee, reviewerId: original.reviewerId, takenBack: false }));
           workflow.claim(original.taskId,original.assignee);
           workflow.db.prepare('INSERT INTO workflow_candidates VALUES(?,?,?,?)').run(candidateId,original.taskId,candidate.round,JSON.stringify(candidate));
           workflow.db.prepare('UPDATE workflow_tasks SET current=? WHERE id=?').run(candidateId,original.taskId);
@@ -120,7 +123,7 @@ export class FactoryWorkflowSupervisor {
       delay = blocked ? Math.min(delay ? delay * 2 : 5000, 300000) : 0; retryAt = blocked ? Date.now() + delay : Infinity;
     };
     await look();
-    for await (const page of this.client.subscribe({after,signal,types:['candidate_submitted','resumed','dependency_ready']})) {
+    for await (const page of this.client.subscribe({after,signal,types:['candidate_submitted','resumed','dependency_ready','task_changed']})) {
       if (page.events.length || Date.now() >= retryAt) await look();
     }
   }

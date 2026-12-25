@@ -1,14 +1,17 @@
 # Public local Factory SDK, CLI, and MCP
 
-FACTORY is on npm as `flujo-factory`. Version 0.18.0 is in
-[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.18.0) with checksums:
+FACTORY is on npm as `flujo-factory`. Version 0.19.0 is in
+[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.19.0) with checksums:
 
 ```sh
 npm install flujo-factory
-npm install https://github.com/flujo-app/FACTORY/releases/download/v0.18.0/flujo-factory-0.18.0.tgz
+npm install https://github.com/flujo-app/FACTORY/releases/download/v0.19.0/flujo-factory-0.19.0.tgz
 ```
 
-New in 0.18.0: a task that is already given out can be changed. It gets a new text, goes to another
+New in 0.19.0: messages have any length, an undone change makes the earlier hand-in count again, and the
+tests of a task can be changed.
+
+Since 0.18.0 a task that is already given out can be changed. It gets a new text, goes to another
 member, or is taken back, and everyone it concerns knows at once; see "Changing a task" in
 [Let your agent run the team](#let-your-agent-run-the-team).
 
@@ -170,6 +173,12 @@ read (`markRead: false` leaves them unread, a list of message ids marks just tho
 how many messages are waiting for it. A `messageId` makes a retry safe. It belongs to its sender:
 when two senders used the same one, an answer with `replyTo` also names the `recipient`.
 
+A message has any length and always arrives whole. The inbox shows the first 20,000 characters of
+each; a longer one also carries its `size`, `done: false`, the `nextOffset` and a sentence that says
+how to read on: `factory_inbox {messageId, from, offset}`, with `length` for more or less at once.
+Task texts, "Done when", the shared instructions of parts, checklists, summaries, reviews and
+`files` handed in as text have no length limit either.
+
 **Checklists.** `factory_assign` takes an optional `checklist`: short items, for example the
 parts of what counts as done. The task's owner reports progress with
 `factory_task_progress {taskId, items: [{content, status}]}`, sending the whole list each time
@@ -178,11 +187,13 @@ owner leaves out stays on the list with its last status. `factory_status`, `fact
 observatory feed and the reviewer's packet show "3 of 5 done", and the items still open travel
 with the hand-in, so the reviewer sees them.
 
-**Changing a task.** `factory_change_task {taskId, problem, acceptance, assignee, takenBack, reason}`
-changes a task that is already given out: its text, who has it (`null` for nobody), or whether it is
-still to be done. Everyone it concerns is told at once, and what was handed in for the earlier text does
-not count for the new one. A task that is done keeps its accepted work; a new text makes a new task from
-it. `factory_workflow {action: "history", taskId}` shows who changed what, when, and the earlier text.
+**Changing a task.** `factory_change_task {taskId, problem, acceptance, gates, assignee, takenBack, reason}`
+changes a task that is already given out: its text, its tests (`gates`), who has it (`null` for nobody),
+or whether it is still to be done. Everyone it concerns is told at once. A hand-in counts only for the
+text it was made for: not for a new one, and again as soon as the task has its earlier text back. New
+tests check what is handed in, also when it was there before. A task that is done keeps its accepted
+work; a new text makes a new task from it. `factory_workflow {action: "history", taskId}` shows who
+changed what, when, and the earlier texts and tests.
 See "Change a task" in [WORKFLOWS.md](WORKFLOWS.md).
 
 **Limits for long tasks.** `factory_assign` also takes `maxTaskMinutes` (no accepted hand-in
@@ -1029,7 +1040,7 @@ Compacting at 80000 tokens kept agent contexts between 30k and 90k.
 The cloud MCP adds identity/status, work claims and progress, authenticated
 messages/inbox, checkpoints, and supervisor Windows/Linux validation requests.
 Its `factory_inbox` returns every message, as before; `unreadOnly: true` leaves out the ones
-marked read and `markRead: true` marks the returned ones.
+marked read and `markRead: true` marks the returned ones. Long messages arrive in parts there too.
 The operator HTTP interface supports authenticated observations, trace export,
 validation evidence and durable steer/stop commands. Agent-reported work status
 is distinct from independently verified GitHub delivery.

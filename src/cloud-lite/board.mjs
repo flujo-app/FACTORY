@@ -3,6 +3,7 @@ import { agentInventory, canMessage, hash, planIdentity, redact } from './protoc
 import { FactoryWorkflow } from '../workflows/engine.mjs';
 import { callWorkflowTool, workflowTools } from '../workflows/tools.mjs';
 import { INPUT_REFUSALS, inputRefusal } from './input-refusal.mjs';
+import { messagePart } from '../team-messages.mjs';
 
 class NativeStopReceiptRejected extends Error {}
 
@@ -256,7 +257,9 @@ export class CloudLiteBoard {
     if (name === 'factory_inbox') {
       // Every message by default, as always; unreadOnly and markRead let an agent read only what is new.
       for (const key of ['unreadOnly', 'markRead']) if (args[key] !== undefined && typeof args[key] !== 'boolean') throw new TypeError(`${key} is true or false.`);
-      const messages = this.control.inbox(actor.id, { unreadOnly: args.unreadOnly ?? false, markRead: args.markRead ?? false });
+      const { messageId, from, offset, length } = args;
+      const messages = this.control.inbox(actor.id, { unreadOnly: args.unreadOnly ?? false, markRead: args.markRead ?? false, messageId, from }).map(message => typeof message.payload?.text !== 'string' ? message
+        : { ...message, payload: { ...message.payload, ...messagePart(message.payload.text, { messageId: message.message_id, from: message.sender, offset: messageId ? offset : undefined, length }) } });
       // The agent now knows every message up to here, so its runtime does not wake it for them again.
       this.db.prepare('INSERT INTO cloud_lite_inbox_seen VALUES(?,?) ON CONFLICT(agent_id) DO UPDATE SET version=excluded.version').run(actor.id, this.inboxVersion(actor.id));
       this.workflow?.newTextsRead(actor.id);
@@ -438,7 +441,10 @@ export const cloudBoardTools = [
     message: { type: 'object', description: 'What to say, for example {"text": "..."}.' } }, ['recipient', 'message']],
   ['factory_inbox', 'Read messages addressed to your identity. unreadOnly leaves out those you marked read; markRead marks the returned ones read.', {
     unreadOnly: { type: 'boolean', description: 'Only messages not yet marked read. Default false: every message.' },
-    markRead: { type: 'boolean', description: 'Mark the returned messages read. Default false.' } }],
+    markRead: { type: 'boolean', description: 'Mark the returned messages read. Default false.' },
+    messageId: { type: 'string', description: 'Only this message.' }, from: { type: 'string', description: 'Only messages from this agent.' },
+    offset: { type: 'integer', minimum: 0, description: 'With messageId: the character to read on from in a long message.' },
+    length: { type: 'integer', minimum: 1, description: 'How many characters of each message to show at once. Default 20000.' } }],
   ['factory_checkpoint', 'Record current activity. Native session identity is registered by the SDK.', { status: { type: 'string' } }],
   ['factory_validation_request', 'Request or read supervisor Windows/Linux local CI parity for an exact claimed Git revision before GitHub delivery.', { resource: { type: 'string' }, revision: { type: 'string' } }, ['resource','revision']],
   ['factory_cleanup', 'Delete task files/caches inside your own worktree through upstream FLUJO Bash MCP.', { paths: { type: 'array', items: { type: 'string' } } }, ['paths']],

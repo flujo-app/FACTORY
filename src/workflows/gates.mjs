@@ -1,5 +1,6 @@
 import { currentOwner } from './limits.mjs';
-import { NOT_WAITED_FOR } from './changes.mjs';
+import { NOT_WAITED_FOR, asChanged, latestChanges } from './changes.mjs';
+import { contentDigest } from './artifacts.mjs';
 
 /** Shared by the core controller and workflow service: the core cannot bypass workflow gates. */
 export function assertWorkflowAcceptance(control, task, reviewerId, accepted) {
@@ -11,8 +12,8 @@ export function assertWorkflowAcceptance(control, task, reviewerId, accepted) {
   const verdict = review && JSON.parse(review.body);
   if (!verdict || verdict.reviewerId !== reviewerId || verdict.accepted !== accepted) throw new Error('A bound workflow review is required.');
   if (accepted) {
-    for (const gate of spec.gates) {
-      const result = control.db.prepare('SELECT body FROM workflow_verifications WHERE candidate=? AND gate=?').get(candidate, gate.id);
+    for (const gate of asChanged(spec, latestChanges(control.db).get(task.id)).gates) {
+      const result = control.db.prepare("SELECT body FROM workflow_verifications WHERE candidate=? AND json_extract(body,'$.gateDigest')=?").get(candidate, contentDigest(gate));
       if (!result || JSON.parse(result.body).outcome !== 'passed') throw new Error(`Workflow gate ${gate.id} has not passed.`);
     }
   }
