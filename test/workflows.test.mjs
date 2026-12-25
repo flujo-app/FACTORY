@@ -208,6 +208,17 @@ test('the verifier service checks a task as it was given out: checklist, release
   });
 });
 
+test('the verifier service runs the tests a task has now, also for a hand-in that already failed the earlier ones', async t => {
+  const b=remoteBoard();t.after(()=>b.control.close());
+  b.create({taskId:'job',gates:[nodeGate('process.exit(1)')]});b.handIn('job');
+  assert.equal((await b.supervisor().drain())[0].result.outcome,'failed');
+  b.workflow.changeTask('job',{problem:'Something else'},'root',{supervisor:true});
+  b.workflow.changeTask('job',{problem:'Build it',gates:[nodeGate('process.exit(0)'),{...nodeGate('process.exit(0)'),id:'second'}]},'root',{supervisor:true});
+  assert.deepEqual((await b.supervisor().drain()).map(run=>[run.result?.outcome,run.reason]),[['passed',undefined],['passed',undefined]]);
+  assert.deepEqual(await b.supervisor().drain(),[],'each test ran once');
+  assert.equal(b.workflow.review('job-v1','reviewer',{accepted:true,rationale:'Good.'}).status,'accepted');
+});
+
 test('the verifier service recovers from a copy that stopped halfway', async t => {
   const b=remoteBoard();t.after(()=>b.control.close());
   b.create({taskId:'job'});b.handIn('job',{'a.txt':'a','b.txt':'b','c.txt':'c'});

@@ -137,6 +137,19 @@ test('credentials cannot appear in diagnostic trace projection', () => {
   assert.equal(redact({ jwt: 'eyJabcdefgh.abcdefghijkl.abcdefghijk' }).jwt, '[REDACTED]');
 });
 
+test('a message of any length reaches a member on another machine, in parts it can read', async t => {
+  const p = validateCloudLitePlan({ ...plan(), machines: 1, agentsPerMachine: 2 }), credentials = { 'm0-a0': secret(), 'm0-a1': secret() };
+  const coordinator = await startCloudLiteCoordinator({ database: join(fresh(), 'board.sqlite'), plan: p, credentials, operatorToken: secret(), auth: {}, host: '127.0.0.1', port: 0 });
+  t.after(() => coordinator.close());
+  const url = `http://127.0.0.1:${coordinator.server.address().port}/tool`, text = 'All of it. '.repeat(500000);
+  const call = async (agent, name, args) => (await fetch(url, { method: 'POST', headers: { authorization: `Bearer ${credentials[agent]}` }, body: JSON.stringify({ name, arguments: args }) })).json();
+  assert.equal((await call('m0-a0', 'factory_message', { recipient: 'm0-a1', messageId: 'long', message: { text } })).duplicate, false);
+  let { messages: [{ payload: part }] } = await call('m0-a1', 'factory_inbox', {}), whole = part.text;
+  assert.deepEqual([part.text.length, part.size], [20000, text.length]);
+  while (!part.done) { ({ messages: [{ payload: part }] } = await call('m0-a1', 'factory_inbox', { messageId: 'long', from: 'm0-a0', offset: part.nextOffset, length: 1000000 })); whole += part.text; }
+  assert.equal(whole === text, true);
+});
+
 test('slow trace durability keeps coordinator health available and sends only the durable batch', async () => {
   const p = validateCloudLitePlan({ ...plan(), machines: 1, agentsPerMachine: 1 });
   const credentials = { 'm0-a0': secret() }; const operatorToken = secret();

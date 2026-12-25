@@ -6,7 +6,7 @@ import { herdrPane, workerJob } from './herdr.mjs';
 import { openAgentPane, paneReporter } from './herdr-panes.mjs';
 import { LocalWorkers, workerActivity } from './local-workers.mjs';
 import { currentOwners } from './workflows/limits.mjs';
-import { NOT_WAITED_FOR, latestChanges, withCurrentText } from './workflows/changes.mjs';
+import { NOT_WAITED_FOR, latestChanges, asChanged } from './workflows/changes.mjs';
 
 /** The program a herdr pane runs to follow one agent: `factory-herdr`. */
 export const FOLLOW_PROGRAM = fileURLToPath(new URL('../bin/factory-herdr.mjs', import.meta.url));
@@ -60,7 +60,7 @@ function readTasks(database) {
       const shown = status === 'cancelled' ? status : row.paused ? 'paused' : waiting ? 'waiting_dependency'
         : ({ ready: 'ready', running: 'running', review: accepted ? 'verification' : 'review', verified: 'accepted', rejected: 'revision_required', delivered: 'delivered' })[status] ?? status;
       const owner = owners.get(row.id);
-      return { ...withCurrentText(spec, changes.get(row.id)), ...(owner ? { assignee: owner.assignee, reviewerId: owner.reviewerId } : {}), status: shown, paused: Boolean(row.paused) };
+      return { ...asChanged(spec, changes.get(row.id)), ...(owner ? { assignee: owner.assignee, reviewerId: owner.reviewerId } : {}), status: shown, paused: Boolean(row.paused) };
     });
   } catch { return null; }
   finally { try { db?.close(); } catch {} }

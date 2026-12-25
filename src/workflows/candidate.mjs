@@ -3,19 +3,17 @@ import { basename, dirname, resolve, isAbsolute, relative, sep } from 'node:path
 import { FactoryArtifactStore, contentDigest } from './artifacts.mjs';
 import { captureWorkspace, workspacePath } from './workspace.mjs';
 
-export const candidateTool = { name:'factory_submit_workspace',description:'Freeze selected local deliverables, upload resumable immutable chunks, renew your claim and submit for independent review. Works for any task without Git. Give paths of files in your folder, or files with their content when you have no folder of your own. Retry the same submissionId after an uncertain result.',inputSchema:{type:'object',additionalProperties:false,required:['taskId','submissionId','summary'],properties:{taskId:{type:'string'},submissionId:{type:'string'},paths:{type:'array',minItems:1,items:{type:'string'},description:'Files or folders in your work folder to hand in.'},files:{type:'array',minItems:1,maxItems:1000,description:'Instead of paths: the files to hand in, each with a relative path and its text content.',items:{type:'object',additionalProperties:false,required:['path','content'],properties:{path:{type:'string'},content:{type:'string'}}}},summary:{type:'string'},resolvedFindings:{type:'array',items:{type:'string'}}}} };
-const INLINE_CHARACTERS = 8_000_000;
+export const candidateTool = { name:'factory_submit_workspace',description:'Freeze selected local deliverables, upload resumable immutable chunks, renew your claim and submit for independent review. Works for any task without Git. Give paths of files in your folder, or files with their content when you have no folder of your own. Retry the same submissionId after an uncertain result.',inputSchema:{type:'object',additionalProperties:false,required:['taskId','submissionId','summary'],properties:{taskId:{type:'string'},submissionId:{type:'string'},paths:{type:'array',minItems:1,items:{type:'string'},description:'Files or folders in your work folder to hand in.'},files:{type:'array',minItems:1,description:'Instead of paths: the files to hand in, each with a relative path and its text content.',items:{type:'object',additionalProperties:false,required:['path','content'],properties:{path:{type:'string'},content:{type:'string'}}}},summary:{type:'string'},resolvedFindings:{type:'array',items:{type:'string'}}}} };
 
 /** Files handed in with their content are written to a folder of their own for this submission, then frozen from there. */
 function inlineFiles(directory, submissionId, files) {
-  if (!Array.isArray(files) || !files.length || files.length > 1000) throw new TypeError('files is a list of 1 to 1000 {path, content}.');
-  let size = 0; const names = new Set();
+  if (!Array.isArray(files) || !files.length) throw new TypeError('files is a list of {path, content}.');
+  const names = new Set();
   for (const file of files) {
     if (!file || typeof file.path !== 'string' || typeof file.content !== 'string') throw new TypeError('Each file needs its relative path and its text content.');
     if (names.has(file.path)) throw new TypeError(`${file.path} is listed twice.`);
-    names.add(file.path); size += file.content.length;
+    names.add(file.path);
   }
-  if (size > INLINE_CHARACTERS) throw new TypeError(`Hand in at most ${INLINE_CHARACTERS} characters this way; write larger work to files and hand in their paths.`);
   const folder = resolve(directory, 'inline', submissionId);
   for (const file of files) workspacePath(folder, file.path);
   // A retry of a submission that was already frozen uses the frozen bytes, so the folder is only written the first time.

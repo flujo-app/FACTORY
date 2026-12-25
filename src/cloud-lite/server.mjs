@@ -18,8 +18,8 @@ export async function startCloudLiteCoordinator({ database, plan, credentials, o
       const actor = board.authenticate(token);
       let body = {}; if (request.method === 'POST') {
         // Decoded once, as a whole: a character can be split over two chunks.
-        const chunks = []; let bytes = 0;
-        for await (const chunk of request) { chunks.push(chunk); bytes += chunk.length; if (bytes > 2 * 1024 * 1024) throw new Error('Request too large.'); }
+        const chunks = [];
+        for await (const chunk of request) chunks.push(chunk);
         body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       }
       if (request.url === '/bootstrap' && actor.role !== 'operator') return send(200, {

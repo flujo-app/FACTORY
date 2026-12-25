@@ -3,8 +3,6 @@
  * owner sends the whole list each time, as with FLUJO's todo tool, Claude Code's task tools and Codex's plan tool.
  */
 export const CHECKLIST_STATUSES = ['pending', 'in_progress', 'done', 'cancelled'];
-export const CHECKLIST_ITEM_LIMIT = 100;
-const ITEM_TEXT_LIMIT = 500;
 const WORDS = { todo: 'pending', open: 'pending', not_started: 'pending', waiting: 'pending', new: 'pending',
   inprogress: 'in_progress', in_progress: 'in_progress', doing: 'in_progress', active: 'in_progress', working: 'in_progress', started: 'in_progress', wip: 'in_progress',
   complete: 'done', completed: 'done', finished: 'done', resolved: 'done', closed: 'done', checked: 'done', ok: 'done',
@@ -20,9 +18,7 @@ export function checklistStatus(value) {
 
 function itemText(value) {
   if (typeof value !== 'string' || !value.trim()) throw new TypeError('Each checklist item needs its text.');
-  const text = value.trim().replace(/\s+/g, ' ');
-  if (text.length > ITEM_TEXT_LIMIT) throw new TypeError(`Keep each checklist item under ${ITEM_TEXT_LIMIT} characters.`);
-  return text;
+  return value.trim().replace(/\s+/g, ' ');
 }
 
 /** The items a task is assigned with: unique short texts. */
@@ -30,7 +26,6 @@ export function assignedChecklist(items) {
   if (items === undefined || items === null) return undefined;
   if (!Array.isArray(items)) throw new TypeError('checklist is a list of short texts.');
   const texts = items.map(item => itemText(typeof item === 'object' && item ? item.content ?? item.text : item));
-  if (texts.length > CHECKLIST_ITEM_LIMIT) throw new TypeError(`A checklist has at most ${CHECKLIST_ITEM_LIMIT} items; split the task instead.`);
   if (new Set(texts.map(key)).size !== texts.length) throw new TypeError('Checklist items must differ from each other.');
   return texts.length ? texts : undefined;
 }
@@ -41,7 +36,6 @@ export function assignedChecklist(items) {
  */
 export function updatedChecklist(assigned = [], previous = [], items) {
   if (!Array.isArray(items) || !items.length) throw new TypeError('items is the whole checklist: a list of {content, status}.');
-  if (items.length > CHECKLIST_ITEM_LIMIT) throw new TypeError(`A checklist has at most ${CHECKLIST_ITEM_LIMIT} items.`);
   const next = [], seen = new Set();
   for (const item of items) {
     const content = itemText(typeof item === 'string' ? item : item?.content ?? item?.text);
@@ -55,7 +49,6 @@ export function updatedChecklist(assigned = [], previous = [], items) {
     kept.push(content);
     next.push({ content, status: previous.find(item => key(item.content) === key(content))?.status ?? 'pending' });
   }
-  if (next.length > CHECKLIST_ITEM_LIMIT) throw new TypeError(`A checklist has at most ${CHECKLIST_ITEM_LIMIT} items.`);
   return { items: next, kept };
 }
 

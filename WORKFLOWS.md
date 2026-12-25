@@ -51,17 +51,26 @@ The recommended agent operations are:
 
 ### Change a task
 
-`factory_change_task {taskId, problem, acceptance, assignee, takenBack, reason}` changes a
-task that is already given out. Give only what changes; `FactoryWorkflow.changeTask` and
+`factory_change_task {taskId, problem, acceptance, gates, assignee, takenBack, reason}` changes
+a task that is already given out. Give only what changes; `FactoryWorkflow.changeTask` and
 the client's `changeTask` do the same. The supervisor may change every task; a lead those
 of its team and the child tasks of its own tasks, but not its own job. Anyone else asks
 their lead.
 
-* **The text** (`problem`, `acceptance`). Whatever was handed in for the earlier text is
-  not reviewed any more, and the claim ends. The owner gets the new text as a message and
-  claims the task again. A hand-in made for the earlier text is not taken: the answer
-  brings the new text, and the owner hands in again under a new submission ID once its
-  work does what the task says now.
+* **The text** (`problem`, `acceptance`). A hand-in belongs to the text it was made for.
+  With a new text the claim ends, and what was handed in for the earlier one is not
+  reviewed any more. The owner gets the new text as a message and claims the task again. A
+  hand-in made for the earlier text is not taken: the answer brings the new text, and the
+  owner hands in again under a new submission ID once its work does what the task says now.
+* **An earlier text again.** Give the task a text back exactly as it had it before, and what
+  was handed in for that text counts again, with its review: nobody hands in or reviews
+  twice. The newest hand-in made for it counts, and the change names it as `countsAgain`.
+  What a member was still making for that text counts too.
+* **The tests** (`gates`): all tests the task has from now on, for example when one cannot
+  start on this computer. An empty list with a `reason` leaves the review as the only check.
+  The claim, the hand-in and its review stay; the hand-in is checked with the new tests, and
+  one that only failed an earlier test waits for the new ones. A test that did not change
+  keeps its result. A reviewed hand-in with no test left to run is accepted at once.
 * **The owner** (`assignee`). Another builder or lead has the task from now on, or nobody
   with `assignee: null`; it then waits until someone gets it. A hand-in that is with the
   reviewer stays there. What comes back goes to the new owner, who is told which files were
@@ -73,7 +82,7 @@ their lead.
 * **A task that is done** keeps its accepted work. A new text makes a new task from it
   (`<task>-2`, then `<task>-3`, ...), with the accepted candidate named in
   `context.madeFrom`; the answer is that new task.
-* **A planned part** keeps a new text in its later attempts. Taken back, the parts that
+* **A planned part** keeps a new text and new tests in its later attempts. Taken back, the parts that
   build on it go on without it. Changing a part that is done or out of tries starts it
   again, with the member it is given to.
 
@@ -81,14 +90,14 @@ Everyone the change concerns gets a team message at once: the owner, the one who
 task, the reviewer of a hand-in, the lead, and the owners of tasks that waited for it. A
 local worker's running turn goes on to its end, but its claim and its old hand-in no longer
 count; a host that runs its agents itself (`FactoryTeam`) sees a `task_changed` event for
-each member, with `ended: true` where its claim or its review ended with the change, and
-can end that member's running turn. Nothing starts while the factory is paused, and
-a task that was paused stays paused when only its text changes.
+each member, with `ended: true` where its claim or its review ended with the change, or
+where its earlier hand-in counts again, and can end that member's running turn. Nothing starts while the factory is paused, and
+a task that was paused stays paused when only its text or its tests change.
 
 `factory_workflow {action: "history", taskId}` lists the task as it was given out and every
-change since, with who changed what, when, why, and the text it had from then on. Of two
+change since, with who changed what, when, why, and the text and tests it had from then on. Of two
 changes at the same moment both count, the later one last. The stored task keeps its
-original text and owner, so retrying the original `factory_assign` still finds it. Boards
+original text, tests and owner, so retrying the original `factory_assign` still finds it. Boards
 made by an earlier FACTORY work as they are.
 
 ### Stop rules for long tasks

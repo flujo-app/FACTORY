@@ -1082,11 +1082,11 @@ export class FactoryControl {
   }
   renew(lease, ttlMs=60000) { integer(ttlMs,'ttlMs',1); return this.transaction(() => { this.authority(lease); const expires=this.clock()+ttlMs; if (lease.scope==='task') this.db.prepare('UPDATE tasks SET expires=? WHERE id=?').run(expires,lease.scopeId); else this.db.prepare('UPDATE integrations SET expires=? WHERE project_id=?').run(expires,lease.scopeId); return {...lease,expires}; }); }
   submit(lease, { artifactPath }) { const candidate=evidence(artifactPath); return this.transaction(() => { this.authority(lease); assertWorkflowTransition(this, lease.scopeId, 'submit', candidate); if (lease.scope!=='task' || this.openTaskEffects(lease.scopeId).length) fail('UNRECONCILED','Task effects must be settled before submission.'); this.db.prepare('UPDATE tasks SET status=?,candidate=?,token_hash=NULL WHERE id=?').run('review',canonical(candidate),lease.scopeId); this.event('candidate_submitted',lease.scopeId,candidate); return this.task(lease.scopeId); }); }
-  reviewTask(taskId, reviewerId, { accepted, evidencePath }) {
+  reviewTask(taskId, reviewerId, { accepted, evidencePath }, { whilePaused = false } = {}) {
     const record=evidence(evidencePath);
     if (typeof accepted!=='boolean') fail('INVALID','Review verdict must be boolean.');
     return this.transaction(() => {
-      this.active(); const task=this.task(taskId), reviewer=this.db.prepare("SELECT * FROM cells WHERE id=? AND status='ready' AND role='verifier'").get(id(reviewerId));
+      if (!whilePaused) this.active(); const task=this.task(taskId), reviewer=this.db.prepare("SELECT * FROM cells WHERE id=? AND status='ready' AND role='verifier'").get(id(reviewerId));
       if (!reviewer || reviewerId===task.owner) fail('REVIEWER','Separate verifier cell is required.');
       if (task.status!=='review') fail('TASK','Task is not awaiting review.');
       assertWorkflowAcceptance(this, task, reviewerId, accepted);
@@ -1284,14 +1284,18 @@ export class FactoryControl {
       this.event('task_delivered',taskId,{effectKey:key}); return this.task(taskId);
     });
   }
-  /** Puts a board task where a change leaves it (FactoryWorkflow.changeTask). Its claim ends; 'ready' also starts it over. */
-  placeTask(taskId, status) {
+  /**
+   * Puts a board task where a change leaves it (FactoryWorkflow.changeTask). Its claim ends; 'ready' also starts it over.
+   * `candidatePath`: the hand-in that counts from now on.
+   */
+  placeTask(taskId, status, { candidatePath } = {}) {
     return this.transaction(() => {
       const task = this.task(taskId);
       if (this.openTaskEffects(taskId).length) fail('UNRECONCILED','Task effects must be settled before the task changes.');
-      const other = task.status==='cancelled' && this.db.prepare("SELECT id FROM tasks WHERE project_id=? AND branch=? AND id<>? AND status IN ('ready','running','review','verified')").get(task.project_id,task.branch,taskId);
+      const other = task.status==='cancelled' && status!=='cancelled' && this.db.prepare("SELECT id FROM tasks WHERE project_id=? AND branch=? AND id<>? AND status IN ('ready','running','review','verified')").get(task.project_id,task.branch,taskId);
       if (other) fail('CONFLICT',`Task ${other.id} uses the branch ${task.branch} now.`);
       this.db.prepare(`UPDATE tasks SET status=?,token_hash=NULL,expires=NULL${status==='ready'?',owner=NULL,candidate=NULL,review=NULL':''} WHERE id=?`).run(status,taskId);
+      if (candidatePath) this.db.prepare('UPDATE tasks SET candidate=?,review=NULL WHERE id=?').run(canonical(evidence(candidatePath)),taskId);
       this.event('task_placed',taskId,{from:task.status,to:status}); return this.task(taskId);
     });
   }
@@ -1307,12 +1311,12 @@ export class FactoryControl {
   }
   /**
    * Every message to one cell, oldest first. `unreadOnly` leaves out those already marked read and `markRead` marks
-   * the returned ones; without options this is the full inbox, as it always was.
+   * the returned ones; `messageId` and `from` narrow it down; without options this is the full inbox, as it always was.
    */
-  inbox(cellId, { unreadOnly = false, markRead = false } = {}) {
+  inbox(cellId, { unreadOnly = false, markRead = false, messageId, from } = {}) {
     id(cellId);
     const reads = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_reads'").get());
-    const rows = this.db.prepare(`SELECT m.*${reads ? ',r.read_at' : ''} FROM messages m${reads ? ' LEFT JOIN message_reads r ON r.sender=m.sender AND r.message_id=m.message_id' : ''} WHERE m.recipient=?${reads && unreadOnly ? ' AND r.read_at IS NULL' : ''} ORDER BY m.created,m.message_id`).all(cellId)
+    const rows = this.db.prepare(`SELECT m.*${reads ? ',r.read_at' : ''} FROM messages m${reads ? ' LEFT JOIN message_reads r ON r.sender=m.sender AND r.message_id=m.message_id' : ''} WHERE m.recipient=?${messageId ? ' AND m.message_id=?' : ''}${from ? ' AND m.sender=?' : ''}${reads && unreadOnly ? ' AND r.read_at IS NULL' : ''} ORDER BY m.created,m.message_id`).all(...[cellId, messageId, from].filter(Boolean))
       .map(({ read_at: readAt, ...row }) => ({ ...row, payload: JSON.parse(row.payload), ...(unreadOnly || markRead ? { read: readAt != null } : {}) }));
     if (markRead && reads && rows.length) this.transaction(() => {
       const at = this.clock();

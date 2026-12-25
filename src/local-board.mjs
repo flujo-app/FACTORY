@@ -5,7 +5,7 @@ import { FactoryControl } from './control.mjs';
 import { LocalWorkers } from './local-workers.mjs';
 import { localWorkflowTools, callLocalWorkflowTool } from './workflows/local.mjs';
 import { FactoryWorkflow } from './workflows/engine.mjs';
-import { latestChanges, withCurrentText } from './workflows/changes.mjs';
+import { latestChanges, asChanged } from './workflows/changes.mjs';
 import { MESSAGE_KINDS, readTeamInbox, sendTeamMessage, unreadCounts } from './team-messages.mjs';
 
 /**
@@ -33,7 +33,7 @@ const definitions = [
   ['factory_stop_worker', 'Stop a worker started on this computer, with everything it started.'],
   ['factory_wait', 'Wait until something on the team changes (a task is claimed, handed in, reviewed or accepted, a checklist moves, a message is sent, or a worker starts waiting or ends), up to the given seconds. Returns every task\'s status, every worker\'s state and your unread messages. Use it instead of sleeping or asking again and again.'],
   ['factory_message', 'Send a message. recipient: an agent id, "team" (everyone in your team; write @name to point it at someone), "lead" (your lead) or "root" (the supervisor). Agents reach their own team, their lead and root; leads also reach other leads. With replyTo and no recipient, the answer goes to whoever sent that message. Give a messageId to make a retry safe.'],
-  ['factory_inbox', 'Read the messages sent to you: new ones by default, oldest first and those that @mention you first. Reading marks them read (markRead false leaves them unread, or give a list of message ids to mark). unreadOnly false shows older ones too.'],
+  ['factory_inbox', 'Read the messages sent to you: new ones by default, oldest first and those that @mention you first. Reading marks them read (markRead false leaves them unread, or give a list of message ids to mark). unreadOnly false shows older ones too. Messages have any length: of a long one you get the start, its size and how to read on (messageId, from and offset).'],
 ];
 const settings = { description: {type:'string'}, goalContext: {type:'string'},
   environment: {type:'object',additionalProperties:{type:'string'}},
@@ -73,7 +73,7 @@ const schemas = {
   factory_wait: { properties: { seconds: { type: 'integer', minimum: 1, maximum: 300, description: 'How long to wait at most. Default 50.' } } },
   factory_message: { required: ['recipient', 'text'], properties: {
     recipient: { type: 'string', description: 'An agent id, "team", "lead" or "root".' },
-    text: { type: 'string', description: 'What to say.' },
+    text: { type: 'string', description: 'What to say, of any length.' },
     kind: { type: 'string', enum: MESSAGE_KINDS, description: 'question, answer, progress, blocker or handoff.' },
     replyTo: { type: 'string', description: 'The messageId of the message this answers.' },
     taskId: { type: 'string', description: 'The task this is about, if any.' },
@@ -84,6 +84,9 @@ const schemas = {
     markRead: { anyOf: [{ type: 'boolean' }, { type: 'array', items: { type: 'string' } }], description: 'true (the default) marks the returned messages read, false leaves them unread, a list of message ids marks just those.' },
     limit: { type: 'integer', minimum: 1, maximum: 200, description: 'At most this many messages. Default 50.' },
     from: { type: 'string', description: 'Only messages from this agent.' },
+    messageId: { type: 'string', description: 'Only this message, also when you have read it before.' },
+    offset: { type: 'integer', minimum: 0, description: 'With messageId: the character to read on from (nextOffset of the part before).' },
+    length: { type: 'integer', minimum: 1, description: 'How many characters of each message to show at once. Default 20000.' },
   } },
 };
 const READ_ONLY = new Set(['factory_status', 'factory_template_list', 'factory_template_read', 'factory_template_build']);
@@ -193,7 +196,7 @@ export function localBoard(database, { actor = 'root', allowedScopes = ['develop
     factory_status: () => {
       const { unread, checklists, changes } = boardExtras(board), status = factory.status();
       // The text each task has now, not the one it was given out with.
-      const tasks = status.tasks.map(task => changes.has(task.id) ? { ...task, specification: { ...withCurrentText(task.specification, changes.get(task.id)), workflow: withCurrentText(task.specification.workflow, changes.get(task.id)) } } : task);
+      const tasks = status.tasks.map(task => changes.has(task.id) ? { ...task, specification: { ...asChanged(task.specification, changes.get(task.id)), workflow: asChanged(task.specification.workflow, changes.get(task.id)) } } : task);
       return { ...status, tasks, ...(Object.keys(checklists).length ? { checklists } : {}),
         ...(Object.values(unread).some(Boolean) ? { unreadMessages: Object.fromEntries(Object.entries(unread).filter(([, count]) => count > 0)) } : {}) };
     },

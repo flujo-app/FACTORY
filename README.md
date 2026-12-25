@@ -64,9 +64,9 @@ That's all. Your agent uses the tools FACTORY gives it to:
 
 Along the way the agents message each other and you: a builder asks the lead which page is theirs, the reviewer tells the team what keeps coming back, and a stuck builder tells you. Your agent reads and answers those messages for you.
 
-Changed your mind? Say so. Your agent changes the text of a task that is already given out, gives it to someone else or takes it back, and whoever works on it knows at once.
+Changed your mind? Say so. Your agent changes the text or the tests of a task that is already given out, gives it to someone else or takes it back, and whoever works on it knows at once. Changed it back? What was handed in before counts again.
 
-**The tools your agent gets:** `factory_create`, `factory_assign` (with an optional checklist), `factory_change_task` (a new text, another owner, or taken back), `factory_start_worker`, `factory_wait`, `factory_workers`, `factory_message`, `factory_inbox`, `factory_status` and `factory_stop_worker`. Each worker gets `factory_workflow`, `factory_submit_workspace`, `factory_review`, `factory_task_progress`, `factory_message` and `factory_inbox`, bound to its own name. [The full list →](PUBLIC_SDK.md#mcp)
+**The tools your agent gets:** `factory_create`, `factory_assign` (with an optional checklist), `factory_change_task` (a new text, other tests, another owner, or taken back), `factory_start_worker`, `factory_wait`, `factory_workers`, `factory_message`, `factory_inbox`, `factory_status` and `factory_stop_worker`. Each worker gets `factory_workflow`, `factory_submit_workspace`, `factory_review`, `factory_task_progress`, `factory_message` and `factory_inbox`, bound to its own name. [The full list →](PUBLIC_SDK.md#mcp)
 
 A small job? Ask for "one builder and one reviewer" instead. Bigger? Ask for more builders, or a lead per part.
 

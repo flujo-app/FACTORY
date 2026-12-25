@@ -1,5 +1,5 @@
-// factory_change_task: a task that is already given out gets a new text, another owner, or is taken back. What was there
-// before stays readable, everyone it concerns is told, and a hand-in for the earlier text never counts for the new one.
+// factory_change_task: a task that is already given out gets a new text, other tests, another owner, or is taken back. What
+// was there before stays readable, everyone it concerns is told, and a hand-in counts only for the text it was made for.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { Factory, FactoryTeam, FactoryWorkflow } from '../src/public-sdk.mjs';
-import { captureWorkspace } from '../src/workflows/index.mjs';
+import { captureWorkspace, contentDigest } from '../src/workflows/index.mjs';
 import { callWorkflowTool, workflowTools } from '../src/workflows/tools.mjs';
 import { latestChanges, changeInput } from '../src/workflows/changes.mjs';
 import { readTeamInbox } from '../src/team-messages.mjs';
@@ -453,4 +453,215 @@ test('cloud board: a lead changes the tasks of its own machine, and reading the 
   assert.equal(cloud.workflow.db.prepare("SELECT count(*) AS n FROM message_reads WHERE recipient='m0-a1'").get().n, 1);
   cloud.call(as('m0-a0'), 'factory_change_task', { taskId: 'intro', assignee: null });
   assert.equal(cloud.call(as('m0-a0'), 'factory_change_task', { taskId: 'intro', assignee: 'm0-a2' }).assignee, 'm0-a2');
+});
+
+const FIRST = { problem: 'Write intro', acceptance: 'intro reads well' };
+const lastChange = (f, taskId) => f.w.events({ taskId, limit: 500 }).events.filter(event => event.type === 'task_changed').at(-1);
+
+test('a text that comes back before the hand-in: what the member made for it is taken, also when it only read the change in between', t => {
+  const f = board('factory-undo-before-'), { w } = f;
+  t.after(() => w.close());
+  f.task('intro', 'b1'); w.claim('intro', 'b1');
+  f.change('intro', { problem: 'Write a poem' });
+  assert.equal(f.change('intro', FIRST).textRevision, undefined, 'the task has the text it was given out with');
+  w.claim('intro', 'b1');
+  assert.equal(f.handIn('intro', 'b1', 'intro-1').textRevision, undefined, 'it was made for the text of now, though neither message was read');
+  assert.equal(w.review('intro-1', 'rev', { accepted: true, rationale: 'Good.' }).status, 'accepted');
+
+  f.task('faq', 'b1'); w.claim('faq', 'b1');
+  f.change('faq', { problem: 'Write a song' });
+  assert.throws(() => f.handIn('faq', 'b1', 'faq-1'), /The text of faq changed/);
+  f.change('faq', { problem: 'Write faq' });
+  w.claim('faq', 'b1');
+  assert.equal(f.handIn('faq', 'b1', 'faq-1').id, 'faq-1', 'refused for the song, but made for the text that is back');
+
+  f.task('index', 'b1'); w.claim('index', 'b1');
+  f.change('index', { problem: 'Write a list' });
+  f.inbox('b1');
+  f.change('index', { problem: 'Write index' });
+  w.claim('index', 'b1');
+  assert.throws(() => f.handIn('index', 'b1', 'index-1'), /The text of index changed.*\n\nThe task:\nWrite index/s, 'it had read about the list and not yet that the first text is back');
+  assert.equal(f.handIn('index', 'b1', 'index-2').id, 'index-2');
+});
+
+test('a text that comes back while the first hand-in was with the reviewer: the reviewer goes on with it, and nobody hands in again', t => {
+  const f = board('factory-undo-review-'), { w } = f;
+  t.after(() => w.close());
+  f.task('guide', 'lead');
+  f.task('intro', 'b1', { parentTask: 'guide' }); w.claim('intro', 'b1');
+  f.handIn('intro', 'b1', 'intro-1');
+  f.change('intro', { problem: 'Write a poem' });
+  assert.deepEqual([f.next('rev'), w.getTask('intro').candidate], [[], null]);
+  for (const agent of ['b1', 'rev', 'lead']) f.inbox(agent);
+  const back = f.change('intro', { ...FIRST, reason: 'it was right the first time' });
+  assert.deepEqual([back.status, back.candidate.id, back.coreStatus, f.next('b1').filter(action => action !== 'read_messages undefined')], ['review', 'intro-1', 'review', []]);
+  assert.deepEqual(f.next('rev').filter(action => action.startsWith('review')), ['review intro']);
+  assert.match(f.inbox('rev')[0].text, /^The supervisor gave intro a text back that it had before, so what was handed in for it counts again: review intro-1\.$/);
+  assert.match(f.inbox('b1')[0].text, /Why: it was right the first time\. What was handed in for it, intro-1, counts again\. It is with the reviewer: there is nothing to do for you now\.\n\nThe task:\nWrite intro/);
+  assert.match(f.inbox('lead')[0].text, /gave intro, which b1 has, a text back that it had before\..* What was handed in for it, intro-1, counts again\./);
+  assert.equal(w.taskHistory('intro').changes.at(-1).countsAgain, 'intro-1');
+  assert.equal(f.handIn('intro', 'b1', 'intro-1').id, 'intro-1', 'sending it once more changes nothing');
+  assert.equal(w.review('intro-1', 'rev', { accepted: true, rationale: 'Good.' }).status, 'accepted');
+});
+
+test('a text that comes back after the review: the review counts again, with its findings if it asked for changes', t => {
+  const f = board('factory-undo-reviewed-'), { w } = f;
+  t.after(() => w.close());
+  f.task('intro', 'b1'); w.claim('intro', 'b1');
+  f.handIn('intro', 'b1', 'intro-1');
+  w.review('intro-1', 'rev', { accepted: false, rationale: 'Too short.', findings: [{ id: 'short', requirement: 'length', description: 'Too short.' }] });
+  f.change('intro', { problem: 'Write a poem' });
+  const back = f.change('intro', FIRST);
+  assert.deepEqual([back.status, back.candidate.id, back.review.findings.map(finding => finding.id)], ['revision_required', 'intro-1', ['short']]);
+  assert.match(f.inbox('b1').at(-1).text, /It came back with changes to make: go on from there, and hand in with a new submissionId\./);
+  w.revise('intro', 'b1'); w.claim('intro', 'b1');
+  assert.throws(() => f.handIn('intro', 'b1', 'intro-2'), /Each previous finding needs an explicit disposition/);
+  f.handIn('intro', 'b1', 'intro-2', ['short']);
+  assert.equal(w.review('intro-2', 'rev', { accepted: true, rationale: 'Good.' }).status, 'accepted');
+
+  // Accepted by the reviewer, and its test still to run.
+  f.task('faq', 'b1', { verificationPolicy: undefined, gates: [gate('tests')] }); w.claim('faq', 'b1');
+  f.handIn('faq', 'b1', 'faq-1');
+  w.review('faq-1', 'rev', { accepted: true, rationale: 'Good.' });
+  f.change('faq', { problem: 'Write a song' });
+  assert.equal(f.change('faq', { problem: 'Write faq' }).status, 'verification', 'the reviewer is not asked twice');
+  assert.equal(record(f, 'faq', 'tests', 'passed').status, 'accepted');
+});
+
+test('two changes and back to the first text: each hand-in belongs to its text, and the newest one of the text of now counts', t => {
+  const f = board('factory-undo-two-'), { w } = f;
+  t.after(() => w.close());
+  f.task('intro', 'b1'); w.claim('intro', 'b1');
+  f.handIn('intro', 'b1', 'intro-1');
+  f.change('intro', { problem: 'Write a poem' }); f.inbox('b1'); w.claim('intro', 'b1');
+  f.handIn('intro', 'b1', 'poem-1');
+  f.change('intro', { problem: 'Write a song' });
+  assert.equal(w.getTask('intro').candidate, null);
+  assert.equal(f.change('intro', { problem: 'Write a poem' }).candidate.id, 'poem-1');
+  f.inbox('rev');
+  const back = f.change('intro', { problem: 'Write intro' });
+  assert.deepEqual([back.candidate.id, back.revision, back.textRevision, back.status], ['intro-1', 4, undefined, 'review']);
+  assert.deepEqual(f.inbox('rev').map(message => message.text), ['The supervisor gave intro a text back that it had before, so what was handed in for it counts again: review intro-1, not poem-1.']);
+  assert.throws(() => w.review('poem-1', 'rev', { accepted: true, rationale: 'Good.' }), /nothing to review here/);
+  assert.throws(() => f.handIn('intro', 'b1', 'poem-1'), /The text of intro changed/);
+  assert.equal(w.review('intro-1', 'rev', { accepted: true, rationale: 'Good.' }).status, 'accepted');
+});
+
+test('a text comes back while the task is taken back, or together with another owner: the hand-in counts as soon as the task does', t => {
+  const f = board('factory-undo-taken-'), { w } = f;
+  t.after(() => w.close());
+  f.task('intro', 'b1'); w.claim('intro', 'b1');
+  f.handIn('intro', 'b1', 'intro-1');
+  f.change('intro', { problem: 'Write a poem', takenBack: true });
+  assert.equal(f.change('intro', { problem: 'Write intro' }).status, 'cancelled');
+  assert.deepEqual([f.change('intro', { takenBack: false, assignee: 'b2' }).candidate.id, w.getTask('intro').status], ['intro-1', 'review']);
+  assert.deepEqual(f.next('rev').filter(action => action.startsWith('review')), ['review intro']);
+  assert.equal(w.review('intro-1', 'rev', { accepted: true, rationale: 'Good.' }).status, 'accepted');
+});
+
+test('a crash between the steps of an undo leaves the board as it was, and the same undo then works', async t => {
+  const f = board('factory-undo-crash-'), { w } = f;
+  t.after(() => w.close());
+  f.task('intro', 'b1'); w.claim('intro', 'b1');
+  f.handIn('intro', 'b1', 'intro-1');
+  f.change('intro', { problem: 'Write a poem' });
+  const before = { tasks: w.listTasks(), history: w.taskHistory('intro') };
+  // The program is gone once the task has its earlier hand-in back, before anybody was told.
+  const crash = `import { FactoryWorkflow } from ${JSON.stringify(engineUrl)}; const w = new FactoryWorkflow(process.argv[1]);
+    w.control.sendMessage = () => { if (w.getTask('intro').candidate.id === 'intro-1') process.kill(process.pid, 'SIGKILL'); };
+    w.changeTask('intro', { problem: 'Write intro' }, 'root', { supervisor: true }); console.log('survived');`;
+  assert.doesNotMatch((await program(crash, [f.database])).output, /./);
+  assert.deepEqual({ tasks: w.listTasks(), history: w.taskHistory('intro') }, before);
+  for (let time = 0; time < 2; time++) assert.deepEqual([f.change('intro', { problem: 'Write intro' }).candidate.id, w.getTask('intro').revision], ['intro-1', 2]);
+});
+
+const gate = (id, args = ['--test']) => ({ id, command: '$node', args, adapter: 'node-tap', scope: 'development' });
+/** What a trusted runner records for the hand-in that counts now. */
+function record(f, taskId, gateId, outcome) {
+  const { w } = f, { candidate, gates } = w.getTask(taskId), passed = Number(outcome === 'passed'), { snapshot } = candidate.source;
+  const diagnosticsRef = w.artifacts.putJSON({ exitCode: 1 - passed, stdout: `# tests 1\n# pass ${passed}\n# fail ${1 - passed}\n# cancelled 0\n# skipped 0\n# todo 0\n`, stderr: '' }).ref;
+  return w.recordVerification(candidate.id, gateId, { candidateRef: candidate.manifestRef, gateDigest: contentDigest(gates.find(entry => entry.id === gateId)), environment: { platform: 'test' },
+    diagnosticsRef, runId: `${candidate.id}-${gateId}-${outcome}`, outcome, source: { kind: 'workspace', snapshot, dirty: false }, sourceRef: snapshot, provenance: 'executable-runner' });
+}
+
+test('the tests of a task change while someone works on it: the claim stays, everyone is told, and what was there before stays readable', t => {
+  const f = board('factory-tests-running-'), { w } = f;
+  t.after(() => w.close());
+  f.task('guide', 'lead');
+  f.task('intro', 'b1', { parentTask: 'guide', verificationPolicy: undefined, gates: [gate('tests')] });
+  w.claim('intro', 'b1');
+  const changed = f.change('intro', { gates: [gate('tests', ['--test', 'intro.test.mjs'])], reason: 'only its own test' }, 'lead');
+  assert.deepEqual([changed.status, changed.gates[0].args, changed.testsRevision, changed.textRevision, Boolean(changed.lease)], ['running', ['--test', 'intro.test.mjs'], 1, undefined, true]);
+  assert.equal(lastChange(f, 'intro').body.ended, undefined);
+  assert.match(f.inbox('b1')[0].text, /^lead changed the tests of intro\. Why: only its own test\. The task itself is the same\.\n\nIts tests:\n- tests: \$node --test intro\.test\.mjs$/);
+  assert.deepEqual(w.taskHistory('intro').changes.map(change => [change.by, change.what, change.gates[0].args.length]), [[null, ['given_out'], 1], ['lead', ['tests'], 2]]);
+  f.handIn('intro', 'b1', 'intro-1');
+  assert.deepEqual(w.reviewPacket('intro-1').gates, changed.gates);
+  w.review('intro-1', 'rev', { accepted: true, rationale: 'Good.' });
+  assert.equal(record(f, 'intro', 'tests', 'passed').status, 'accepted', 'the board accepts it by the tests it has now');
+  assert.throws(() => f.change('intro', { gates: [gate('tests')] }), /intro is done, and its accepted work stays/);
+  assert.throws(() => f.change('guide', { gates: [gate('tests')] }, 'lead'), /Only the lead of the team/);
+});
+
+test('new tests for a hand-in that is there already: it is checked with these, and its review stays', t => {
+  const f = board('factory-tests-review-'), { w } = f;
+  t.after(() => w.close());
+  f.task('intro', 'b1', { verificationPolicy: undefined, gates: [gate('style'), gate('tests')] }); w.claim('intro', 'b1');
+  f.handIn('intro', 'b1', 'intro-1');
+  record(f, 'intro', 'style', 'passed');
+  w.review('intro-1', 'rev', { accepted: true, rationale: 'Good.' });
+  assert.equal(record(f, 'intro', 'tests', 'failed').status, 'revision_required');
+  const changed = f.change('intro', { gates: [gate('style'), gate('tests', ['--test', 'other.mjs'])] });
+  assert.deepEqual([changed.status, changed.candidate.id, changed.verifications.length], ['verification', 'intro-1', 1], 'the test that failed is not one of its tests any more');
+  assert.match(f.inbox('b1').at(-1).text, /intro-1, which was handed in, is checked with these: there is nothing to do for you now\./);
+  assert.equal(f.change('intro', { gates: [gate('style'), gate('tests')] }).status, 'revision_required', 'with the test it failed it stands where it stood');
+  f.change('intro', { gates: [gate('style'), gate('tests', ['--test', 'other.mjs'])] });
+  assert.equal(record(f, 'intro', 'tests', 'passed').status, 'accepted', 'one name, two tests: each has its own result');
+});
+
+test('without the test that cannot run, a reviewed hand-in is accepted at once, also in a paused team; only its reason is asked for', t => {
+  const f = board('factory-tests-none-'), { w } = f;
+  t.after(() => w.close());
+  for (const taskId of ['intro', 'faq']) {
+    f.task(taskId, 'b1', { verificationPolicy: undefined, gates: [gate('tests')] }); w.claim(taskId, 'b1');
+    f.handIn(taskId, 'b1', `${taskId}-1`);
+  }
+  w.review('intro-1', 'rev', { accepted: true, rationale: 'Good.' });
+  assert.throws(() => f.change('intro', { gates: [] }), /Say in reason why intro needs no test/);
+  assert.throws(() => f.change('intro', { gates: [{ id: 'x' }] }));
+  assert.equal(w.getTask('intro').revision, undefined);
+  w.control.pause();
+  const done = f.change('intro', { gates: [], reason: 'the program is not on this computer' });
+  assert.deepEqual([done.status, done.verificationPolicy], ['accepted', { mode: 'review-only', reason: 'the program is not on this computer' }]);
+  w.control.resume();
+  const waits = f.change('faq', { gates: [], reason: 'the program is not on this computer' });
+  assert.deepEqual([waits.status, f.next('rev').filter(action => action.startsWith('review'))], ['review', ['review faq']]);
+  assert.equal(f.change('faq', { gates: [gate('tests')] }).verificationPolicy.mode, 'objective');
+  // The test goes while the task has another text: with the first text everything is there.
+  w.review('faq-1', 'rev', { accepted: true, rationale: 'Good.' });
+  f.change('faq', { problem: 'Write a song', gates: [], reason: 'nothing to run' });
+  assert.deepEqual([w.getTask('faq').status, f.change('faq', { problem: 'Write faq' }).status], ['ready', 'accepted']);
+});
+
+test('the text and the tests of a planned part: later tries keep the ones it had last', t => {
+  const f = board('factory-tests-part-'), { w } = f;
+  t.after(() => w.close());
+  f.task('guide', 'lead'); w.claim('guide', 'lead');
+  callWorkflowTool(w, 'lead', 'factory_plan_parts', { parentTask: 'guide', parts: [{ id: 'one', title: 'One', problem: 'Write one', acceptance: 'One reads well', test: 'Read it.', gates: [gate('tests')] },
+    { id: 'two', title: 'Two', problem: 'Write two', acceptance: 'Two reads well', test: 'Read it.' }] });
+  const part = () => w.listTasks().find(task => task.part?.id === 'one' && task.part.current);
+  const first = part().taskId;
+  f.change(first, { gates: [gate('tests', ['--test', 'one.mjs'])] }, 'lead');
+  f.accept(first);
+  record(f, first, 'tests', 'passed');
+  w.redoPart('guide', 'one', 'lead', { reason: 'once more' });
+  assert.notEqual(part().taskId, first);
+  assert.deepEqual(part().gates[0].args, ['--test', 'one.mjs']);
+
+  const second = part().taskId, given = part().problem;
+  f.change(second, { problem: 'Write another one' }, 'lead');
+  assert.equal(f.change(second, { problem: given }, 'lead').textRevision, undefined);
+  f.accept(second); record(f, second, 'tests', 'passed');
+  w.redoPart('guide', 'one', 'lead', { reason: 'and again' });
+  assert.equal(part().problem.startsWith(given), true);
 });

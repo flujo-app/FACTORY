@@ -92,6 +92,50 @@ test('team messages follow the team rules, arrive unread, are marked read and ca
   assert.equal((await w1.call('factory_workflow', { action: 'next' })).unreadMessages, 1);
 });
 
+test('a message of any length arrives whole: the inbox shows its start, how long it is and how to read on', async t => {
+  const { team, database } = teamBoard('factory-long-message-');
+  t.after(() => team.close());
+  const [root, lead, b1, b2] = ['root', 'lead', 'b1', 'b2'].map(id => team.member(id));
+  const five = `${'0123456789 \u{1F9C1} word\n'.repeat(5 * 1024 * 1024 / 20)}the end`;
+  assert.ok(Buffer.byteLength(five) > 5 * 1024 * 1024);
+  await root.call('factory_message', { recipient: 'b1', text: five, messageId: 'long' });
+  await lead.call('factory_message', { recipient: 'team', text: five, messageId: 'all' });
+  await assert.rejects(root.call('factory_message', { recipient: 'b1', text: `${five}.`, messageId: 'long' }), { code: 'CONFLICT' });
+  assert.equal((await root.call('factory_message', { recipient: 'b1', text: five, messageId: 'long' })).duplicate, true);
+
+  const { messages: [first] } = await b1.call('factory_inbox', { from: 'root' });
+  assert.deepEqual([first.text.length, first.offset, first.size, first.done, first.nextOffset], [20001, 0, five.length, false, 20001], 'never half an emoji');
+  assert.equal(first.readOn, `This message has ${five.length} characters, and these are 0 to 20001. Read on with factory_inbox {messageId:"long", from:"root", offset:20001}.`);
+  let whole = first.text, part = first;
+  while (!part.done) { ({ messages: [part] } = await b1.call('factory_inbox', { messageId: 'long', from: 'root', offset: part.nextOffset, length: 777777 })); whole += part.text; }
+  assert.equal(whole === five, true, 'nothing is lost or doubled, also where a part ends inside an emoji');
+  assert.equal((await b1.call('factory_inbox', { messageId: 'long', length: five.length })).messages[0].text === five, true, 'as much at once as the reader wants');
+  for (const member of [b1, b2]) assert.deepEqual((await member.call('factory_inbox', { from: 'lead' })).messages.map(message => [message.size, message.text === five.slice(0, 20001)]), [[five.length, true]]);
+  assert.deepEqual((await b1.call('factory_inbox', { from: 'root', unreadOnly: false, length: 5 })).messages.map(message => message.text), ['01234']);
+
+  await root.call('factory_message', { recipient: 'b2', text: 'x'.repeat(20000) });
+  assert.deepEqual(Object.keys((await b2.call('factory_inbox')).messages[0]).filter(key => ['offset', 'size', 'readOn'].includes(key)), [], 'one that fits is simply there');
+  for (const [args, code] of [[{ messageId: 'other' }, 'MESSAGE_UNKNOWN'], [{ messageId: 'long', from: 'lead' }, 'MESSAGE_UNKNOWN'], [{ offset: 5 }, 'INVALID'], [{ messageId: 'long', offset: five.length + 1 }, 'INVALID'], [{ messageId: 'long', length: 0 }, 'INVALID']]) {
+    await assert.rejects(b1.call('factory_inbox', args), { code });
+  }
+  await b1.call('factory_message', { replyTo: 'long', text: 'Read it all.' });
+  assert.equal((await root.call('factory_inbox')).messages[0].text, 'Read it all.');
+  assert.equal(new FactoryControl(database).inbox('b1')[0].payload.text === five, true);
+});
+
+test('a task text, its hand-in and its review have any length too', async t => {
+  const { team } = teamBoard('factory-long-task-');
+  t.after(() => team.close());
+  const long = 'Every single detail. '.repeat(5 * 1024 * 1024 / 21), [root, b1, rev] = ['root', 'b1', 'rev'].map(id => team.member(id));
+  const task = await root.call('factory_assign', { taskId: 'intro', assignee: 'b1', problem: long, acceptance: long, verificationPolicy: policy, partInstructions: long, checklist: Array.from({ length: 300 }, (_, item) => `${item} ${long.slice(0, 2000)}`) });
+  assert.deepEqual([task.problem === long, task.acceptance === long, task.checklist.items.length], [true, true, 300]);
+  await b1.call('factory_submit_workspace', { taskId: 'intro', submissionId: 'intro-1', summary: long, files: [{ path: 'long.txt', content: long.repeat(2) }] });
+  const packet = await rev.call('factory_workflow', { action: 'packet', candidateId: 'intro-1' });
+  assert.deepEqual([packet.problem === long, packet.candidate.summary === long], [true, true]);
+  const reviewed = await rev.call('factory_review', { candidateId: 'intro-1', accepted: false, rationale: long, findings: [{ id: 'more', requirement: long, description: long }] });
+  assert.equal(reviewed.review.rationale === long, true);
+});
+
 test('a board made by an older release gets read marks without losing its messages', () => {
   const database = join(tempDir('factory-team-migrate-'), 'old.sqlite');
   new Factory(database).createSwarm({ mission: 'Old board', agents: [{ id: 'a' }, { id: 'b' }] });

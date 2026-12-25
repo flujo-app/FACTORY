@@ -9,7 +9,7 @@ import { assignedChecklist, checklistSummary, updatedChecklist } from './checkli
 import { hasLimits, minutesInWords, taskLimits, MAX_TASK_MINUTES } from './limits.mjs';
 import { PartLedger, STATUS_WORDS } from '../work-parts/ledger.mjs';
 import { ledgerShare } from '../work-parts/budget.mjs';
-import { NOT_WAITED_FOR, changeInput, withCurrentText, words } from './changes.mjs';
+import { NOT_WAITED_FOR, asChanged, changeInput, policyFor, revisionsOf, sameTests, words } from './changes.mjs';
 import { partPlanInput, partDefaultsInput, partProblem, partChecklist, boardLedgerStore, planSummary, candidateDigest, attemptTaskId } from './parts.mjs';
 
 const parse = row => row ? JSON.parse(row.body) : null;
@@ -22,6 +22,8 @@ const minutesBetween = (start, end) => Math.max(0, Math.round(((end ?? start ?? 
 const integrates = (child, parentTask) => child.parentTask === parentTask && child.coreStatus !== 'cancelled' && (!child.part || child.part.current);
 /** Core statuses of a parent task that more work can still go into. */
 const TAKES_WORK = ['ready', 'running', 'rejected'];
+/** Outcomes of a test that send a hand-in back to its builder. */
+const FAILED = ['failed', 'cancelled', 'timed_out'];
 
 /** Durable workflow authority, backed by the same tasks, leases and delivery fences as FactoryControl. */
 export class FactoryWorkflow {
@@ -78,7 +80,7 @@ export class FactoryWorkflow {
     list(dependencies).forEach(id); if (new Set(dependencies).size !== dependencies.length || dependencies.includes(taskId)) throw new TypeError('Dependencies must be unique and acyclic.');
     this.checkGates(gates);
     const partInstructions = input.partInstructions ?? undefined;
-    if (partInstructions !== undefined && (typeof partInstructions !== 'string' || !partInstructions.trim() || partInstructions.length > 8000)) throw new TypeError('partInstructions is a text of at most 8000 characters.');
+    if (partInstructions !== undefined && (typeof partInstructions !== 'string' || !partInstructions.trim())) throw new TypeError('partInstructions is a text.');
     const partDefaults = partDefaultsInput(input.partDefaults);
     for (const member of Array.isArray(limits.releaseTo) ? limits.releaseTo : [])
       if (member === 'root' || !this.db.prepare("SELECT 1 FROM cells WHERE id=? AND status='ready' AND role IN ('developer','coordinator')").get(member)) throw new Error(`releaseTo names ${member}, who is not a ready builder or lead on this board.`);
@@ -148,18 +150,17 @@ export class FactoryWorkflow {
     const spec = parse(row), core = this.control.task(taskId);
     const candidate = row.current ? this.candidate(row.current) : null;
     const review = candidate && parse(this.db.prepare('SELECT body FROM workflow_reviews WHERE candidate=?').get(candidate.id));
-    const verifications = candidate ? this.db.prepare('SELECT body FROM workflow_verifications WHERE candidate=? ORDER BY gate').all(candidate.id).map(parse) : [];
     const waitingFor = spec.dependencies.filter(dependency => !NOT_WAITED_FOR.includes(this.control.task(dependency).status));
     let status = ({ ready: 'ready', running: 'running', review: review?.accepted ? 'verification' : 'review', verified: 'accepted', rejected: 'revision_required', delivered: 'delivered' })[core.status] ?? core.status;
     if (core.status === 'cancelled') status = 'cancelled'; else if (row.paused) status = 'paused'; else if (waitingFor.length) status = 'waiting_dependency';
     const progress = this.checklist(taskId, spec);
     // A task that was changed, or that a limit took from its owner: its text and who has it now, and each time a limit moved it.
-    const change = this.#lastChange(taskId);
+    const change = this.#lastChange(taskId), now = asChanged(spec, change), verifications = candidate ? this.#results(candidate.id, now.gates) : [];
     const owner = parse(this.db.prepare('SELECT body FROM workflow_owners WHERE task=?').get(taskId));
     const limit = hasLimits(spec) ? this.#limitState(taskId, false) : null;
     // A task that is one attempt at a planned part, and a task split into planned parts (factory_plan_parts).
     const part = this.#partTask(taskId), plan = this.#hasPlan(taskId) ? this.#summary(taskId) : null;
-    return { ...withCurrentText(spec, change), ...(change ? { revision: change.revision, ...(change.textRevision ? { textRevision: change.textRevision } : {}), changedAt: change.at, changedBy: change.by } : {}),
+    return { ...now, ...(change ? { revision: change.revision, ...(change.textRevision ? { textRevision: change.textRevision } : {}), ...(change.testsRevision ? { testsRevision: change.testsRevision } : {}), changedAt: change.at, changedBy: change.by } : {}),
       ...(owner ? { assignee: owner.assignee, reviewerId: owner.reviewerId, ...(owner.releases.length ? { releases: owner.releases } : {}) } : {}), ...(progress ? { checklist: progress } : {}),
       ...(part ? { part: { parentTask: part.parent, id: part.part, attempt: part.attempt, current: part.attempt === this.#latestAttempt(part.parent, part.part) } } : {}),
       ...(plan ? { parts: plan } : {}),
@@ -230,7 +231,7 @@ export class FactoryWorkflow {
     const manifestRef = this.artifacts.putJSON(manifest).ref;
     const result = this.control.transaction(() => {
       const task = this.active(taskId); if (actor !== task.assignee) throw new Error(this.#notOwner(task, actor, 'Only the assigned implementer may submit.'));
-      if (this.#madeForEarlierText(task, submissionId)) return { outdated: words.outdated(task) };
+      if (this.#madeForAnotherText(task, submissionId)) return { outdated: words.outdated(task) };
       const old = parse(this.db.prepare('SELECT body FROM workflow_candidates WHERE id=?').get(submissionId));
       if (old) { if (old.manifestRef !== manifestRef || old.taskId !== taskId) throw new Error('Submission identity conflicts.'); return old; }
       const children=this.listTasks().filter(child=>integrates(child,taskId));
@@ -270,7 +271,7 @@ export class FactoryWorkflow {
     return this.control.transaction(() => {
       const candidate = this.candidate(candidateId), task = this.active(candidate.taskId);
       this.actor(actor, ['verifier']); if (actor !== task.reviewerId || actor === task.assignee) throw new Error('Only the assigned independent reviewer may review.');
-      if ((candidate.textRevision ?? 0) < (task.textRevision ?? 0)) throw new Error(`The text of ${task.taskId} changed after this hand-in, so there is nothing to review here. A new hand-in follows.`);
+      if ((candidate.textRevision ?? 0) !== (task.textRevision ?? 0)) throw new Error(`The text of ${task.taskId} changed after this hand-in, so there is nothing to review here. A new hand-in follows.`);
       if (task.candidate?.id !== candidateId) throw new Error('Review targets a superseded candidate.');
       const body = { candidateId, reviewerId: actor, accepted, findings, rationale, specDigest: candidate.specDigest, manifestRef: candidate.manifestRef };
       const old = parse(this.db.prepare('SELECT body FROM workflow_reviews WHERE candidate=?').get(candidateId));
@@ -302,25 +303,32 @@ export class FactoryWorkflow {
             : result.source?.commit !== candidate.source.commit || result.source?.tree !== candidate.source.tree || !candidate.artifacts.some(artifact => artifact.kind === 'git-archive' && artifact.ref === result.sourceRef))
           || !['executable-runner','reused-executable-runner'].includes(result.provenance)) throw new Error('Passing verification contradicts its executable source or diagnostic evidence.');
       }
-      const old = parse(this.db.prepare('SELECT body FROM workflow_verifications WHERE candidate=? AND gate=?').get(candidateId, gateId));
+      const [old] = this.#results(candidateId, [gate]);
       const reconciling = old?.outcome === 'unknown' && result.outcome !== 'unknown' && old.runId === result.runId
         && contentDigest(old.environment) === contentDigest(result.environment);
       if (old && !reconciling && contentDigest(old) !== contentDigest(result)) throw new Error('Verifier result is immutable; submit another candidate for another attempt.');
       if (reconciling) {
         const previousRef = this.artifacts.putJSON(old).ref;
-        this.db.prepare('UPDATE workflow_verifications SET body=? WHERE candidate=? AND gate=?').run(JSON.stringify(result),candidateId,gateId);
+        this.db.prepare("UPDATE workflow_verifications SET body=? WHERE candidate=? AND json_extract(body,'$.gateDigest')=?").run(JSON.stringify(result),candidateId,result.gateDigest);
         this.event('verification_reconciled',task.taskId,task.assignee,{candidateId,gateId,runId:result.runId,previousRef,outcome:result.outcome});
       }
       if (!old) {
-        this.db.prepare('INSERT INTO workflow_verifications VALUES(?,?,?)').run(candidateId, gateId, JSON.stringify(result));
+        // A changed test keeps the name of the one before it, and both results stay.
+        const taken = this.db.prepare('SELECT 1 FROM workflow_verifications WHERE candidate=? AND gate=?').get(candidateId, gateId);
+        this.db.prepare('INSERT INTO workflow_verifications VALUES(?,?,?)').run(candidateId, taken ? `${gateId}@${result.gateDigest}` : gateId, JSON.stringify(result));
         this.event('verification_recorded', task.taskId, task.assignee, { candidateId, gateId, outcome: result.outcome });
       }
       this.settle(task.taskId); return this.getTask(task.taskId);
     });
   }
-  settle(taskId) {
+  /** The results of these tests on a hand-in; a changed test has a result of its own. */
+  #results(candidateId, gates) {
+    const wanted = new Set(gates.map(contentDigest));
+    return this.db.prepare('SELECT body FROM workflow_verifications WHERE candidate=? ORDER BY gate').all(candidateId).map(parse).filter(result => wanted.has(result.gateDigest));
+  }
+  settle(taskId, { whilePaused = false } = {}) {
     const task = this.getTask(taskId); if (task.coreStatus !== 'review') return;
-    const failed = task.verifications.some(result => ['failed','cancelled','timed_out'].includes(result.outcome));
+    const failed = task.verifications.some(result => FAILED.includes(result.outcome));
     const accepted = task.review?.accepted && task.gates.every(gate => task.verifications.some(result => result.gateDigest === contentDigest(gate) && result.outcome === 'passed'));
     if (!task.review || !accepted && task.review.accepted && !failed) return;
     if (failed && task.review.accepted) {
@@ -330,7 +338,7 @@ export class FactoryWorkflow {
       this.control.event('verification_rejected', taskId, { candidateDigest: core.candidate.sha256 });
     } else {
       const receipt = this.artifacts.putJSON({ taskId, candidate: task.candidate.id, review: task.review, verifications: task.verifications });
-      this.control.reviewTask(taskId, task.reviewerId, { accepted: Boolean(accepted), evidencePath: this.artifacts.path(receipt.ref) });
+      this.control.reviewTask(taskId, task.reviewerId, { accepted: Boolean(accepted), evidencePath: this.artifacts.path(receipt.ref) }, { whilePaused });
     }
     this.event(accepted ? 'candidate_accepted' : 'revision_required', taskId, task.assignee, { candidateId: task.candidate.id });
     if (!accepted && !task.assignee) this.#tell('root', this.#leadOf(task), task, words.cameBackToNobody(task));
@@ -483,10 +491,11 @@ export class FactoryWorkflow {
     return { taskId: task.taskId, ...release };
   }
   /**
-   * Changes a task that is already given out (factory_change_task; WORKFLOWS.md "Change a task"): its text, who has it
-   * (null for nobody), or whether it is still to be done. The newest change counts, the earlier ones stay readable
-   * (`taskHistory`), and everyone it concerns is told in the same step. The claim ends, so only what is handed in for the
-   * new text, by the member who has the task now, counts. A task that is done keeps its accepted work: with a new text, a
+   * Changes a task that is already given out (factory_change_task; WORKFLOWS.md "Change a task"): its text, its tests,
+   * who has it (null for nobody), or whether it is still to be done. The newest change counts, the earlier ones stay
+   * readable (`taskHistory`), and everyone it concerns is told in the same step. A hand-in belongs to the text it was
+   * made for: with a new text the claim ends and the hand-in no longer counts, and when the task has exactly that text
+   * again, it counts again. New tests are for whatever is handed in, also before. A task that is done keeps its accepted work: with a new text, a
    * new task is made from it, and that one is returned. The same change once more changes nothing.
    */
   changeTask(taskId, input, actor, { supervisor = false, authorize = () => {} } = {}) {
@@ -501,6 +510,10 @@ export class FactoryWorkflow {
       }
       const what = this.#whatChanges(task, change, Boolean(change.assignee));
       if (!what.length) return task;
+      if (what.includes('tests')) {
+        this.checkGates(change.gates);
+        if (!change.gates.length && !change.reason) throw new Error(`Say in reason why ${taskId} needs no test: its review is the only check then.`);
+      }
       if (what.includes('assignee') && change.assignee) this.#checkOwner(change.assignee);
       const done = ['verified', 'delivered'].includes(task.coreStatus);
       if (done && (!what.includes('text') || change.takenBack)) throw new Error(`${taskId} is done, and its accepted work stays. To have something different, give its new text: a new task is made from it.`);
@@ -509,12 +522,12 @@ export class FactoryWorkflow {
       return done ? this.#makeFrom(task, change, by) : this.#change(task, what, change, by);
     });
   }
-  /** A task as it was given out and every change since, oldest first: who changed what, when, and the text and owner after it. */
+  /** A task as it was given out and every change since, oldest first: who changed what, when, and the text, tests and owner after it. */
   taskHistory(taskId) {
-    const { problem, acceptance, assignee, reviewerId } = this.taskSpecification(taskId);
+    const { problem, acceptance, gates, assignee, reviewerId } = this.taskSpecification(taskId);
     const given = this.db.prepare("SELECT observed FROM events WHERE type='task_created' AND subject=? ORDER BY seq LIMIT 1").get(taskId);
-    return { taskId, changes: [{ revision: 0, at: given?.observed ?? null, by: null, what: ['given_out'], problem, acceptance, assignee, reviewerId, takenBack: false },
-      ...this.#changes(taskId).map(({ was, children, textRevision, ...change }) => change)] };
+    return { taskId, changes: [{ revision: 0, at: given?.observed ?? null, by: null, what: ['given_out'], problem, acceptance, gates, assignee, reviewerId, takenBack: false },
+      ...this.#changes(taskId).map(({ was, children, textRevision, testsRevision, verificationPolicy, ...change }) => ({ ...change, gates: change.gates ?? gates }))] };
   }
   /** Notes that `agentId` has read the new texts of its tasks, for a host whose inbox does not mark messages read. */
   newTextsRead(agentId) {
@@ -526,10 +539,16 @@ export class FactoryWorkflow {
     const row = this.db.prepare('SELECT revision,body FROM workflow_task_changes WHERE task=? ORDER BY revision DESC LIMIT 1').get(taskId);
     return row ? { revision: row.revision, ...parse(row) } : null;
   }
-  #whatChanges(task, { problem = task.problem, acceptance = task.acceptance, assignee = task.assignee, takenBack = task.coreStatus === 'cancelled' }, given = false) {
+  /** The task as it was given out and as every change left it, oldest first. */
+  #states(taskId) {
+    const { problem, acceptance, gates, verificationPolicy, assignee } = this.taskSpecification(taskId);
+    return [{ revision: 0, at: 0, textRevision: 0, testsRevision: 0, problem, acceptance, gates, verificationPolicy, assignee },
+      ...this.#changes(taskId).map(change => ({ gates, verificationPolicy, testsRevision: 0, ...change }))];
+  }
+  #whatChanges(task, { problem = task.problem, acceptance = task.acceptance, gates = task.gates, assignee = task.assignee, takenBack = task.coreStatus === 'cancelled' }, given = false) {
     // A task a limit took waits for a decision under the name of whoever had it: giving it to that one again is one.
     const waits = given && assignee && task.paused && ['supervisor', 'next-attempt'].includes(task.releases?.at(-1)?.to);
-    return [...(problem !== task.problem || acceptance !== task.acceptance ? ['text'] : []), ...(assignee !== task.assignee || waits ? ['assignee'] : []),
+    return [...(problem !== task.problem || acceptance !== task.acceptance ? ['text'] : []), ...(sameTests(gates, task.gates) ? [] : ['tests']), ...(assignee !== task.assignee || waits ? ['assignee'] : []),
       ...(takenBack !== (task.coreStatus === 'cancelled') ? [takenBack ? 'taken_back' : 'brought_back'] : [])];
   }
   /** The supervisor changes any task; a lead the child tasks of its own tasks and the tasks of its team, never the job it was given itself. */
@@ -546,46 +565,58 @@ export class FactoryWorkflow {
   /** One change of a task that is not done: the new state is stored beside the old ones, the task moves, and its members are told. */
   #change(task, what, change, by, { withParent = false } = {}) {
     const { taskId, coreStatus } = task, { reason } = change, at = this.clock(), previous = this.#lastChange(taskId);
-    const newText = what.includes('text'), handedOn = what.includes('assignee'), gone = what.includes('taken_back'), back = what.includes('brought_back');
+    const newText = what.includes('text'), newTests = what.includes('tests'), handedOn = what.includes('assignee'), gone = what.includes('taken_back'), back = what.includes('brought_back');
     const wasGone = coreStatus === 'cancelled', takenBack = gone || wasGone && !back, revision = (previous?.revision ?? 0) + 1;
     const parent = task.parentTask ? this.getTask(task.parentTask) : null;
     if (back && !withParent && parent?.coreStatus === 'cancelled') throw new Error(`${taskId} belongs to ${parent.taskId}, which was taken back too. Bring ${parent.taskId} back first.`);
     if (back && !withParent && parent && !TAKES_WORK.includes(parent.coreStatus)) throw new Error(`${parent.taskId} was already handed in without ${taskId}, so it cannot be brought back now.`);
-    // Where the task stands while it is to be done: a new text starts it over, and whoever was working on it claims it again.
-    const stood = wasGone ? previous.was : coreStatus, stands = newText || stood === 'running' ? 'ready' : stood;
-    const now = { taskId, problem: change.problem ?? task.problem, acceptance: change.acceptance ?? task.acceptance, assignee: handedOn ? change.assignee : task.assignee };
-    const reviewerId = handedOn && now.assignee && stands !== 'review' ? this.#reviewerFor(now.assignee, task.reviewerId) : task.reviewerId;
-    const textRevision = newText ? revision : previous?.textRevision ?? 0;
+    const now = { taskId, problem: change.problem ?? task.problem, acceptance: change.acceptance ?? task.acceptance, assignee: handedOn ? change.assignee : task.assignee, gates: change.gates ?? task.gates, newTests };
+    const states = this.#states(taskId), { textRevision, testsRevision } = revisionsOf(now, states, revision);
+    const stood = wasGone ? previous.was : coreStatus;
+    // The hand-in that counts from now on, if this change decides which one or how it is checked.
+    const handIn = newText ? this.#handInFor(taskId, textRevision) : newTests && ['review', 'rejected'].includes(stood) ? task.candidate : null;
+    const review = parse(this.db.prepare('SELECT body FROM workflow_reviews WHERE candidate=?').get((newText ? handIn : task.candidate)?.id ?? null)), reviewed = review?.accepted;
+    // Where the task stands while it is to be done: where its hand-in left it, else a new text starts it over. Whoever was
+    // working on it claims it again, unless only its tests are new.
+    const refused = review && (!reviewed || this.#results(handIn?.id ?? null, now.gates).some(result => FAILED.includes(result.outcome)));
+    const stands = handIn ? refused ? 'rejected' : 'review' : newText || stood === 'running' && what.some(kind => kind !== 'tests') ? 'ready' : stood;
+    const reviewerId = stands === 'review' && reviewed ? review.reviewerId : handedOn && now.assignee && stands !== 'review' ? this.#reviewerFor(now.assignee, task.reviewerId) : task.reviewerId;
     const children = gone ? this.listTasks().filter(child => child.parentTask === taskId && !NOT_WAITED_FOR.includes(child.coreStatus) && (!child.part || child.part.current)) : [];
     this.db.prepare('INSERT INTO workflow_task_changes VALUES(?,?,?)').run(taskId, revision, JSON.stringify({ at, by, ...(reason ? { reason } : {}), what, problem: now.problem, acceptance: now.acceptance, textRevision,
-      assignee: now.assignee, reviewerId, ...(handedOn ? { from: task.assignee } : {}), takenBack, ...(takenBack ? { was: stands, children: gone ? children.map(child => child.taskId) : previous.children } : {}) }));
+      ...(testsRevision || previous?.gates ? { gates: now.gates, verificationPolicy: newTests ? states.find(state => state.testsRevision === testsRevision)?.verificationPolicy ?? policyFor(now.gates, reason) : task.verificationPolicy, testsRevision } : {}),
+      ...(newText && handIn ? { countsAgain: handIn.id } : {}), assignee: now.assignee, reviewerId, ...(handedOn ? { from: task.assignee } : {}), takenBack, ...(takenBack ? { was: stands, children: gone ? children.map(child => child.taskId) : previous.children } : {}) }));
     const target = takenBack ? 'cancelled' : stands;
-    if (target !== coreStatus) this.control.placeTask(taskId, target);
-    if (newText) this.db.prepare('UPDATE workflow_tasks SET current=NULL WHERE id=?').run(taskId);
-    if (handedOn) {
+    if (target !== coreStatus || handIn) this.control.placeTask(taskId, target, handIn ? { candidatePath: this.artifacts.path(handIn.manifestRef) } : {});
+    if (newText) this.db.prepare('UPDATE workflow_tasks SET current=? WHERE id=?').run(handIn?.id ?? null, taskId);
+    if (handedOn || reviewerId !== task.reviewerId) {
       this.db.prepare('INSERT INTO workflow_owners VALUES(?,?) ON CONFLICT(task) DO UPDATE SET body=excluded.body')
         .run(taskId, JSON.stringify({ assignee: now.assignee, reviewerId, since: at, releases: task.releases ?? [] }));
-      if (now.assignee && !(task.part && parent.paused)) this.db.prepare('UPDATE workflow_tasks SET paused=0 WHERE id=?').run(taskId);
+      if (handedOn && now.assignee && !(task.part && parent.paused)) this.db.prepare('UPDATE workflow_tasks SET paused=0 WHERE id=?').run(taskId);
     }
     if (!takenBack) this.#restartClock(taskId);
-    if (task.part && !withParent) this.#changePartOf(task, { newText, gone, back, now, at });
+    if (task.part && !withParent) this.#changePartOf(task, { newText, newTests, gone, back, now, at });
 
-    const reviewed = task.review?.accepted;
-    const inReview = coreStatus === 'review' && !reviewed && (newText || gone), again = back && stands === 'review' && !reviewed;
-    const concerned = [...new Set([task.assignee, now.assignee, ...(inReview || again ? [reviewerId] : [])])].filter(Boolean);
+    const inReview = coreStatus === 'review' && !task.review?.accepted && (newText || gone), again = (back || newText) && stands === 'review' && !reviewed && !takenBack;
+    const concerned = [...new Set([task.assignee, now.assignee, ...(inReview ? [task.reviewerId] : []), ...(again ? [reviewerId] : [])])].filter(Boolean);
     // `ended`: what this member was doing on the task ended with the change.
-    const ended = agent => agent === (inReview ? reviewerId : coreStatus === 'running' ? task.assignee : null);
+    const ended = agent => agent === (inReview ? task.reviewerId : coreStatus === 'running' && stands !== 'running' || coreStatus === 'rejected' && stands === 'review' ? task.assignee : null);
     for (const agent of concerned.length ? concerned : [null]) this.event('task_changed', taskId, agent, { revision, what, by, ...(agent && ended(agent) ? { ended: true } : {}) });
     if (handedOn && now.assignee && !takenBack) this.event('assignment_available', taskId, now.assignee, { givenBy: by, from: task.assignee });
-    this.#tellOfChange({ task, now, by, reason, what, stands, takenBack, textRevision, inReview, parent, withParent });
+    this.#tellOfChange({ task, now, by, reason, what, stands, takenBack, revision, textRevision, handIn, reviewed, inReview, again, reviewerId, parent, withParent });
 
     for (const child of children) this.#change(child, ['taken_back'], { reason: `it belongs to ${taskId}` }, by, { withParent: true });
     if (back) for (const child of (previous.children ?? []).map(childId => this.getTask(childId))) if (child.coreStatus === 'cancelled') this.#change(child, ['brought_back'], {}, by, { withParent: true });
     if (back && task.parts) this.#advanceSafely(taskId);
+    // With other tests or an earlier hand-in, everything the task needs may be there already.
+    if (stands === 'review') this.settle(taskId, { whilePaused: true });
     return this.getTask(taskId);
   }
+  /** The newest hand-in made for this text of the task. */
+  #handInFor(taskId, textRevision) {
+    return this.db.prepare('SELECT body FROM workflow_candidates WHERE task=? ORDER BY round DESC').all(taskId).map(parse).find(candidate => (candidate.textRevision ?? 0) === textRevision) ?? null;
+  }
   /** Tells the members a change concerns, except whoever made it. While a task is taken back, its other changes wait with it. */
-  #tellOfChange({ task, now, by, reason, what, stands, takenBack, textRevision, inReview, parent, withParent }) {
+  #tellOfChange({ task, now, by, reason, what, stands, takenBack, revision, textRevision, handIn, reviewed, inReview, again, reviewerId, parent, withParent }) {
     const lead = [task.assignee, now.assignee].includes(this.#leadOf(task)) || withParent ? null : this.#leadOf(task);
     const tell = (recipient, text, extra) => this.#tell(by, recipient, task, text, extra);
     if (what.includes('taken_back')) {
@@ -598,11 +629,14 @@ export class FactoryWorkflow {
       tell(task.assignee, words.takenBack(by, task, reason));
       tell(lead, words.takenBackToLead(by, task, [...(parent ? [parent.taskId] : []), ...waiting.map(other => other.taskId)], reason));
     }
-    if (inReview) tell(task.reviewerId, words.nothingToReview(by, task, what));
+    const text = what.includes('text'), counts = { handIn, stands, reviewed };
+    if (text && again) tell(reviewerId, words.reviewAgain(by, task, counts));
+    if (inReview && !(text && again && reviewerId === task.reviewerId)) tell(task.reviewerId, words.nothingToReview(by, task, what));
     if (takenBack) return;
-    // An owner who had an earlier text must have read this one before a hand-in counts (#madeForEarlierText).
-    const mark = this.#hadEarlierText(now.assignee, task.taskId, textRevision) ? { newTextOf: task.taskId, textRevision } : {};
-    const last = what.includes('text') ? null : task.candidate?.id;
+    // An owner who had another text must have read this one before a hand-in counts (#madeForAnotherText).
+    const before = this.#textsGiven(now.assignee, task.taskId).findLast(given => given.revision < revision);
+    const mark = before && before.textRevision !== textRevision ? { newTextOf: task.taskId, textRevision, revision } : {};
+    const last = (text ? handIn : task.candidate)?.id;
     if (what.includes('brought_back')) {
       tell(now.assignee, words.broughtBack(by, task, now, reason), mark);
       tell(lead, words.broughtBack(by, task, now, reason));
@@ -610,14 +644,21 @@ export class FactoryWorkflow {
       if (task.assignee !== now.assignee) tell(task.assignee, words.handedOn(by, task, now, stands === 'review', reason));
       tell(now.assignee, words.yours(by, task, now, last, reason), mark);
       tell(lead, words.handedOnToLead(by, task, now, reason));
+    } else if (!text) {
+      tell(now.assignee, words.newTests(by, task, now, counts, reason));
+      tell(lead, words.newTests(by, task, now, counts, reason));
+    } else if (handIn) {
+      tell(now.assignee, words.earlierText(by, task, now, counts, reason), mark);
+      tell(lead, words.earlierTextToLead(by, task, now, counts, reason));
     } else {
       tell(now.assignee, words.newText(by, task, now, reason), mark);
       tell(lead, words.newTextToLead(by, task, now, reason));
     }
   }
-  /** What a change of the current try at a planned part means for the plan: later tries keep the text, and the others go on without a part taken back. */
-  #changePartOf(task, { newText, gone, back, now, at }) {
+  /** What a change of the current try at a planned part means for the plan: later tries keep the text and the tests, and the others go on without a part taken back. */
+  #changePartOf(task, { newText, newTests, gone, back, now, at }) {
     const { parentTask, id: part } = task.part, ledger = this.#ledger(parentTask), state = ledger.part(part);
+    if (newTests) ledger.updatePlan({ tests: { ...ledger.plan.tests, [part]: now.gates } });
     if (newText) ledger.updatePlan({ texts: { ...ledger.plan.texts, [part]: { problem: now.problem, acceptance: now.acceptance } } });
     if (gone) ledger.drop(part, { spent: state.status === 'running' ? { minutes: minutesBetween(state.startedAt, at) } : {}, at });
     if (back) {
@@ -630,8 +671,9 @@ export class FactoryWorkflow {
   #changeEndedPart(task, what, change, by) {
     const { parentTask, id: part } = task.part, ledger = this.#ledger(parentTask);
     if (what.includes('text')) ledger.updatePlan({ texts: { ...ledger.plan.texts, [part]: { problem: change.problem ?? task.problem, acceptance: change.acceptance ?? task.acceptance } } });
+    if (what.includes('tests')) ledger.updatePlan({ tests: { ...ledger.plan.tests, [part]: change.gates } });
     if (change.assignee) ledger.updatePlan({ wanted: { ...ledger.plan.wanted, [part]: change.assignee } });
-    if (ledger.part(part).status !== 'planned') this.redoPart(parentTask, part, by, { reason: change.reason ?? (what.includes('text') ? 'its text changed' : `it was given to ${change.assignee}`), supervisor: by === 'root' });
+    if (ledger.part(part).status !== 'planned') this.redoPart(parentTask, part, by, { reason: change.reason ?? (what.includes('text') ? 'its text changed' : what.includes('tests') ? 'its tests changed' : `it was given to ${change.assignee}`), supervisor: by === 'root' });
     return this.getTask(this.#attempts(parentTask).get(part).taskId);
   }
   /** A new task made from one that is done, with the new text. The one already made with this text is returned while it is open. */
@@ -646,8 +688,9 @@ export class FactoryWorkflow {
     this.#checkOwner(assignee);
     const taken = new Set(tasks.map(other => other.taskId)), name = (task.context?.madeFrom ? task.taskId.replace(/-\d+$/, '') : task.taskId).slice(0, 110);
     let number = 2; while (taken.has(`${name}-${number}`)) number++;
-    const { branch, ...given } = this.taskSpecification(task.taskId), { context } = withCurrentText(given, { textRevision: 1, ...text });
-    const next = this.createTask({ ...given, taskId: `${name}-${number}`, ...text, assignee, reviewerId: this.#reviewerFor(assignee, task.reviewerId),
+    const { branch, ...given } = this.taskSpecification(task.taskId), { context } = asChanged(given, text);
+    const { gates, verificationPolicy } = change.gates ? { gates: change.gates, verificationPolicy: policyFor(change.gates, change.reason) } : task;
+    const next = this.createTask({ ...given, taskId: `${name}-${number}`, ...text, gates, verificationPolicy, assignee, reviewerId: this.#reviewerFor(assignee, task.reviewerId),
       context: { ...context, madeFrom: { taskId: task.taskId, candidateId: task.candidate.id } } }, { whilePaused: true });
     this.#tell(by, assignee, next, words.madeFrom(by, task, next));
     if (this.#leadOf(next) !== assignee) this.#tell(by, this.#leadOf(next), next, words.madeFromToLead(by, task, next));
@@ -665,35 +708,34 @@ export class FactoryWorkflow {
     return task.parentTask ? this.getTask(task.parentTask).assignee
       : this.db.prepare("SELECT p.id FROM cells c JOIN cells p ON p.id=c.parent_id WHERE c.id=? AND p.role='coordinator'").get(task.reviewerId)?.id ?? null;
   }
-  /** Whether `agent` had the task with an earlier text and was not told this one yet. */
-  #hadEarlierText(agent, taskId, textRevision) {
-    if (!agent || !textRevision) return false;
-    const changes = this.#changes(taskId), at = changes[textRevision - 1].at;
-    const had = [this.taskSpecification(taskId).assignee, ...changes.slice(0, textRevision - 1).map(change => change.assignee), changes[textRevision - 1].from ?? changes[textRevision - 1].assignee,
-      ...(this.getTask(taskId).releases ?? []).filter(release => release.at <= at).map(release => release.to)];
-    return had.includes(agent) && !this.db.prepare("SELECT 1 FROM messages WHERE recipient=? AND json_extract(payload,'$.newTextOf')=? AND json_extract(payload,'$.textRevision')=?").get(agent, taskId, textRevision);
+  /** The states of the task in which `agent` was given its text, oldest first: by a change, or when a limit moved it there. */
+  #textsGiven(agent, taskId) {
+    const states = this.#states(taskId), moved = (this.getTask(taskId).releases ?? []).filter(release => release.to === agent).map(({ at }) => states.findLast(state => state.at <= at));
+    return states.filter(state => state.assignee === agent && !state.takenBack || moved.includes(state));
   }
   #unreadTexts(agent, taskId = null) {
-    return this.db.prepare(`SELECT m.sender,m.message_id FROM messages m LEFT JOIN message_reads r ON r.sender=m.sender AND r.message_id=m.message_id
-      WHERE m.recipient=? AND r.read_at IS NULL AND json_extract(m.payload,'$.newTextOf')${taskId ? '=?' : ' IS NOT NULL'}`).all(...[agent, ...(taskId ? [taskId] : [])]);
+    return this.db.prepare(`SELECT m.sender,m.message_id,json_extract(m.payload,'$.revision') AS revision FROM messages m LEFT JOIN message_reads r ON r.sender=m.sender AND r.message_id=m.message_id
+      WHERE m.recipient=? AND r.read_at IS NULL AND json_extract(m.payload,'$.newTextOf')${taskId ? '=?' : ' IS NOT NULL'} ORDER BY m.rowid`).all(...[agent, ...(taskId ? [taskId] : [])]);
   }
   #markRead(agent, messages) {
     for (const message of messages) this.db.prepare('INSERT OR IGNORE INTO message_reads(sender,message_id,recipient,read_at) VALUES(?,?,?,?)').run(message.sender, message.message_id, agent, this.clock());
   }
   /**
-   * A hand-in made for an earlier text never counts for the new one: one that was already sent before the change, and one
-   * whose maker had not read the new text yet. The refusal brings the new text, so the next hand-in is made for it.
+   * A hand-in made for another text never counts for the one the task has now. It was made for the text it was sent for
+   * before, else for the last one its maker has read. The refusal brings the text of now, so the next hand-in is made for it.
    */
-  #madeForEarlierText(task, submissionId) {
-    const { taskId, assignee, textRevision } = task;
-    if (!textRevision) return false;
+  #madeForAnotherText(task, submissionId) {
+    const { taskId, assignee, textRevision = 0 } = task;
     const sent = parse(this.db.prepare('SELECT body FROM workflow_candidates WHERE id=? AND task=?').get(submissionId, taskId));
-    if (sent && (sent.textRevision ?? 0) < textRevision) return true;
-    if (this.db.prepare("SELECT 1 FROM workflow_events WHERE task=? AND type='hand_in_outdated' AND json_extract(body,'$.submissionId')=?").get(taskId, submissionId)) return true;
+    if (sent) return (sent.textRevision ?? 0) !== textRevision;
+    const refused = this.db.prepare("SELECT json_extract(body,'$.madeFor') AS madeFor FROM workflow_events WHERE task=? AND type='hand_in_outdated' AND json_extract(body,'$.submissionId')=?").get(taskId, submissionId);
+    if (refused) return refused.madeFor !== textRevision;
     const unread = this.#unreadTexts(assignee, taskId);
     if (!unread.length) return false;
+    const madeFor = this.#textsGiven(assignee, taskId).findLast(given => given.revision < unread[0].revision)?.textRevision;
+    if (madeFor === textRevision) return false;
     this.#markRead(assignee, unread);
-    this.event('hand_in_outdated', taskId, assignee, { submissionId });
+    this.event('hand_in_outdated', taskId, assignee, { submissionId, madeFor });
     return true;
   }
   /**
@@ -860,7 +902,7 @@ export class FactoryWorkflow {
   }
   /** One attempt at one part: a small child task of the parent, for one builder, with the part's limits. */
   #startPart(parent, ledger, part, builder, minutes) {
-    const planned = ledger.planned(part), state = ledger.part(part), plan = ledger.plan, attempt = state.attempt + 1;
+    const planned = ledger.planned(part), state = ledger.part(part), plan = ledger.plan, attempt = state.attempt + 1, gates = plan.tests?.[part] ?? planned.gates ?? [];
     const attempts = this.#attempts(parent.taskId), changed = plan.texts?.[part];
     const builtOn = planned.dependsOn.filter(dep => ledger.part(dep).output).map(dep => ({ id: dep, title: ledger.planned(dep).title, acceptance: plan.texts?.[dep]?.acceptance ?? ledger.planned(dep).acceptance, test: ledger.planned(dep).test, ...attempts.get(dep) }));
     const check = state.status === 'needs-check';
@@ -868,7 +910,7 @@ export class FactoryWorkflow {
     const problem = partProblem({ parent: parent.taskId, part: planned, plan, attempt, why: state.why, builtOn, together: builtOn, changed,
       previous: check ? attempts.get(part) : null, staleBecause: check ? state.staleBecause : null });
     this.createTask({ taskId, projectId: parent.projectId, baseline: parent.baseline, assignee: builder, reviewerId: this.#reviewerFor(builder, parent.reviewerId),
-      problem, acceptance: changed?.acceptance ?? planned.acceptance, parentTask: parent.taskId, gates: planned.gates ?? [], verificationPolicy: planned.gates ? { mode: 'objective' } : plan.verificationPolicy,
+      problem, acceptance: changed?.acceptance ?? planned.acceptance, parentTask: parent.taskId, gates, verificationPolicy: gates.length ? { mode: 'objective' } : plan.verificationPolicy,
       checklist: partChecklist(planned), context: { plan: parent.taskId, part, attempt },
       ...(minutes ? { maxTaskMinutes: minutes } : {}), ...(plan.maxIdleTurns ? { maxIdleTurns: plan.maxIdleTurns } : {}) }, { whilePaused: true });
     this.db.prepare('INSERT INTO workflow_part_tasks VALUES(?,?,?,?)').run(taskId, parent.taskId, part, attempt);
