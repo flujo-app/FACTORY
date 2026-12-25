@@ -133,8 +133,10 @@ test('a team beside gives the same answers, refuses the same things and wakes it
   await assert.rejects(b1.call('factory_message', { recipient: 'nobody', text: 'Hm' }), error => error.code === 'MESSAGE_SCOPE' && /Unknown recipient/.test(error.message));
   await assert.rejects(beside.member('ghost').pending(), /The team has no agent "ghost"/);
 
+  const { cursor } = await beside.events({ last: 1 });
+  await beside.member('rev').call('factory_message', { recipient: 'lead', text: 'Before anybody listens' });
   const heard = [];
-  const stop = beside.subscribe(batch => heard.push(...texts(batch.events)));
+  const stop = beside.subscribe(batch => heard.push(...texts(batch.events)), { after: cursor });
   const b2 = beside.member('b2'), waiting = b2.waitForWork(), end = new AbortController();
   assert.equal((await waiting).reason, 'done');
   assert.equal((await b1.waitForWork()).reason, 'work');
@@ -144,7 +146,7 @@ test('a team beside gives the same answers, refuses the same things and wakes it
   const ended = b1.waitForWork({ signal: end.signal });
   end.abort();
   assert.equal((await ended).reason, 'aborted');
-  assert.deepEqual(heard, ['Shall I help?']);
+  assert.deepEqual(heard, ['Before anybody listens', 'Shall I help?']);
   stop();
 });
 

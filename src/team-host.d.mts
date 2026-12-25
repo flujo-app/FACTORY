@@ -104,7 +104,8 @@ export class BesideTeam {
   status(): Promise<any>;
   overview(): Promise<TeamOverview>;
   events(options?: TeamEventsWanted): Promise<TeamBatch>;
-  subscribe(listener: (batch: TeamBatch) => void): () => void;
+  /** With `after`, everything since that cursor comes first. */
+  subscribe(listener: (batch: TeamBatch) => void, options?: { after?: string | 0 }): () => void;
   enforceLimits(options?: { now?: number }): Promise<{ released: TaskRelease[] }>;
   notify(): void;
   close(): Promise<void>;

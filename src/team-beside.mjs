@@ -90,10 +90,10 @@ export class BesideTeam {
     });
   }
 
-  /** Calls `listener({events, cursor})` with every new batch. Returns a function that stops it. */
-  subscribe(listener) {
+  /** Calls `listener({events, cursor})` with every new batch, or with everything since the cursor `after`. Returns a function that stops it. */
+  subscribe(listener, { after } = {}) {
     if (typeof listener !== 'function') throw new TypeError('listener must be a function');
-    const following = { listener, cursor: undefined, started: null, id: null };
+    const following = { listener, cursor: after, started: null, id: null };
     this.#listeners.set(following, following);
     this.#follow(following);
     return () => {
