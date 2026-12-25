@@ -178,12 +178,10 @@ test('when the thread of the boards ends, waiting calls say so, the next one wor
     const say = text => team.member('b1').call('factory_message', { recipient: 'lead', text });
     const until = async count => { while (heard.length < count) await new Promise(done => setTimeout(done, 20)); };
     await say('one'); await until(1);
+    await team.supervisor().call('factory_assign', { taskId: 'guide', assignee: 'lead', problem: 'Write', acceptance: 'Written', verificationPolicy: ${JSON.stringify(policy)} });
     const waiting = team.member('b2').waitForWork().catch(error => error.message);
-    await team.member('b2').pending().catch(() => {});
-    const wait = team.member('lead').waitForWork({ nudgeMs: 60000 }).then(() => team.member('lead').waitForWork()).catch(error => error.message);
-    await team.overview();
     await started[0].terminate();
-    console.log(await wait);
+    console.log(await waiting);
     await say('two'); await until(2);
     await team.close();
     console.log(started.length, heard.join(','));`;
