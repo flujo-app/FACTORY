@@ -84,6 +84,14 @@ export function startVerification(workflow, { runId, candidateId, gateId, cwd, a
   }
   return { runId, status: run.status, candidateId, gateId };
 }
+/** Records that a test of a hand-in failed without a run, because the host cannot run it. The task goes back to its owner with `reason`. */
+export function recordFailedTest(workflow, { candidateId, gate, runId, reason }) {
+  const result = { runId, reason, outcome: 'failed', candidateRef: workflow.candidate(candidateId).manifestRef, gateDigest: contentDigest(gate),
+    environment: { platform: process.platform, architecture: process.arch, node: process.version },
+    diagnosticsRef: workflow.artifacts.putJSON({ stdout: '', stderr: '' }).ref };
+  workflow.recordVerification(candidateId, gate.id, result);
+  return result;
+}
 export function reconcileVerification(workflow, runId) {
   const row = workflow.db.prepare('SELECT body FROM workflow_runs WHERE id=?').get(runId);
   if (!row) throw new Error('Verifier run not found.');

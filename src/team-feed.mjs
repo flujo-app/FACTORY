@@ -15,13 +15,14 @@ export const locked = error => /database is (locked|busy)/i.test(error?.message 
  * Changes on one local board as they happen: task, review, message and worker events, for live screens and for waking
  * agents. It is driven by the board itself, not by a timer the host runs: writes made in this process call `poke()`,
  * and writes by other processes (outside workers started with factory_start_worker) are seen through the file system.
+ * The file changes before a write shows, so while somebody still writes it looks again, until all of it was seen.
  * A slow check (every `safetyMs`) only catches a change the file system failed to report.
  *
  * `after`: a cursor from an earlier batch to continue from it, 0 for every event so far, or nothing for new events only.
  */
 export class TeamFeed {
   #database; #listeners = new Set(); #watchers = new Map(); #timer = null; #safety = null; #workflow = null;
-  #cursor; #stream; #workers = new Map(); #safetyMs; #closed = false; #shared;
+  #cursor; #stream; #workers = new Map(); #safetyMs; #closed = false; #shared; #changed = false;
 
   /** `workflow`: read through this open board instead of one of its own; whoever opened it closes it. */
   constructor(database, { after, safetyMs = 15000, workflow: shared } = {}) {
@@ -65,13 +66,15 @@ export class TeamFeed {
   }
 
   /** Something may have changed: look soon. Many pokes in a row cause one look. */
-  poke() {
+  poke() { this.#changed = true; this.#lookSoon(); }
+  #lookSoon() {
     if (this.#closed || this.#timer) return;
     this.#timer = setTimeout(() => { this.#timer = null; this.#emit(); }, 15);
   }
 
   /** Reads what is new since the cursor without waiting, and moves the cursor past it. */
-  pull() {
+  pull() { return this.#read({ workers: true }); }
+  #read({ workers }) {
     const workflow = this.#open(), db = workflow.db;
     const heads = this.#heads(workflow);
     const taskRows = db.prepare('SELECT * FROM workflow_events WHERE seq>? AND seq<=? ORDER BY seq LIMIT ?').all(this.#cursor.w, heads.w, PAGE);
@@ -79,7 +82,7 @@ export class TeamFeed {
     const events = this.#eventsOf(db, taskRows, controlRows);
     this.#cursor = { w: taskRows.length === PAGE ? taskRows.at(-1).seq : heads.w, c: controlRows.length === PAGE ? controlRows.at(-1).seq : heads.c };
     const now = Date.now();
-    for (const worker of this.#workerStates()) {
+    if (workers) for (const worker of this.#workerStates()) {
       const key = this.#workerKey(worker);
       if (this.#workers.get(worker.agentId) === key) continue;
       this.#workers.set(worker.agentId, key);
@@ -122,8 +125,10 @@ export class TeamFeed {
 
   #emit() {
     if (this.#closed || !this.#listeners.size) return;
-    let batch;
-    try { batch = this.pull(); }
+    let batch, unfinished;
+    const workers = this.#changed;
+    this.#changed = false;
+    try { unfinished = this.#open().control.beingWritten(); batch = this.#read({ workers }); }
     catch (error) {
       // Another writer holds the board for a moment, or its disk gives an error: look again instead of losing the change.
       // Whoever reads or writes the board itself is told what is wrong.
@@ -134,7 +139,7 @@ export class TeamFeed {
     if (batch.events.length) for (const listener of [...this.#listeners]) {
       try { listener(batch); } catch { /* One listener's failure must not keep the others from their changes. */ }
     }
-    if (batch.more) this.poke();
+    if (batch.more || unfinished) this.#lookSoon();
   }
 
   #watchOne(key, path, filter) {
@@ -149,6 +154,8 @@ export class TeamFeed {
   }
   #watchWorkers() { if (this.#listeners.size) this.#watchOne('workers', join(dirname(this.#database), basename(this.#database) + '.workers')); }
   #watch() {
+    // What was being written before anybody listened changes no file any more once it shows.
+    if (!this.#watchers.size) this.poke();
     const name = basename(this.#database);
     // The board's own file, its write-ahead log and its workers' folder all live next to it.
     this.#watchOne('board', dirname(this.#database), file => file.startsWith(name));
