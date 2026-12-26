@@ -14,7 +14,7 @@ export { createPresentationServer, startPresentationServer } from './presentatio
 export { createObservatoryClient } from './observatory-client.mjs';
 export { liteWorkerCommand, startLiteWorker, startFlujoLiteWorker, workerIdentity, requireReadyAgent } from './lite-worker.mjs';
 export { LocalWorkers, localWorkerPrompt, jobBoardGuide, roleGuide, workerActivity, LOCAL_WORKER_PROVIDERS } from './local-workers.mjs';
-export { FactoryTeam, FactoryTeamMember } from './team-host.mjs';
+export { BesideTeam, FactoryTeam, FactoryTeamMember } from './team-host.mjs';
 export { TeamFeed } from './team-feed.mjs';
 export { localBoard, localBoardTools, localBoardInstructions } from './local-board.mjs';
 export { memberBoard } from './member-board.mjs';

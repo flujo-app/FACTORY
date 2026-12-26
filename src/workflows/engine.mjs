@@ -10,6 +10,7 @@ import { hasLimits, minutesInWords, taskLimits, MAX_TASK_MINUTES } from './limit
 import { PartLedger, STATUS_WORDS } from '../work-parts/ledger.mjs';
 import { ledgerShare } from '../work-parts/budget.mjs';
 import { NOT_WAITED_FOR, asChanged, changeInput, policyFor, revisionsOf, sameTests, words } from './changes.mjs';
+import { keepMailCounts } from '../team-messages.mjs';
 import { partPlanInput, partDefaultsInput, partProblem, partChecklist, boardLedgerStore, planSummary, candidateDigest, attemptTaskId } from './parts.mjs';
 
 const parse = row => row ? JSON.parse(row.body) : null;
@@ -49,9 +50,10 @@ export class FactoryWorkflow {
       CREATE TABLE IF NOT EXISTS workflow_parts(parent TEXT NOT NULL REFERENCES tasks(id), part TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(parent,part));
       CREATE TABLE IF NOT EXISTS workflow_part_tasks(task TEXT PRIMARY KEY REFERENCES tasks(id), parent TEXT NOT NULL, part TEXT NOT NULL, attempt INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS workflow_task_changes(task TEXT NOT NULL REFERENCES tasks(id), revision INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(task,revision));
+      CREATE TABLE IF NOT EXISTS workflow_mail(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
     `;
     // Only a board that lacks something is written to: looking at one must not wait for its writers.
-    if (!hasSchema(this.db, schema)) this.db.exec(schema);
+    if (!hasSchema(this.db, schema)) { this.db.exec(schema); this.control.transaction(() => keepMailCounts(this.db)); }
     if (!this.db.prepare('SELECT 1 FROM workflow_meta WHERE id=1').get()) this.db.prepare('INSERT OR IGNORE INTO workflow_meta VALUES(1,?)').run(randomUUID());
   }
   close() { if (this.ownedControl) this.control.close(); }

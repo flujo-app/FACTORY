@@ -78,7 +78,8 @@ function recipientsFor(db, sender, named) {
   return { audience: 'direct', recipients: [recipient] };
 }
 
-function readsTable(db) { return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='message_reads'").get()); }
+function hasTable(db, name) { return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name)); }
+const readsTable = db => hasTable(db, 'message_reads');
 
 /** The messages to or from one agent with this id. Ids are only unique per sender, so there can be one from each of several. */
 function findMessages(db, agentId, id) {
@@ -124,10 +125,14 @@ export function sendTeamMessage(control, senderId, input = {}) {
   const payload = { text, ...(kind ? { kind } : {}), ...(original ? { replyTo: original.message_id } : {}), audience,
     ...(audience === 'team' ? { groupId: base } : {}), ...(mentions.length ? { mentions } : {}), ...(input.taskId !== undefined ? { taskId: String(input.taskId) } : {}) };
   const rowId = recipient => audience === 'direct' ? base : `${base}.${recipient}`.length <= 128 ? `${base}.${recipient}` : `${base.slice(0, 40)}.${short(base + recipient)}`;
-  const delivered = control.transaction(() => recipients.map(recipient => {
-    const result = control.sendMessage({ sender: senderId, messageId: rowId(recipient.id), recipient: recipient.id, payload });
-    return { recipient: recipient.id, messageId: rowId(recipient.id), duplicate: result.duplicate };
-  }));
+  const delivered = control.transaction(() => {
+    const rows = recipients.map(recipient => {
+      const result = control.sendMessage({ sender: senderId, messageId: rowId(recipient.id), recipient: recipient.id, payload });
+      return { recipient: recipient.id, messageId: rowId(recipient.id), duplicate: result.duplicate };
+    });
+    keepMailCounts(db);
+    return rows;
+  });
   return { messageId: base, audience, delivered: delivered.map(item => item.recipient), duplicate: delivered.every(item => item.duplicate),
     ...(mentions.length ? { mentions } : {}), ...(kind ? { kind } : {}) };
 }
@@ -158,10 +163,34 @@ function entry(row, cellId, part) {
     sentAt: new Date(row.created).toISOString(), read: row.read_at !== null && row.read_at !== undefined };
 }
 
+/**
+ * The mail of each agent (and root) that has any: how many messages are `unread`, and the `latest` one. Messages and read
+ * marks are only ever added, so the board keeps what was counted so far and only newer rows are counted here: a look
+ * costs the same however much was said. A writer that keeps no count (an older release) is caught up with by the next look.
+ */
+export function mailCounts(db) {
+  const kept = hasTable(db, 'workflow_mail') ? db.prepare('SELECT body FROM workflow_mail WHERE id=1').get() : undefined;
+  const { messages, reads, agents } = kept ? JSON.parse(kept.body) : { messages: 0, reads: 0, agents: [] };
+  // Read marks first: a message marked meanwhile is then unread for one more look, and never counts below zero.
+  const read = readsTable(db) ? db.prepare('SELECT recipient,count(*) AS n,max(rowid) AS last FROM message_reads WHERE rowid>? GROUP BY recipient').all(reads) : [];
+  const sent = db.prepare('SELECT recipient,count(*) AS n,max(rowid) AS last FROM messages WHERE rowid>? GROUP BY recipient').all(messages);
+  const mail = new Map(agents.map(([agent, unread, latest]) => [agent, { unread, latest }]));
+  for (const { recipient, n, last } of sent) mail.set(recipient, { unread: (mail.get(recipient)?.unread ?? 0) + n, latest: last });
+  for (const { recipient, n } of read) mail.get(recipient).unread -= n;
+  return { mail, counted: { messages: Math.max(messages, ...sent.map(row => row.last)), reads: Math.max(reads, ...read.map(row => row.last)) } };
+}
+
+/** Keeps the counts on the board. Call it in the transaction that added a message or a read mark. */
+export function keepMailCounts(db) {
+  if (!hasTable(db, 'workflow_mail')) return;
+  const { mail, counted } = mailCounts(db);
+  db.prepare('INSERT INTO workflow_mail VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body')
+    .run(JSON.stringify({ ...counted, agents: [...mail].map(([agent, { unread, latest }]) => [agent, unread, latest]) }));
+}
+
 /** How many unread messages each agent (and root) has. */
 export function unreadCounts(db) {
-  if (!readsTable(db)) return Object.fromEntries(db.prepare('SELECT recipient,count(*) AS n FROM messages GROUP BY recipient').all().map(row => [row.recipient, row.n]));
-  return Object.fromEntries(db.prepare('SELECT m.recipient,count(*) AS n FROM messages m LEFT JOIN message_reads r ON r.sender=m.sender AND r.message_id=m.message_id WHERE r.read_at IS NULL GROUP BY m.recipient').all().map(row => [row.recipient, row.n]));
+  return Object.fromEntries([...mailCounts(db).mail].filter(([, { unread }]) => unread > 0).map(([agent, { unread }]) => [agent, unread]));
 }
 
 /**
@@ -192,7 +221,10 @@ export function readTeamInbox(control, cellId, { unreadOnly = true, markRead = t
     for (const row of exact) {
       marked += db.prepare('INSERT OR IGNORE INTO message_reads(sender,message_id,recipient,read_at) VALUES(?,?,?,?)').run(row.sender, row.message_id, cellId, at).changes;
     }
-    if (marked) control.event('messages_read', cellId, { count: marked, messageIds: [...new Set(marking)].slice(0, 50) });
+    if (marked) {
+      control.event('messages_read', cellId, { count: marked, messageIds: [...new Set(marking)].slice(0, 50) });
+      keepMailCounts(db);
+    }
   });
   const unread = unreadCounts(db)[cellId] ?? 0;
   return { messages: shown.map(message => marking.includes(message.messageId) ? { ...message, read: true } : message), unread,

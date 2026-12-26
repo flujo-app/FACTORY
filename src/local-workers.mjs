@@ -212,8 +212,8 @@ export class LocalWorkers {
     // A runner writes its last report before it lets go of its lock: once the lock is free, that report is there.
     if (!held && record.lock) state = readJson(files.state) ?? state;
     const runnerPid = state.runnerPid ?? record.runnerPid, seen = ['running', 'waiting'].includes(state.state) ? state.state : 'starting';
-    if (ended(state)) status = state.state;
-    else if (record.stoppedAt) status = 'stopped';
+    if (record.stoppedAt) status = 'stopped';
+    else if (ended(state)) status = state.state;
     else if (held) status = seen;
     else if (record.lock) status = !state.runnerPid && alive(runnerPid) && this.clock() - record.requestedAt < STARTING_MS ? 'starting' : record.stoppingAt ? 'stopped' : 'lost';
     else { unproved = alive(runnerPid); status = unproved ? seen : 'lost'; }

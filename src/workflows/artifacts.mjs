@@ -3,11 +3,13 @@ import { mkdirSync, openSync, writeFileSync, fsyncSync, closeSync, readFileSync,
 import { resolve, isAbsolute } from 'node:path';
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+// A plain object of another context, such as one that came from another thread into a test's own context, is plain too.
+const plain = prototype => prototype === null || Object.getPrototypeOf(prototype) === null;
 export function canonical(value, ancestors = new Set()) {
   if (value === null || ['string','boolean'].includes(typeof value)) return JSON.stringify(value);
   if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
   if (typeof value !== 'object' || ancestors.has(value) || Object.getOwnPropertySymbols(value).length
-    || !Array.isArray(value) && ![Object.prototype,null].includes(Object.getPrototypeOf(value))) throw new TypeError('Artifacts require an acyclic JSON-compatible value.');
+    || !Array.isArray(value) && !plain(Object.getPrototypeOf(value))) throw new TypeError('Artifacts require an acyclic JSON-compatible value.');
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {

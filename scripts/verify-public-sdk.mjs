@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -23,6 +24,7 @@ for (const name of [
   'localWorkerPrompt',
   'jobBoardGuide',
   'FactoryTeam',
+  'BesideTeam',
   'TeamFeed',
   'localBoard',
   'localBoardTools',
@@ -58,6 +60,10 @@ for (const name of [
 const observatory = await import(pathToFileURL(require.resolve('flujo-factory/observatory')));
 const teamEntry = await import(pathToFileURL(require.resolve('flujo-factory/team')));
 assert.equal(teamEntry.FactoryTeam, sdk.FactoryTeam);
+const beside = new teamEntry.BesideTeam(join(mkdtempSync(join(tmpdir(), 'factory-beside-')), 'team.sqlite'));
+await beside.create({ mission: 'Look', agents: [{ id: 'a' }] });
+assert.deepEqual((await beside.overview()).agents.map(agent => agent.id), ['a']);
+await beside.close();
 assert.deepEqual(teamEntry.MESSAGE_KINDS, ['question', 'answer', 'progress', 'blocker', 'handoff']);
 assert.equal(existsSync(join(consumer, 'node_modules', 'flujo-factory', 'src', 'team-host.d.mts')), true);
 const workflows = await import(pathToFileURL(require.resolve('flujo-factory/workflows')));

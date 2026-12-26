@@ -1,6 +1,6 @@
 {
   "name": "flujo-factory",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "description": "Durable FLUJO swarm engine and Factory SDK, CLI, and MCP server",
   "license": "MIT",
   "repository": {

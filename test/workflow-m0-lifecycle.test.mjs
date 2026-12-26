@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { Factory, FactoryWorkflow, captureGitSource, contentDigest, runVerification } from '../src/public-sdk.mjs';
@@ -65,6 +66,12 @@ test('workflow dependencies gate claims until the prerequisite is accepted and p
   assert.match(first.cursor, /^wf1:/);
   assert.ok(replay.events.every(event => event.seq > first.events.at(-1).seq));
   assert.ok(replay.events.some(event => event.type === 'dependency_ready' && event.task === 'dependent'));
+});
+
+test('a digest takes plain values from any thread or context, and nothing else', () => {
+  assert.equal(contentDigest(runInNewContext('({ b: [1, { c: null }], a: "x" })')), contentDigest({ a: 'x', b: [1, { c: null }] }));
+  assert.equal(contentDigest(Object.assign(Object.create(null), { a: 1 })), contentDigest({ a: 1 }));
+  for (const value of [new Date(0), new Map(), new (class Gate {})(), runInNewContext('new Date(0)')]) assert.throws(() => contentDigest(value), /JSON-compatible/);
 });
 
 test('submission identity replays identical frozen bytes and rejects changed content for the same id', t => {
