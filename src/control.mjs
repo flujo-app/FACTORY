@@ -222,6 +222,8 @@ function useWriteAheadLog(db) {
   }
 }
 
+const WAIT_FOR_LOCK_MS = 10000;
+
 /** One local transactional authority. No distributed-consensus or provider-idempotency claim. */
 export class FactoryControl {
   constructor(path, { clock = Date.now } = {}) {
@@ -230,13 +232,13 @@ export class FactoryControl {
     this.clock = clock;
     // Wait for a lock from the very first statement: many workers open and close the same board at once,
     // and a read that meets another opener's brief lock must wait for it, not fail with "database is locked".
-    this.db = new DatabaseSync(path, { timeout: 10000 });
+    this.db = new DatabaseSync(path, { timeout: WAIT_FOR_LOCK_MS });
     const version = this.db.prepare('PRAGMA user_version').get().user_version;
     try {
       if (![0,1,2,MODEL_STEP_DATABASE_VERSION,MODEL_PARENT_START_DATABASE_VERSION].includes(version)) fail('SCHEMA', 'Unsupported factory schema.');
       refuseMixedModelStepSchema(this,version);
     } catch (error) { this.db.close(); throw error; }
-    this.db.exec('PRAGMA busy_timeout=10000;');
+    this.db.exec(`PRAGMA busy_timeout=${WAIT_FOR_LOCK_MS};`);
     useWriteAheadLog(this.db);
     this.db.exec('PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;');
     if ([MODEL_STEP_DATABASE_VERSION,MODEL_PARENT_START_DATABASE_VERSION].includes(version)) { installModelStepMutationGuard(this); return; }
@@ -271,6 +273,13 @@ export class FactoryControl {
     // ROLLBACK failure must not replace the causal error; callers inspect state.
     catch (error) { try { this.db.exec('ROLLBACK'); } catch {} throw error; }
     finally { this.transactionDepth = 0; }
+  }
+  /** Whether another connection is writing at this moment. What it writes shows only when it is done, on a slow disk long after the file changed. */
+  beingWritten() {
+    this.db.exec('PRAGMA busy_timeout=0');
+    try { this.db.exec('BEGIN IMMEDIATE; ROLLBACK'); return false; }
+    catch (error) { return ((error?.errcode ?? 0) & 0xff) === 5; }
+    finally { this.db.exec(`PRAGMA busy_timeout=${WAIT_FOR_LOCK_MS}`); }
   }
   /** Reads only: everything `operation` reads is the board at one and the same moment, whatever other processes write meanwhile. */
   snapshot(operation) {

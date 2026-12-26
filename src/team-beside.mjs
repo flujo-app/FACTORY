@@ -71,6 +71,8 @@ export class BesideTeam {
   overview() { return this.#ask('overview'); }
   events(options) { return this.#ask('events', options); }
   enforceLimits(options) { return this.#ask('enforceLimits', options); }
+  testRun(runId) { return this.#ask('testRun', runId); }
+  recordFailedTest(input) { return this.#ask('recordFailedTest', input); }
   notify() { this.#ask('notify').catch(() => { /* The slow check of whoever listens finds the change. */ }); }
 
   /** A handle for one agent of the team. An agent the team does not have is refused by the first call. */

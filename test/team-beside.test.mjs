@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { BesideTeam, FactoryTeam } from '../src/team-host.mjs';
 import { tempDir } from './support/temp-dir.mjs';
 
@@ -17,17 +20,17 @@ function newTeam(t, options) {
   return team;
 }
 /** Messages as a program puts them on the board that keeps no count of the mail (every release before 0.20.0). */
-function saysDirectly(file, count, { from = 'b1', to = 'lead', firstId = 0 } = {}) {
+function saysDirectly(file, count, options) {
   const db = new DatabaseSync(file);
-  try {
-    db.exec('BEGIN');
-    const message = db.prepare('INSERT INTO messages VALUES(?,?,?,NULL,NULL,?,?,?)'), event = db.prepare("INSERT INTO events(type,subject,details,observed) VALUES('message_recorded',?,?,?)");
-    for (let n = firstId; n < firstId + count; n++) {
-      message.run(from, `m${n}`, to, JSON.stringify({ text: `Message ${n}`, audience: 'direct' }), 'd', 1000 + n);
-      event.run(`m${n}`, JSON.stringify({ sender: from, recipient: to }), 1000 + n);
-    }
-    db.exec('COMMIT');
-  } finally { db.close(); }
+  try { startSaying(db, count, options); db.exec('COMMIT'); } finally { db.close(); }
+}
+function startSaying(db, count, { from = 'b1', to = 'lead', firstId = 0 } = {}) {
+  db.exec('BEGIN IMMEDIATE');
+  const message = db.prepare('INSERT INTO messages VALUES(?,?,?,NULL,NULL,?,?,?)'), event = db.prepare("INSERT INTO events(type,subject,details,observed) VALUES('message_recorded',?,?,?)");
+  for (let n = firstId; n < firstId + count; n++) {
+    message.run(from, `m${n}`, to, JSON.stringify({ text: `Message ${n}`, audience: 'direct' }), 'd', 1000 + n);
+    event.run(`m${n}`, JSON.stringify({ sender: from, recipient: to }), 1000 + n);
+  }
 }
 const texts = events => events.filter(event => event.type === 'message_sent').map(event => event.text);
 const unreadOf = (team, id) => team.overview().agents.find(agent => agent.id === id).unread;
@@ -45,6 +48,60 @@ test('everything that happened comes at once, page after page, and then what hap
   }
   assert.equal(pages, 2);
   assert.deepEqual(said, [...Array.from({ length: 1200 }, (_, n) => `Message ${n}`), 'One more']);
+});
+
+test('what another program writes is told once it shows, however long its disk takes', async t => {
+  let tellChange = null;
+  t.mock.method(fs, 'watch', (path, tell) => { tellChange = () => tell('change', 'team.sqlite-wal'); return { on() {}, close() {} }; });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const team = newTeam(t), slow = new DatabaseSync(team.database), heard = [];
+  t.after(() => slow.close());
+  const listen = () => team.subscribe(batch => heard.push(...texts(batch.events)));
+  const until = async count => { for (const end = Date.now() + 5000; heard.length < count && Date.now() < end;) await sleep(5); };
+  let stop = listen();
+
+  startSaying(slow, 1);
+  tellChange();
+  await sleep(300);
+  assert.deepEqual(heard, []);
+  slow.exec('COMMIT');
+  await until(1);
+  assert.deepEqual(heard, ['Message 0']);
+
+  saysDirectly(team.database, 1, { firstId: 1 });
+  startSaying(slow, 1, { firstId: 2 });
+  tellChange();
+  await until(2);
+  assert.deepEqual(heard, ['Message 0', 'Message 1'], 'what shows already does not wait for the rest');
+  slow.exec('COMMIT');
+  await until(3);
+  assert.equal(heard.at(-1), 'Message 2');
+
+  stop();
+  startSaying(slow, 1, { firstId: 3 });
+  stop = listen();
+  await sleep(300);
+  slow.exec('COMMIT');
+  await until(4);
+  assert.equal(heard.at(-1), 'Message 3', 'also what was being written before anybody listened');
+
+  stop();
+});
+
+test('after what another program wrote was told, a board at rest is not asked again', async t => {
+  const team = newTeam(t), heard = [];
+  t.after(team.subscribe(batch => heard.push(...texts(batch.events))));
+  saysDirectly(team.database, 1);
+  while (!heard.length) await sleep(5);
+  await sleep(500);
+  const asked = [];
+  for (const method of ['prepare', 'exec']) {
+    const original = DatabaseSync.prototype[method];
+    t.mock.method(DatabaseSync.prototype, method, function (sql) { asked.push(sql); return original.call(this, sql); });
+  }
+  await sleep(1000);
+  assert.deepEqual(asked, []);
 });
 
 test('the newest events are the last ones, however many there are, and one goes on from them', async t => {
@@ -146,6 +203,7 @@ test('a team beside gives the same answers, refuses the same things and wakes it
   const ended = b1.waitForWork({ signal: end.signal });
   end.abort();
   assert.equal((await ended).reason, 'aborted');
+  for (const until = Date.now() + 5000; heard.length < 2 && Date.now() < until;) await sleep(5);
   assert.deepEqual(heard, ['Before anybody listens', 'Shall I help?']);
   stop();
 });
@@ -179,6 +237,40 @@ test('while another program holds the board, a team beside waits for it and its 
   holder.exec('COMMIT');
   assert.deepEqual((await said).delivered, ['lead']);
   assert.ok(longest < 500, `the host stood still for ${longest} ms`);
+});
+
+test('a team beside tells which process runs a test, and sends a hand-in back whose test cannot run', async t => {
+  const beside = new BesideTeam(database());
+  t.after(() => beside.close());
+  await beside.create({ mission: 'Write a small guide', agents });
+  const [root, b1] = [beside.supervisor(), beside.member('b1')];
+  const gate = { id: 'reads', command: '$node', args: ['-e', ''], adapter: 'exit-code', scope: 'development' };
+  const task = async () => (await beside.overview()).tasks[0];
+  await root.call('factory_assign', { taskId: 'guide', assignee: 'b1', reviewerId: 'rev', problem: 'Write', acceptance: 'It reads', gates: [gate] });
+  const handIn = async candidateId => {
+    await b1.call('factory_workflow', { action: 'claim', taskId: 'guide' });
+    await b1.call('factory_submit_workspace', { taskId: 'guide', submissionId: candidateId, summary: 'The guide.', files: [{ path: 'guide.md', content: candidateId }] });
+    await beside.member('rev').call('factory_review', { candidateId, accepted: true, rationale: 'Fine.' });
+  };
+
+  await handIn('one');
+  const given = { candidateId: 'one', gate: (await task()).gates[0], runId: 'one-reads', reason: 'There is no such program here.' };
+  const result = await beside.recordFailedTest(given);
+  assert.deepEqual([result.outcome, result.runId, result.reason], ['failed', given.runId, given.reason]);
+  assert.deepEqual((await task()).verifications, [result]);
+  assert.equal((await task()).status, 'revision_required');
+  assert.deepEqual(await beside.recordFailedTest(given), result, 'told twice, it counts once');
+  await assert.rejects(beside.recordFailedTest({ ...given, gate: { ...gate, id: 'another' } }), /Unknown gate/);
+
+  await b1.call('factory_workflow', { action: 'revise', taskId: 'guide' });
+  await handIn('two');
+  const before = Date.now();
+  assert.equal(await beside.testRun('two-reads'), null);
+  await root.call('factory_verification', { action: 'start', candidateId: 'two', gateId: 'reads', runId: 'two-reads' });
+  const run = await beside.testRun('two-reads');
+  assert.ok(run.pid > 0 && run.startedAt >= before && run.startedAt <= Date.now(), JSON.stringify(run));
+  for (let state; state?.status !== 'completed';) { await sleep(50); state = await root.call('factory_verification', { action: 'reconcile', runId: 'two-reads' }); }
+  assert.equal((await task()).status, 'accepted');
 });
 
 test('when the thread of the boards ends, waiting calls say so, the next one works, and who listened misses nothing', async () => {

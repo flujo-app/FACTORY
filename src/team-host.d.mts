@@ -1,5 +1,7 @@
 /** A local team board hosted inside an app's own process: `import { FactoryTeam } from 'flujo-factory/team'`. */
 
+import type { VerificationGate, VerificationResult } from './workflows/index.mjs';
+
 export type AgentRole = 'developer' | 'verifier' | 'watcher' | 'coordinator';
 export type MessageKind = 'question' | 'answer' | 'progress' | 'blocker' | 'handoff';
 
@@ -52,6 +54,10 @@ export class FactoryTeamMember {
 export interface TeamAgentNow { id: string; role: AgentRole; status: string; unread: number; open: number; done: boolean }
 /** `tasks` as factory_workflow {action:"list"} gives them, `workers` as factory_workers does. */
 export interface TeamOverview { tasks: any[]; workers: any[]; agents: TeamAgentNow[] }
+/** The process that runs a test, and when it was started. */
+export interface TestRunProcess { runId: string; pid: number | null; startedAt: number }
+/** A test of a hand-in that cannot run: `gate` as the task has it, `reason` what the task's owner reads. */
+export interface FailedTestInput { candidateId: string; gate: VerificationGate; runId: string; reason: string }
 /** The newest `last` events, or the next page after a cursor (0: from the beginning). */
 export type TeamEventsWanted = { after?: string | 0; last?: undefined } | { last: number };
 
@@ -74,6 +80,10 @@ export class FactoryTeam {
   changes(options?: { after?: string | 0; signal?: AbortSignal }): AsyncGenerator<TeamBatch>;
   /** Releases the tasks whose time limit (maxTaskMinutes) passed. */
   enforceLimits(options?: { now?: number }): { released: TaskRelease[] };
+  /** One run of a test, or null when the board has none with this id. */
+  testRun(runId: string): TestRunProcess | null;
+  /** Sends a hand-in back because one of its tests cannot run at all. */
+  recordFailedTest(input: FailedTestInput): VerificationResult;
   notify(): void;
   close(): void;
 }
@@ -107,6 +117,8 @@ export class BesideTeam {
   /** With `after`, everything since that cursor comes first. */
   subscribe(listener: (batch: TeamBatch) => void, options?: { after?: string | 0 }): () => void;
   enforceLimits(options?: { now?: number }): Promise<{ released: TaskRelease[] }>;
+  testRun(runId: string): Promise<TestRunProcess | null>;
+  recordFailedTest(input: FailedTestInput): Promise<VerificationResult>;
   notify(): void;
   close(): Promise<void>;
 }

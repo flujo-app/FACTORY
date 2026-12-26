@@ -1,14 +1,19 @@
 # Public local Factory SDK, CLI, and MCP
 
-FACTORY is on npm as `flujo-factory`. Version 0.20.0 is in
-[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.20.0) with checksums:
+FACTORY is on npm as `flujo-factory`. Version 0.21.0 is in
+[GitHub Releases](https://github.com/flujo-app/FACTORY/releases/tag/v0.21.0) with checksums:
 
 ```sh
 npm install flujo-factory
-npm install https://github.com/flujo-app/FACTORY/releases/download/v0.20.0/flujo-factory-0.20.0.tgz
+npm install https://github.com/flujo-app/FACTORY/releases/download/v0.21.0/flujo-factory-0.21.0.tgz
 ```
 
-New in 0.20.0: an app of yours reads a whole team in one look (`overview`) and its newest events at once
+New in 0.21.0: what another program writes to a team's board reaches everybody who follows the team as soon
+as it is written, also while the disk is busy; before, it could take 15 seconds. An app that runs a team's
+tests itself can ask which process runs one (`testRun`) and send a hand-in back whose test cannot run
+(`recordFailedTest`).
+
+Since 0.20.0 an app of yours reads a whole team in one look (`overview`) and its newest events at once
 (`events`), however much was said in it, and `BesideTeam` does all of it beside your app's own work; see
 [A team inside your own app](#a-team-inside-your-own-app).
 
@@ -499,7 +504,8 @@ stop(); team.close();
   `team.enforceLimits()` releases tasks past their time limit when nobody waits.
 - `team.subscribe(listener)` and `team.changes({ after, signal })` (an async iterator) deliver
   changes as they happen: writes made through the handles at once, writes by other processes
-  through the file system, with a slow check only as a backstop. Each batch has a `cursor`;
+  through the file system as soon as they are finished, however slow the disk is, with a slow check only
+  as a backstop. While nothing changes, nothing is read. Each batch has a `cursor`;
   `changes({ after: cursor })` continues from it after a restart, `after: 0` replays everything.
 - `team.overview()` is the whole team in one look: its tasks, its outside workers, and for each agent
   how many messages are unread and how many tasks are still open for it. It costs the same however
@@ -507,6 +513,10 @@ stop(); team.close();
   subscribes, or with `keepOpen: true`).
 - `team.events({ last: 50 })` gives the newest events at once, also of a team with a hundred thousand;
   `team.events({ after: cursor })` the next page after a cursor, `more` says whether another follows.
+- When your app runs the tests of a task itself (`factory_verification` as the supervisor):
+  `team.testRun(runId)` gives the process that runs one and when it was started, and
+  `team.recordFailedTest({ candidateId, gate, runId, reason })` sends the hand-in back when a test cannot
+  run at all.
 - `BesideTeam` (same import) has the same methods, but the board is read and written in a thread of its
   own and every answer is a promise: on a slow disk your app goes on answering meanwhile. A member's
   tools and instructions come with `await member.about()`. Calls run in the order you make them; only

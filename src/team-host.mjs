@@ -6,6 +6,7 @@ import { LocalWorkers, localWorkerPrompt } from './local-workers.mjs';
 import { localBoard, localBoardInstructions } from './local-board.mjs';
 import { openFor, readBoard, readMemberBoard } from './member-board.mjs';
 import { FactoryWorkflow } from './workflows/engine.mjs';
+import { recordFailedTest } from './workflows/verifier.mjs';
 import { TeamFeed, locked } from './team-feed.mjs';
 
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
@@ -130,7 +131,6 @@ export class FactoryTeam {
         if (page.events.length) yield page;
       }
       stop = feed.subscribe(batch => { queue.push(batch); wake?.(); });
-      if (after !== undefined) feed.poke();
       while (!signal?.aborted) {
         if (!queue.length) await new Promise(done => { wake = done; });
         wake = null;
@@ -152,6 +152,28 @@ export class FactoryTeam {
     try { result = workflow.enforceLimits(options); } finally { workflow.close(); }
     if (result.released.length) this.notify();
     return result;
+  }
+
+  /**
+   * One run of a test (factory_verification {action:"start"}): the process that runs it and when it was started. A
+   * number from before the computer or the host restarted may belong to another program by now.
+   */
+  testRun(runId) {
+    return this.#reading(workflow => {
+      const row = workflow.db.prepare('SELECT body FROM workflow_runs WHERE id=?').get(runId);
+      if (!row) return null;
+      const { pid = null, startedAt } = JSON.parse(row.body);
+      return { runId, pid, startedAt };
+    });
+  }
+
+  /**
+   * Sends a hand-in back because one of its tests cannot run at all. `gate` is the test as the task has it, `reason`
+   * what its owner reads. Returns the result the board keeps.
+   */
+  recordFailedTest(input) {
+    const workflow = new FactoryWorkflow(this.database);
+    try { return recordFailedTest(workflow, input); } finally { workflow.close(); this.notify(); }
   }
 
   /** Tell the feed that this process changed the board (member handles do this after every tool call). */
