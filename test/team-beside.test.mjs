@@ -150,6 +150,20 @@ test('a team beside gives the same answers, refuses the same things and wakes it
   stop();
 });
 
+test('a look at a busy team does not wait for everything its members write', async t => {
+  const beside = new BesideTeam(database());
+  t.after(() => beside.close());
+  await beside.create({ mission: 'Write a small guide', agents });
+  const b1 = beside.member('b1');
+  let written = 0;
+  const messages = Array.from({ length: 200 }, (_, n) => b1.call('factory_message', { recipient: 'lead', text: `Message ${n}` }).then(() => { written += 1; }));
+  const [{ agents: seen }] = await Promise.all([beside.overview(), beside.events({ last: 5 })]);
+  assert.ok(written < 100, `${written} of 200 messages were written first`);
+  assert.ok(seen.find(agent => agent.id === 'lead').unread < 100);
+  await Promise.all(messages);
+  assert.deepEqual(texts((await beside.events({ last: 200 })).events), Array.from({ length: 200 }, (_, n) => `Message ${n}`));
+});
+
 test('while another program holds the board, a team beside waits for it and its host goes on', async t => {
   const beside = new BesideTeam(database());
   t.after(() => beside.close());

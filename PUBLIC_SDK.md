@@ -509,7 +509,9 @@ stop(); team.close();
   `team.events({ after: cursor })` the next page after a cursor, `more` says whether another follows.
 - `BesideTeam` (same import) has the same methods, but the board is read and written in a thread of its
   own and every answer is a promise: on a slow disk your app goes on answering meanwhile. A member's
-  tools and instructions come with `await member.about()`. Close it when you are done with it.
+  tools and instructions come with `await member.about()`. Calls run in the order you make them; only
+  `overview()` and `events()` go first, so looking at a busy team never waits for what its members
+  write. Close it when you are done with it.
 - Outside workers can join the same board at the same time:
   `team.supervisor().call('factory_start_worker', { agentId: 'editor' })` or `team.workers.start(...)`.
 

@@ -40,10 +40,22 @@ function answer({ id, board: given, agent, method, args }) {
   return method === 'waitForWork' ? untilStopped(id, signal => member.waitForWork({ ...args[0], signal })) : member[method](...args);
 }
 
-parentPort.on('message', async message => {
+/** One call after the other in the order they came. Only a look at the whole team, which is quick, never waits behind what many agents write. */
+const LOOKS = new Set(['overview', 'events']), looks = [], calls = [];
+parentPort.on('message', message => {
+  if (!looks.length && !calls.length) setImmediate(next);
+  (LOOKS.has(message.method) ? looks : calls).push(message);
+});
+
+function next() {
+  handle(looks.shift() ?? calls.shift());
+  if (looks.length || calls.length) setImmediate(next);
+}
+
+async function handle(message) {
   if (message.stop) { aborts.get(message.stop)?.abort(); return; }
   try {
     if (message.close) { boards.get(message.close)?.team.close(); boards.delete(message.close); }
     parentPort.postMessage({ id: message.id, value: message.close ? undefined : await answer(message) });
   } catch (error) { parentPort.postMessage({ id: message.id, error: { message: error?.message ?? String(error), code: error?.code } }); }
-});
+}
